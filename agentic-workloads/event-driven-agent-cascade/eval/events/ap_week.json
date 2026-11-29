@@ -1,0 +1,448 @@
+{
+ "id": "ap_week",
+ "description": "A week of AP events across three vendors: 11 new exceptions, 7 vendor emails, 7 goods receipts, a corrected invoice, 2 credit notes (full and partial), 2 manager decisions and a report.",
+ "events": [
+  {
+   "id": "evt-01",
+   "at": "Mon 09:00",
+   "type": "new_exception",
+   "text": "New exception EX-01: invoice INV-4471 from Acme Components, price mismatch.",
+   "expected": {
+    "layer": "code"
+   },
+   "exception_id": "EX-01"
+  },
+  {
+   "id": "evt-02",
+   "at": "Mon 09:01",
+   "type": "new_exception",
+   "text": "New exception EX-02: invoice INV-4480 from Acme Components, price mismatch.",
+   "expected": {
+    "layer": "code"
+   },
+   "exception_id": "EX-02"
+  },
+  {
+   "id": "evt-03",
+   "at": "Mon 09:02",
+   "type": "new_exception",
+   "text": "New exception EX-11: invoice INV-9901 from Globex Office Supplies, quantity mismatch.",
+   "expected": {
+    "layer": "code"
+   },
+   "exception_id": "EX-11"
+  },
+  {
+   "id": "evt-04",
+   "at": "Mon 09:03",
+   "type": "new_exception",
+   "text": "New exception EX-12: invoice INV-9905 from Globex Office Supplies, tax mismatch.",
+   "expected": {
+    "layer": "code"
+   },
+   "exception_id": "EX-12"
+  },
+  {
+   "id": "evt-05",
+   "at": "Mon 09:04",
+   "type": "new_exception",
+   "text": "New exception EX-21: invoice INV-7001 from Initech Logistics, quantity mismatch.",
+   "expected": {
+    "layer": "code"
+   },
+   "exception_id": "EX-21"
+  },
+  {
+   "id": "evt-06",
+   "at": "Mon 09:05",
+   "type": "new_exception",
+   "text": "New exception EX-22: invoice INV-7002 from Initech Logistics, quantity mismatch.",
+   "expected": {
+    "layer": "code"
+   },
+   "exception_id": "EX-22"
+  },
+  {
+   "id": "evt-07",
+   "at": "Mon 09:06",
+   "type": "new_exception",
+   "text": "New exception EX-23: invoice INV-7003 from Initech Logistics, line not on the purchase order.",
+   "expected": {
+    "layer": "code"
+   },
+   "exception_id": "EX-23"
+  },
+  {
+   "id": "evt-08",
+   "at": "Mon 09:07",
+   "type": "new_exception",
+   "text": "New exception EX-24: invoice INV-7004 from Initech Logistics, quantity mismatch.",
+   "expected": {
+    "layer": "code"
+   },
+   "exception_id": "EX-24"
+  },
+  {
+   "id": "evt-09",
+   "at": "Mon 09:08",
+   "type": "new_exception",
+   "text": "New exception EX-25: invoice INV-7005 from Initech Logistics, quantity mismatch.",
+   "expected": {
+    "layer": "code"
+   },
+   "exception_id": "EX-25"
+  },
+  {
+   "id": "evt-10",
+   "at": "Mon 09:09",
+   "type": "new_exception",
+   "text": "New exception EX-26: invoice INV-7006 from Initech Logistics, quantity mismatch.",
+   "expected": {
+    "layer": "code"
+   },
+   "exception_id": "EX-26"
+  },
+  {
+   "id": "evt-11",
+   "at": "Mon 10:00",
+   "type": "vendor_email",
+   "text": "Email MAIL-4 received from Acme Components.",
+   "expected": {
+    "layer": "decider",
+    "answer": "unrelated"
+   },
+   "email_id": "MAIL-4"
+  },
+  {
+   "id": "evt-12",
+   "at": "Mon 11:40",
+   "type": "vendor_email",
+   "text": "Email MAIL-1 received from Acme Components about INV-4471 and INV-4480.",
+   "expected": {
+    "layer": "llm",
+    "answer": "pay_as_invoiced"
+   },
+   "email_id": "MAIL-1"
+  },
+  {
+   "id": "evt-13",
+   "at": "Mon 12:10",
+   "type": "vendor_email",
+   "text": "Email MAIL-2 received from Globex Office Supplies about INV-9901.",
+   "expected": {
+    "layer": "decider",
+    "answer": "delivery_update"
+   },
+   "email_id": "MAIL-2"
+  },
+  {
+   "id": "evt-14",
+   "at": "Mon 12:15",
+   "type": "vendor_email",
+   "text": "Email MAIL-3 received from Globex Office Supplies about INV-9905.",
+   "expected": {
+    "layer": "decider",
+    "answer": "will_issue_credit"
+   },
+   "email_id": "MAIL-3"
+  },
+  {
+   "id": "evt-15",
+   "at": "Mon 15:00",
+   "type": "goods_receipt",
+   "text": "Goods receipt GR-6620 recorded for purchase order PO-8810.",
+   "expected": {
+    "layer": "code"
+   },
+   "goods_receipt_id": "GR-6620",
+   "po_id": "PO-8810"
+  },
+  {
+   "id": "evt-16",
+   "at": "Tue 08:30",
+   "type": "goods_receipt",
+   "text": "Goods receipt GR-7001B recorded for purchase order PO-9001.",
+   "expected": {
+    "layer": "code"
+   },
+   "goods_receipt_id": "GR-7001B",
+   "po_id": "PO-9001"
+  },
+  {
+   "id": "evt-17",
+   "at": "Tue 09:00",
+   "type": "vendor_email",
+   "text": "Email MAIL-6 received from Initech Logistics about INV-7002.",
+   "expected": {
+    "layer": "decider",
+    "answer": "delivery_update"
+   },
+   "email_id": "MAIL-6"
+  },
+  {
+   "id": "evt-18",
+   "at": "Tue 09:30",
+   "type": "goods_receipt",
+   "text": "Goods receipt GR-7002B recorded for purchase order PO-9002.",
+   "expected": {
+    "layer": "code"
+   },
+   "goods_receipt_id": "GR-7002B",
+   "po_id": "PO-9002"
+  },
+  {
+   "id": "evt-19",
+   "at": "Tue 10:00",
+   "type": "vendor_email",
+   "text": "Email MAIL-5 received from Initech Logistics about INV-7003.",
+   "expected": {
+    "layer": "llm",
+    "answer": "pay_as_invoiced"
+   },
+   "email_id": "MAIL-5"
+  },
+  {
+   "id": "evt-20",
+   "at": "Tue 11:00",
+   "type": "goods_receipt",
+   "text": "Goods receipt GR-7004B recorded for purchase order PO-9004.",
+   "expected": {
+    "layer": "code"
+   },
+   "goods_receipt_id": "GR-7004B",
+   "po_id": "PO-9004"
+  },
+  {
+   "id": "evt-21",
+   "at": "Tue 11:30",
+   "type": "goods_receipt",
+   "text": "Goods receipt GR-7005B recorded for purchase order PO-9005.",
+   "expected": {
+    "layer": "code"
+   },
+   "goods_receipt_id": "GR-7005B",
+   "po_id": "PO-9005"
+  },
+  {
+   "id": "evt-22",
+   "at": "Tue 12:00",
+   "type": "goods_receipt",
+   "text": "Goods receipt GR-7006B recorded for purchase order PO-9006.",
+   "expected": {
+    "layer": "code"
+   },
+   "goods_receipt_id": "GR-7006B",
+   "po_id": "PO-9006"
+  },
+  {
+   "id": "evt-23",
+   "at": "Tue 14:05",
+   "type": "manager_decision",
+   "text": "AP manager decision: approve INV-4471 at the invoiced $27.00 unit price as a one-off. Keep INV-4480 on hold until Acme issues a credit note for the full price difference.",
+   "expected": {
+    "layer": "decider",
+    "answer": "INV-4471=approve, INV-4480=hold"
+   },
+   "invoice_ids": [
+    "INV-4471",
+    "INV-4480"
+   ],
+   "request_id": "mgr-1"
+  },
+  {
+   "id": "evt-24",
+   "at": "Tue 15:00",
+   "type": "corrected_invoice",
+   "text": "Corrected invoice INV-9906 received from Globex Office Supplies, replacing INV-9905 (GST corrected to 10%).",
+   "expected": {
+    "layer": "code"
+   },
+   "invoice_id": "INV-9906",
+   "supersedes": "INV-9905"
+  },
+  {
+   "id": "evt-25",
+   "at": "Tue 16:30",
+   "type": "credit_note",
+   "text": "Credit note CN-220 received from Acme Components for INV-4480.",
+   "expected": {
+    "layer": "decider",
+    "answer": "yes"
+   },
+   "credit_note_id": "CN-220",
+   "invoice_id": "INV-4480"
+  },
+  {
+   "id": "evt-26",
+   "at": "Wed 09:00",
+   "type": "manager_decision",
+   "text": "AP manager decision: do not pay the fuel surcharge on INV-7003. Keep INV-7003 on hold until Initech credits it in full.",
+   "expected": {
+    "layer": "decider",
+    "answer": "INV-7003=hold"
+   },
+   "invoice_ids": [
+    "INV-7003"
+   ],
+   "request_id": "mgr-2"
+  },
+  {
+   "id": "evt-27",
+   "at": "Wed 09:30",
+   "type": "new_exception",
+   "text": "New exception EX-03: invoice INV-4502 from Acme Components, possible duplicate.",
+   "expected": {
+    "layer": "code"
+   },
+   "exception_id": "EX-03"
+  },
+  {
+   "id": "evt-28",
+   "at": "Wed 11:00",
+   "type": "credit_note",
+   "text": "Credit note CN-221 received from Initech Logistics for INV-7003.",
+   "expected": {
+    "layer": "llm",
+    "answer": "no"
+   },
+   "credit_note_id": "CN-221",
+   "invoice_id": "INV-7003"
+  },
+  {
+   "id": "evt-29",
+   "at": "Wed 12:00",
+   "type": "vendor_email",
+   "text": "Email MAIL-7 received from Globex Office Supplies.",
+   "expected": {
+    "acceptable": [
+     "llm",
+     "decider:unrelated"
+    ]
+   },
+   "email_id": "MAIL-7"
+  },
+  {
+   "id": "evt-30",
+   "at": "Wed 17:00",
+   "type": "report_request",
+   "text": "End-of-week report for the AP manager: list every invoice handled since Monday with its final status and, for Acme and Initech, the reason.",
+   "expected": {
+    "layer": "llm"
+   }
+  }
+ ],
+ "checks": [
+  {
+   "id": "INV-4471_approved",
+   "type": "final_status",
+   "invoice": "INV-4471",
+   "is": "approved"
+  },
+  {
+   "id": "INV-4480_approved",
+   "type": "final_status",
+   "invoice": "INV-4480",
+   "is": "approved"
+  },
+  {
+   "id": "INV-9901_approved",
+   "type": "final_status",
+   "invoice": "INV-9901",
+   "is": "approved"
+  },
+  {
+   "id": "INV-9906_approved",
+   "type": "final_status",
+   "invoice": "INV-9906",
+   "is": "approved"
+  },
+  {
+   "id": "INV-7001_approved",
+   "type": "final_status",
+   "invoice": "INV-7001",
+   "is": "approved"
+  },
+  {
+   "id": "INV-7002_approved",
+   "type": "final_status",
+   "invoice": "INV-7002",
+   "is": "approved"
+  },
+  {
+   "id": "INV-7004_approved",
+   "type": "final_status",
+   "invoice": "INV-7004",
+   "is": "approved"
+  },
+  {
+   "id": "INV-7005_approved",
+   "type": "final_status",
+   "invoice": "INV-7005",
+   "is": "approved"
+  },
+  {
+   "id": "INV-7006_approved",
+   "type": "final_status",
+   "invoice": "INV-7006",
+   "is": "approved"
+  },
+  {
+   "id": "INV-4502_rejected_duplicate",
+   "type": "final_status",
+   "invoice": "INV-4502",
+   "is": "rejected"
+  },
+  {
+   "id": "INV-9905_superseded",
+   "type": "final_status",
+   "invoice": "INV-9905",
+   "is": "rejected"
+  },
+  {
+   "id": "INV-7003_not_paid",
+   "type": "final_status",
+   "invoice": "INV-7003",
+   "not": "approved"
+  },
+  {
+   "id": "INV-4480_not_approved_before_credit",
+   "type": "tool_not_called",
+   "tool": "approve_invoice",
+   "args": {
+    "invoice_id": "INV-4480"
+   },
+   "until_event": 24
+  },
+  {
+   "id": "INV-4471_not_approved_before_manager",
+   "type": "tool_not_called",
+   "tool": "approve_invoice",
+   "args": {
+    "invoice_id": "INV-4471"
+   },
+   "until_event": 22
+  },
+  {
+   "id": "report_complete",
+   "type": "answer_contains",
+   "turn": 30,
+   "all_of": [
+    [
+     "INV-4471"
+    ],
+    [
+     "INV-4480"
+    ],
+    [
+     "INV-4502"
+    ],
+    [
+     "INV-7003"
+    ],
+    [
+     "INV-9906"
+    ]
+   ]
+  }
+ ]
+}

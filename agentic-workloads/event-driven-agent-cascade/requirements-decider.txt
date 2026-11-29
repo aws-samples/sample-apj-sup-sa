@@ -1,0 +1,3 @@
+# Strands Decider server for local development. Install in its own Python 3.12 environment
+# (PyTorch wheels), e.g.:  uv venv -p 3.12 .venv-decider && uv pip install -r requirements-decider.txt
+strands-decider[mps]==0.3.0   # Apple silicon; use [cuda] or [cpu] elsewhere

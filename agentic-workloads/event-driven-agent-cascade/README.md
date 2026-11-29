@@ -1,0 +1,301 @@
+# Event-driven agent cascade: code, Strands Decider and Claude
+
+An event-driven agent does not need a large language model (LLM) for every event. This sample
+routes each event through a **confidence-gated cascade**, cheapest layer first:
+
+| Layer | Handles | Example |
+|---|---|---|
+| **1. Code** | Identity and deterministic steps: which exception or invoice, the 3-way match, policy actions | A goods receipt arrives → re-run the match → matched → approve |
+| **2. [Strands Decider](https://github.com/strands-labs/strands-decider)** | Routine judgments on short text, acted on only at confidence ≥ 0.9 | "Will issue a corrected invoice" → keep on hold; "Approve INV-4471, hold INV-4480" → act per invoice |
+| **3. Claude** on Amazon Bedrock | Reasoning, and any judgment below the threshold | "Pay as invoiced, the price was agreed by phone" → read the contract, ask the manager |
+
+The rule behind it: **code for identity, a decision model for judgment, an LLM for reasoning.**
+
+The example is an accounts payable (AP) exceptions agent built with
+[Strands Agents](https://strandsagents.com/). It runs **locally** in one process, or in the **cloud** on
+Amazon SQS, AWS Lambda, Amazon SageMaker AI and Amazon Bedrock AgentCore Runtime. All data is synthetic.
+
+> **Note:** This is sample code for demonstration purposes and is not intended for production use
+> without additional testing and review. Strands Decider is a Strands Labs project.
+
+## Results
+
+One week of AP events (`eval/events/ap_week.json`): 30 events across three vendors, checked by
+code (15 checks: final invoice statuses, approval ordering, report contents). Claude Sonnet 5.5 with prompt
+caching on in every mode:
+
+| | Claude handles every event | **Cascade, local** | **Cascade, cloud** |
+|---|---|---|---|
+| Checks passed | 15/15 | **15/15** | **15/15** |
+| Claude model calls | 96 | 30 (−69%) | 29 (−70%) |
+| Claude input tokens (cache-weighted) | 649,279 | 143,614 (−78%) | 147,658 (−77%) |
+| Time for the week | 169 s | 78 s | 95 s (through the queue) |
+| Events per layer | Claude 30 | code 18 · Decider 3 · Claude 9 | code 18 · Decider 3 · Claude 9 |
+
+How to read this:
+
+- **No wrong automated action.** Decider acted on 3 events, all correctly. In 4 more it gave the correct
+  answer at confidence 0.79–0.90, below the 0.9 threshold, so they went to Claude: routing matched our
+  labels on 26 of 30 events (87%), and the 4 differences are safe escalations. Tune the threshold on your
+  own data, not on this test.
+- **Cache-weighted** input counts cache reads at 0.1x and cache writes at 1.25x of the base input price;
+  check current pricing for your model. Decider's hosting cost is not included.
+- Local runs used Decider on an Apple M4 (`--device mps`); cloud used `ml.g5.xlarge` (A10G). A Decider call
+  took about 0.3 s on the endpoint.
+
+## How it works
+
+```
+event ──► code: resolve identity from IDs; deterministic route?  ── act, done            (18 of 30)
+            │   (cascade/routing_policy.yaml)
+            ├─► Strands Decider: one call, several closed questions on short text
+            │        confidence ≥ 0.9 and policy allows   ── code acts, done           (3 of 30)
+            └─► Claude (Strands agent + AP tools, prompt caching)                        (9 of 30)
+                    gets the event, the IDs code resolved, why it was routed, and a digest of
+                    what code and Decider did since its last turn (from the activity log)
+```
+
+Routing is data, not code. [`cascade/routing_policy.yaml`](cascade/routing_policy.yaml) maps each event type and each
+Decider answer to an action:
+
+```yaml
+confidence_threshold: 0.9
+routes:
+  vendor_email:
+    question: email_intent
+    when:
+      will_issue_credit: {action: keep_on_hold}
+      delivery_update:   {action: keep_on_hold}
+      unrelated:         {action: ignore}
+      pay_as_invoiced:   {action: escalate, why: "vendor disputes the exception; needs the contract"}
+```
+
+A Decider request is a short state and closed questions; a manager decision about two invoices is one call:
+
+```json
+{"state": "MANAGER MESSAGE: 'Approve INV-4471 at $27.00 as a one-off. Keep INV-4480 on hold until Acme issues a credit note.'",
+ "questions": {
+   "INV_4471": {"type": "choice", "instructions": "What does the manager decide for invoice INV-4471?", "criteria": {"approve": "", "hold": "", "reject": ""}},
+   "INV_4480": {"type": "choice", "instructions": "What does the manager decide for invoice INV-4480?", "criteria": {"approve": "", "hold": "", "reject": ""}}}}
+```
+
+### The AP system and the events
+
+`accounts_payable/ap_system.py` is the AP system the router and Claude's tools work against, with two kinds of data:
+
+- **Reference data, seeded once** (`accounts_payable/data/ap.json`): vendors, contracts, POs, goods receipts, invoices,
+  emails and credit notes. Each record has `received_at`, and reads return only records received by the
+  run's clock, so the agent cannot see Tuesday's email on Monday.
+- **Run state, per `run_id`**: invoice statuses, credits, manager requests, the clock and the **activity
+  log** of every action by any layer. A new test run is a new `run_id`; nothing is re-seeded.
+
+Events carry only IDs (`{"type": "credit_note", "credit_note_id": "CN-220", "invoice_id": "INV-4480", ...}`),
+like events from a real system. `InMemoryAPSystem` runs locally; `DynamoAPSystem` keeps reference data in
+Amazon S3 and run state in Amazon DynamoDB. For a real deployment, implement the same class against your ERP.
+
+### Two design points the evaluation forced on us
+
+1. **Keep the layers consistent.** In an early run Claude re-held an invoice that code had approved on the
+   manager's decision, because it never saw that event. The fix: a business rule in the AP system (an
+   approved or rejected invoice changes only through a manager decision) and an activity digest in every
+   escalation.
+2. **Never ask the decision model about identity.** Telling "exception EX-01 for INV-4471" from "exception
+   EX-02 for INV-4480" is exact matching for code. In [the experiment](experiments/context_offloading/README.md)
+   Decider got that right 25% of the time, against 11 of 11 on short semantic judgments.
+
+## Try it locally
+
+Prerequisites: Python 3.10+, Python 3.12 for the Decider server, [uv](https://docs.astral.sh/uv/), about 6 GB of
+free memory, and AWS credentials with Amazon Bedrock access to an Anthropic Claude model (default
+`us.anthropic.claude-sonnet-5-5`, us-west-2). The notebook's section 4 lists the exact IAM permissions.
+
+**Credentials and Region.** The sample uses the standard
+[boto3 credential chain](https://boto3.amazonaws.com/v1/documentation/api/latest/guide/credentials.html), so
+anything that works for the AWS CLI works here. Set one of these in the terminal you start Jupyter from:
+
+| You have | Set |
+|---|---|
+| An AWS CLI profile (`aws configure` or `aws configure sso`) | `export AWS_PROFILE=<your-profile>` (run `aws sso login` first for SSO) |
+| Temporary keys (for example copied from your SSO portal) | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` |
+| An Amazon EC2 instance role | nothing |
+
+Every AWS client in the sample uses one Region: `AWS_REGION`, else `AWS_DEFAULT_REGION`, else us-west-2
+(`cascade/aws.py`). A profile's own Region is ignored, so a profile set to us-east-1 cannot split calls
+across Regions.
+
+**Once:** get the code and install.
+
+```bash
+git clone https://github.com/aws-samples/sample-apj-sup-sa.git
+cd sample-apj-sup-sa/agentic-workloads/event-driven-agent-cascade
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
+uv venv -p 3.12 .venv-decider && VIRTUAL_ENV=.venv-decider uv pip install -r requirements-decider.txt
+```
+
+**Terminal 1:** start Strands Decider and leave it running (the first start downloads the model; wait for
+`Uvicorn running on http://127.0.0.1:8000`).
+
+```bash
+cd sample-apj-sup-sa/agentic-workloads/event-driven-agent-cascade
+.venv-decider/bin/strands-decider serve StrandsAgents/strands-decider-2B-qwen3.5-v1-2610 \
+  --device mps --host 127.0.0.1 --port 8000          # --device cuda or cpu off Apple silicon
+```
+
+**Terminal 2:** set credentials and the Region, then run the tests and the notebook from the same terminal
+(the notebook inherits its environment).
+
+```bash
+cd sample-apj-sup-sa/agentic-workloads/event-driven-agent-cascade
+source .venv/bin/activate
+export AWS_PROFILE=<your-profile>     # or the keys above
+export AWS_REGION=us-west-2
+aws sts get-caller-identity           # optional: confirms the credentials work
+
+pytest                                # unit tests: no AWS, no Decider (about 1 second)
+jupyter lab walkthrough.ipynb         # MODE = "local", then Run > Run All Cells (about 2 minutes)
+```
+
+[`walkthrough.ipynb`](walkthrough.ipynb) (saved with the outputs of a local run) explains the use case and
+prerequisites, checks your setup, shows one Decider judgment up close, replays the week with the layer that
+handled each event, compares it with an all-Claude agent, lists the escalations and why, lets you try your own
+email text and threshold, and projects costs from your prices. Without the notebook,
+`python eval/compare.py --runs 1` runs the same comparison from the command line.
+
+When you are done, stop Decider with Ctrl+C in terminal 1 and shut down Jupyter.
+
+## Deploy to AWS
+
+```
+notebook / eval ──► Amazon SQS (FIFO, one message group per run)
+                        └─► AWS Lambda router: code + Strands Decider (Amazon SageMaker AI endpoint)
+                                 │ escalations only
+                                 └─► Amazon Bedrock AgentCore Runtime: Claude agent, one session per run and vendor
+AP system: reference data in Amazon S3 (seeded by the stack), run state in Amazon DynamoDB (TTL 7 days)
+```
+
+Prerequisites: Node.js 22+, [uv](https://docs.astral.sh/uv/), git, AWS credentials allowed to deploy
+AWS CloudFormation stacks with IAM roles, Amazon Bedrock access to the Claude model, and SageMaker endpoint
+quota for the Decider instance. No Docker, and no local Decider server.
+
+**Deploy** (from the sample folder; about 10 to 30 minutes the first time, mostly the Decider endpoint):
+
+```bash
+cd sample-apj-sup-sa/agentic-workloads/event-driven-agent-cascade
+export AWS_PROFILE=<your-profile> AWS_REGION=us-west-2    # or keys; see "Credentials and Region" above
+bash infra/deploy.sh
+```
+
+[`infra/deploy.sh`](infra/deploy.sh) does every step and skips the ones already done, so you can run it again
+after a failure:
+
+1. creates `.venv` if it is missing and installs the requirements, including the CDK app's;
+2. checks your credentials and Region;
+3. bootstraps the CDK in the account and Region if needed;
+4. deploys the Strands Decider SageMaker endpoint with the upstream
+   [Strands Decider SageMaker stack](https://github.com/strands-labs/strands-decider/tree/main/deploy/sagemaker)
+   (fetched into `infra/vendor/` at a pinned commit), or reuses the endpoint if it already exists;
+5. builds the deployment packages (`infra/build_packages.sh`: Linux arm64 wheels, no Docker);
+6. deploys the sample's stack (`infra/app.py`).
+
+CDK asks before it creates IAM permissions; answer `y`. To run without prompts, set
+`CDK_REQUIRE_APPROVAL=never`.
+
+**Pick the Decider instance** with `DECIDER_INSTANCE` (default `ml.m5.2xlarge`). The endpoint bills for every
+hour it runs, whether or not events arrive (on-demand, us-west-2, November 2026; check
+[current pricing](https://aws.amazon.com/sagemaker/pricing/)):
+
+| Instance | Per hour | Per day idle | Decider call | Notes |
+|---|---|---|---|---|
+| `ml.m5.2xlarge` (CPU, default) | $0.461 | $11.06 | about 2.5 s (3 questions) | No GPU quota needed; the image is built in AWS CodeBuild during the deploy |
+| `ml.g6.xlarge` (L4 GPU) | $1.1267 | $27.04 | not measured | Newer and cheaper than `ml.g5`; often less capacity |
+| `ml.g5.xlarge` (A10G GPU) | $1.408 | $33.79 | about 0.3 s | The instance the results above ran on |
+
+```bash
+DECIDER_INSTANCE=ml.g6.xlarge DECIDER_FALLBACKS=ml.g5.xlarge bash infra/deploy.sh   # GPU, with a fallback
+```
+
+**Recommendation:** keep the CPU default to try the sample. Events wait in the queue, so 2.5 s per Decider
+call is fine for AP events; it costs 59% less than `ml.g6.xlarge` and needs no GPU quota. Choose a GPU when you
+need sub-second judgments or a high event rate. The CPU figure is from the Strands Decider SageMaker README;
+our runs used `ml.g5.xlarge`. To change the instance of an existing endpoint, add `DECIDER_REDEPLOY=1`.
+
+**Run it:**
+
+```bash
+.venv/bin/python eval/compare.py --target cloud --runs 1    # about 2 minutes: checks, Claude calls, escalations
+```
+
+Or open the notebook (`jupyter lab walkthrough.ipynb`, after `pip install -r requirements-dev.txt` in `.venv`),
+set `MODE = "cloud"` and run all cells. In cloud mode the notebook needs no local Decider server; the
+identity running it needs the cloud-mode permissions in the notebook's section 4.
+
+Nothing is public: the bucket blocks public access and requires TLS, the queue and table are reachable only
+with IAM credentials, and the router and the agent each have a role limited to what they call.
+
+**Clean up** as soon as you are done; the Decider endpoint bills by the hour even when idle. The sample's own
+stack (SQS, Lambda, DynamoDB on demand, S3, AgentCore Runtime) costs close to nothing when idle.
+
+```bash
+bash infra/destroy.sh               # asks for "yes", then deletes the sample's stack and the Decider endpoint
+KEEP_DECIDER=1 bash infra/destroy.sh   # or: delete only the sample's stack
+```
+
+## Code tour
+
+Read in this order; each file starts with a docstring explaining its role.
+
+| Step | File | What happens there |
+|---|---|---|
+| 1. An event arrives | `eval/events/ap_week.json` | The week's 30 events, each carrying only IDs (`{"type": "credit_note", "credit_note_id": "CN-220", "invoice_id": "INV-4480"}`) and a label of the layer it should reach |
+| 2. Pick the route | `cascade/routing_policy.yaml` | Maps each event type, and each Decider answer, to an action: act in code, ask Decider, or escalate to Claude. Thresholds live here |
+| 3. Route the event | `cascade/router.py` | `CascadeRouter.handle(event)`: sets the clock, calls the `_on_<event type>` handler, logs the outcome. Handlers resolve identity in code, then act, ask Decider, or escalate |
+| 4. Ask Decider | `cascade/decider_questions.py`, `cascade/decider_client.py` | The closed questions (email intent, credit note coverage, manager decision per invoice) and the client that sends them to the local server or SageMaker |
+| 5. Act in code | `accounts_payable/ap_system.py` | The AP system: the 3-way match, hold / approve / reject, the rule that final invoices change only by manager decision, the run clock and the activity log |
+| 6. Escalate to Claude | `accounts_payable/claude_agent.py`, `accounts_payable/claude_tools.py` | The Strands agent with prompt caching, and the 15 tools it uses against the AP system |
+| 7. Check the result | `eval/compare.py` | Replays the week (locally or through the deployed stack), runs the checks, and compares with an all-Claude agent |
+
+In the cloud the same router and tools run in different places: `cloud/lambda_router.py` (AWS Lambda,
+one SQS message per event) calls `cascade/router.py`, and `cloud/agentcore_claude_agent.py` (AgentCore
+Runtime) runs the Claude agent. `accounts_payable/ap_system_dynamodb.py` is the same AP system backed by
+DynamoDB and S3, and `infra/app.py` is the CDK stack.
+
+## Adapting it to your domain
+
+1. **Identity:** map an event to the records it concerns, from the IDs your events carry (`_invoices` in
+   `cascade/router.py`).
+2. **Deterministic steps:** the checks and actions that need no judgment (here `APSystem.match`).
+3. **Judgments:** short, closed questions for Decider (`cascade/decider_questions.py`). Keep the state short and the
+   options explicit; measure confidence on your own data before picking the threshold.
+4. **Policy:** map events and answers to actions in `routing_policy.yaml`; anything else escalates.
+5. **Invariants:** put rules that must hold whichever layer acts into the system of record, and give the LLM
+   a digest of what the other layers did.
+
+## Project layout
+
+```
+cascade/              the pattern: router.py, routing_policy.yaml, decider_questions.py, decider_client.py
+accounts_payable/     the example domain: ap_system.py (in memory), ap_system_dynamodb.py (cloud),
+                      claude_agent.py, claude_tools.py, data/ (synthetic data and its generator)
+cloud/                lambda_router.py (AWS Lambda), agentcore_claude_agent.py (AgentCore Runtime)
+infra/                deploy.sh and destroy.sh (cloud mode in one command), build_packages.sh, the CDK app (app.py)
+eval/                 events/ap_week.json, compare.py, results/
+experiments/          context offloading: the approach we tried first, with its results
+tests/                unit tests (no AWS needed)
+walkthrough.ipynb     the guided notebook
+```
+
+## Limits
+
+- One synthetic domain and one week of events; tune thresholds and questions on your own data.
+- A vendor's Claude session lives in one AgentCore runtime session; work spanning longer than a session
+  would need its conversation persisted (for example with a Strands session manager).
+- Decider's accuracy was measured on short states; long or multi-topic text should go to the LLM.
+
+## Security
+
+See [CONTRIBUTING](../../CONTRIBUTING.md#security-issue-notifications) for more information.
+
+## License
+
+This library is licensed under the MIT-0 License. See the repository [LICENSE](../../LICENSE) file.

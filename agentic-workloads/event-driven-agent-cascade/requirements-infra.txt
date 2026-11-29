@@ -1,0 +1,3 @@
+# CDK app for the cloud mode (infra/app.py); the CDK CLI runs with npx (Node.js 22+)
+aws-cdk-lib>=2.230
+constructs>=10.0

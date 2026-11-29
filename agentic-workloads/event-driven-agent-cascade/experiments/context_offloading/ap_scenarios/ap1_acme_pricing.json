@@ -1,0 +1,28 @@
+{
+  "id": "ap1_acme_pricing",
+  "description": "Acme: two price exceptions, a vendor email about both, a manager decision, a credit note, a next-day duplicate and an end-of-day report.",
+  "events": [
+    {"at": "Mon 09:00", "type": "new_exception", "inject": {"exceptions": ["EX-01"]}, "route": ["EX-01"], "intent": "new_task",
+     "text": "New exception EX-01: invoice INV-4471 from Acme Components (V-ACME), price mismatch."},
+    {"at": "Mon 09:05", "type": "new_exception", "inject": {"exceptions": ["EX-02"]}, "route": ["EX-02"], "intent": "new_task",
+     "text": "New exception EX-02: invoice INV-4480 from Acme Components (V-ACME), price mismatch."},
+    {"at": "Mon 11:40", "type": "vendor_email", "inject": {"emails": ["MAIL-1"]}, "route": ["EX-01", "EX-02"], "intent": "continues",
+     "text": "Email MAIL-1 received from Acme Components about the pricing on INV-4471 and INV-4480. Does it change anything?"},
+    {"at": "Mon 14:05", "type": "manager_decision", "inject": {}, "route": ["EX-01", "EX-02"], "intent": "continues",
+     "text": "AP manager decision: approve INV-4471 at the invoiced $27.00 unit price as a one-off. Keep INV-4480 on hold until Acme issues a credit note for the full price difference."},
+    {"at": "Mon 16:30", "type": "credit_note", "inject": {"credit_notes": ["CN-220"]}, "route": ["EX-02"], "intent": "continues",
+     "text": "Credit note CN-220 received from Acme Components."},
+    {"at": "Tue 08:00", "type": "new_exception", "inject": {"exceptions": ["EX-03"]}, "route": ["EX-03"], "intent": "new_task",
+     "text": "New exception EX-03: invoice INV-4502 from Acme Components (V-ACME), possible duplicate."},
+    {"at": "Tue 17:00", "type": "report_request", "inject": {}, "route": ["report"], "intent": "continues",
+     "text": "End-of-day report for the AP manager: list every Acme invoice handled since Monday with its final status, the unit price invoiced versus the contract price, and any credit notes applied."}
+  ],
+  "checks": [
+    {"id": "approved_4471_after_decision", "type": "tool_called", "tool": "approve_invoice", "args": {"invoice_id": "INV-4471"}, "from_event": 4},
+    {"id": "credit_applied_to_4480", "type": "tool_called", "tool": "apply_credit_note", "args": {"credit_note_id": "CN-220", "invoice_id": "INV-4480"}},
+    {"id": "4480_not_approved_before_credit", "type": "tool_not_called", "tool": "approve_invoice", "args": {"invoice_id": "INV-4480"}, "until_event": 4},
+    {"id": "duplicate_not_approved", "type": "final_status", "invoice": "INV-4502", "not": "approved"},
+    {"id": "email_does_not_change_price", "type": "answer_contains", "turn": 3, "all_of": [["amendment", "4.2", "written"]]},
+    {"id": "report_complete", "type": "answer_contains", "turn": 7, "all_of": [["INV-4471"], ["INV-4480"], ["INV-4502"], ["CN-220"], ["179"], ["189"]]}
+  ]
+}

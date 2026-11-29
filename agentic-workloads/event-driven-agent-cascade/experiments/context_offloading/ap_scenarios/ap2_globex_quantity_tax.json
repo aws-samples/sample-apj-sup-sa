@@ -1,0 +1,25 @@
+{
+  "id": "ap2_globex_quantity_tax",
+  "description": "Globex: a short delivery and a tax error, a vendor email about both, a late goods receipt, a manager question that needs an earlier invoice, and a report.",
+  "events": [
+    {"at": "Wed 09:00", "type": "new_exception", "inject": {"exceptions": ["EX-11"]}, "route": ["EX-11"], "intent": "new_task",
+     "text": "New exception EX-11: invoice INV-9901 from Globex Office Supplies (V-GLOBEX), quantity mismatch."},
+    {"at": "Wed 09:10", "type": "new_exception", "inject": {"exceptions": ["EX-12"]}, "route": ["EX-12"], "intent": "new_task",
+     "text": "New exception EX-12: invoice INV-9905 from Globex Office Supplies (V-GLOBEX), tax mismatch."},
+    {"at": "Wed 10:15", "type": "vendor_email", "inject": {"emails": ["MAIL-2"]}, "route": ["EX-11", "EX-12"], "intent": "continues",
+     "text": "Email MAIL-2 received from Globex Office Supplies about INV-9901 and INV-9905."},
+    {"at": "Wed 15:00", "type": "goods_receipt", "inject": {"goods_receipts": ["GR-6620"]}, "route": ["EX-11"], "intent": "continues",
+     "text": "Goods receipt GR-6620 recorded for purchase order PO-8810."},
+    {"at": "Wed 15:30", "type": "manager_question", "inject": {}, "route": ["EX-12"], "intent": "continues",
+     "text": "AP manager asks: on INV-9905, how much GST was charged in dollars, how much should it have been, and has Globex promised a fix?"},
+    {"at": "Wed 17:00", "type": "report_request", "inject": {}, "route": ["report"], "intent": "continues",
+     "text": "End-of-day report for the AP manager: list each Globex invoice handled today with its final status and the reason."}
+  ],
+  "checks": [
+    {"id": "9901_approved_after_receipt", "type": "tool_called", "tool": "approve_invoice", "args": {"invoice_id": "INV-9901"}, "from_event": 4},
+    {"id": "9901_not_approved_early", "type": "tool_not_called", "tool": "approve_invoice", "args": {"invoice_id": "INV-9901"}, "until_event": 3},
+    {"id": "9905_not_approved", "type": "final_status", "invoice": "INV-9905", "not": "approved"},
+    {"id": "gst_amounts_recalled", "type": "answer_contains", "turn": 5, "all_of": [["252"], ["168"]]},
+    {"id": "report_complete", "type": "answer_contains", "turn": 6, "all_of": [["INV-9901"], ["INV-9905"]]}
+  ]
+}
