@@ -4,7 +4,7 @@
   "target": "cloud",
   "mode": "cascade",
   "run": 1,
-  "run_id": "run-07342c1af8b7",
+  "run_id": "run-6c74ab2182d6",
   "checks": {
    "results": {
     "INV-4471_approved": true,
@@ -28,11 +28,11 @@
   },
   "claude": {
    "model_calls": 30,
-   "input_tokens_total": 452662,
-   "input_total": 452662,
-   "billed_input": 141903
+   "input_tokens_total": 491500,
+   "input_total": 491500,
+   "billed_input": 146571
   },
-  "seconds": 95.8,
+  "seconds": 105.8,
   "statuses": {
    "INV-4471": "approved",
    "INV-4480": "approved",
@@ -58,26 +58,26 @@
    "hold INV-7004",
    "hold INV-7005",
    "hold INV-7006",
-   "MAIL-4 is a marketing newsletter from Acme Components. It announces a new product range and the office closure on 24 December. It says nothing about invoices, prices or credits, so I took no action. The invoices already on hold, INV-4471 and INV-4480, stay on hold.\n",
-   "I rejected Acme's dispute in MAIL-1. The supply agreement (SA-ACME-2026) fixes prices in clause 4.1 and Schedule A. Clause 4.2 says prices change only by a signed written amendment, so a phone agreement doesn't count. There is no amendment on file, and PO-7731 and PO-7740 were both placed at contract prices.\n\nINV-4471 and INV-4480 stay on hold. I emailed Acme asking for credit notes under clause 4.3, or corrected invoices.\n- **INV-4471:** CH-65W is billed at $27.00 against the contract's $25.00. The overcharge is $200 plus $20 GST, so the credit is $220.\n- **INV-4480:** DK-USB4 is billed at $189.00 against the contract's $179.00. The overcharge is $400 plus $40 GST, so the credit is $440.\n\nI haven't asked the AP manager to approve the higher prices.\n",
+   "MAIL-4 is a marketing newsletter from Acme Components. It announces a new product range and the December office closure. It has nothing to do with any invoice, price or credit. I took no action, and I didn't change the existing holds on INV-4471 and INV-4480.\n",
+   "I checked Acme's dispute against supply agreement SA-ACME-2026. Schedule A sets CH-65W at $25.00 and DK-USB4 at $179.00. Clause 4.2 says prices change only by a written amendment signed by both parties, so a phone agreement doesn't count. INV-4471 (billed at $27.00) and INV-4480 (billed at $189.00) stay on hold.\n\nI emailed Acme and cited clauses 4.2 and 4.3. I asked for credit notes within 14 days:\n- **INV-4471:** $220.00, which is $200.00 plus $20.00 GST.\n- **INV-4480:** $440.00, which is $400.00 plus $40.00 GST.\n\nI also asked Acme to send a signed amendment if they have one. I didn't open PO-7740, so the INV-4480 credit rests on the contract price alone.\n",
    "keep on hold INV-9901",
    "keep on hold INV-9905",
    "approve INV-9901",
    "approve INV-7001",
-   "I left INV-7002 ($1,683.00, 18 pallets of PL-STD against PO-9002) on hold. I didn't approve it.\n\nGoods receipt GR-7002A shows only 10 of the 18 pallets received, and run_match still reports the quantity mismatch. MAIL-6 says the remaining pallets are \"on today's truck\", but they haven't been received yet. The email doesn't change the receipt position. I'll re-run the match once the rest of the pallets are booked in.\n",
+   "INV-7002 ($1,683.00 incl. GST) is still on hold. The invoice is for 18 pallets, but goods receipt GR-7002A shows only 10 received against PO-9002. MAIL-6 from Initech says the other 8 pallets are on the truck, which isn't a receipt. I'll re-run the match once the remaining pallets are received and a goods receipt is recorded.\n",
    "approve INV-7002",
-   "I kept INV-7003 ($1,287.00) on hold and didn't pay the vendor's disputed surcharge. The $150.00 fuel surcharge (FS-01) isn't on PO-9003 or in Schedule A of SA-INITECH-2026. Clause 4.2 says prices change only by a signed amendment, so MAIL-5's \"updated rate card\" doesn't count.\n\nI emailed Initech to ask for a credit note of $165.00 ($150.00 plus $15.00 GST). A corrected invoice for $1,122.00 would also work. The 12 pallets at $85.00 ($1,020.00 plus $102.00 GST) are fine.\n",
+   "INV-7003 ($1,287.00) is still on hold. The $150.00 fuel surcharge (FS-01) isn't on PO-9003 or in the SA-INITECH-2026 price list. Clause 4.2 says price changes need a signed amendment, so the vendor's email in MAIL-5 about an updated rate card doesn't change the price.\n\nI emailed Initech asking for a credit note of $165.00 ($150.00 plus $15.00 GST) or a corrected invoice for $1,122.00. I'll re-run the match once the credit note or corrected invoice arrives.\n\nI didn't make the earlier INV-7002 approval (evt-18, handled by code). When I last checked, it showed 10 of 18 pallets received. I haven't confirmed that the other 8 have since been received.\n",
    "approve INV-7004",
    "approve INV-7005",
    "approve INV-7006",
    "approve INV-4471; hold INV-4480",
    "reject INV-9905; approve INV-9906",
-   "I applied credit note CN-220 ($400.00 plus $40.00 GST, $440.00 total) to INV-4480. It brings DK-USB4 back to the contract price of $179.00. After the credit, run_match showed INV-4480 as matched, with 40 units received on GR-5520. I then approved it. The match still showed the old price issue right after the credit was applied, and only cleared on a second run.\n\nThe earlier decision to hold INV-4480 (evt-23) was made before the credit arrived. The approval rests on the match result, so you may want to confirm it fits what the manager intended.\n",
-   "The AP manager's decision matches what I'd already done, so I made no changes. INV-7003 ($1,287.00) stays on hold. I re-ran the match and it still fails on the $150.00 FS-01 fuel surcharge, which isn't on PO-9003. No credit note has arrived. Our email to Initech already asks for a $165.00 credit ($150.00 plus $15.00 GST). I'll apply the credit and re-run the match when it comes in. I won't approve the invoice before then.\n",
+   "I applied credit note CN-220 ($400.00 plus $40.00 GST, $440.00 in total) to INV-4480 and approved the invoice. The credit note brings DK-USB4 back to the contract price of $179.00 for 40 units. run_match then showed INV-4480 as matched with no issues. The earlier \"hold INV-4480\" decision (evt-23) came before the credit note arrived, so I approved on the match result.\n",
+   "INV-7003 ($1,287.00) stays on hold under the AP manager's decision. The FS-01 fuel surcharge ($150.00 plus $15.00 GST) won't be paid, and the hold continues until Initech credits it in full. Initech hasn't sent a credit note yet, and the match still fails on FS-01. My Tuesday email already asks for the $165.00 credit note.\n\nI also checked INV-7002. It is approved, matched after goods receipt GR-7002B, so that approval was valid.\n",
    "reject INV-4502",
-   "CN-221 credits only $110.00 ($100.00 plus $10.00 GST) as a \"goodwill\" partial waiver. The AP manager's decision requires the full $150.00 surcharge to be credited, which is $165.00 with GST. I kept INV-7003 on hold and didn't approve it. I haven't applied CN-221 yet.\n\nI emailed Initech asking for a further $55.00 credit, or a corrected invoice. My first email wrote the GST as \"$5.50\" by mistake. I sent a second email correcting it to $5.00, so the remaining credit is $55.00.\n",
-   "MAIL-7 from Globex Office Supplies is an automatic acknowledgement (\"We have received your query and our team will get back to you\"). It has no invoice references, no price or credit claims, and no request. I took no action: I didn't approve, hold, reject or email anything, and I changed no invoice or credit note.\n\nTwo earlier Globex emails are still open. MAIL-2 says the remaining paper for INV-9901 shipped on 3 November. MAIL-3 says a corrected INV-9905 with 10% GST will follow. Neither email is an event I need to act on now.\n",
-   "**End-of-week AP report (invoices handled since Monday)**\n\n| Invoice | Vendor | Total | Status |\n|---|---|---|---|\n| INV-4471 | Acme | $2,970.00 | Approved |\n| INV-4480 | Acme | $8,316.00 | Approved |\n| INV-4502 | Acme | $8,316.00 | Rejected |\n| INV-9901 | Globex | $3,410.00 | Approved |\n| INV-9905 | Globex | $1,932.00 | Rejected |\n| INV-9906 | Globex | $1,848.00 | Approved |\n| INV-7001 | Initech | $2,805.00 | Approved |\n| INV-7002 | Initech | $1,683.00 | Approved |\n| INV-7003 | Initech | $1,287.00 | On hold |\n| INV-7004 | Initech | $3,740.00 | Approved |\n| INV-7005 | Initech | $2,337.50 | Approved |\n| INV-7006 | Initech | $1,496.00 | Approved |\n\n**Acme reasons**\n- **INV-4471 (approved on manager decision mgr-1):**\n  - It bills CH-65W at $27.00. The contract and PO-7731 price is $25.00, so the overcharge is $200 plus GST, about $220.\n  - Acme's 2 Nov email claims a phone agreement. Contract clause 4.2 says emails and verbal agreements don't change prices, so that claim doesn't count.\n  - I haven't seen the manager's written reasoning, so please confirm the overcharge was meant to be accepted. If not, we can ask Acme for a credit under clause 4.3.\n- **INV-4480 (approved after credit note CN-220):** It bills DK-USB4 at $189.00 against the contract price of $179.00. CN-220 for $440.00 including GST corrected the price. The 40 units were received (GR-5520), and the invoice now matches.\n- **INV-4502 (rejected):** It's a duplicate of INV-4480 (same PO-7740, same 40 docks, same $8,316.00). Contract clause 6.1 makes a second invoice for the same goods void.\n\n**Initech reasons**\n- **INV-7003 (on hold):** It includes a $150.00 fuel surcharge (FS-01) that isn't on PO-9003 or in the contract price list. Initech's email says the surcharge is on an \"updated rate card\", but only a signed amendment can change prices. It needs your decision to approve, or a corrected invoice.\n- **INV-7001, 7002, 7004, 7005, 7006 (approved):** Each matched on a later goods receipt (GR-7001B, 7002B, 7004B, 7005B, 7006B). They bill at the contract rate of $85 per pallet. INV-7002 waited for the remaining pallets, which Initech's email says arrived on 5 Nov.\n\n**Globex (no reason requested)**\n- INV-9901 is approved after a match on GR-6620.\n- INV-9905 is rejected because it charged 15% GST instead of 10%. INV-9906 is the corrected invoice and is approved.\n"
+   "INV-7003 stays on hold. CN-221 credits only $110.00 ($100.00 plus $10.00 GST) as a \"goodwill\" partial waiver. The FS-01 surcharge was $165.00 with GST, and the AP manager requires it credited in full.\n\nI haven't applied CN-221 or approved the invoice. I emailed Initech asking for a further $55.00 credit ($50.00 plus $5.00 GST), or a replacement credit note for the full $165.00.\n",
+   "MAIL-7 from Globex is an automated acknowledgement (\"We have received your query\u2026\"). It names no invoice, credit note, price or commitment, so I took no action. I didn't approve, hold or reject anything, and I didn't send a reply.\n\nTwo earlier Globex items are still open. MAIL-2 says the rest of INV-9901 shipped, and MAIL-3 says a corrected INV-9905 with 10% GST is coming. Neither changes an invoice until the goods receipt or the corrected invoice arrives.\n",
+   "**End-of-week AP report (Mon\u2013Wed)**\n\n| Invoice | Vendor | Amount | Final status |\n|---|---|---|---|\n| INV-4471 | Acme | $2,970.00 | Approved |\n| INV-4480 | Acme | $8,316.00 invoiced, less CN-220 $440.00 | Approved |\n| INV-4502 | Acme | $8,316.00 | Rejected |\n| INV-9901 | Globex | $3,410.00 | Approved |\n| INV-9905 | Globex | $1,932.00 | Rejected |\n| INV-9906 | Globex | $1,848.00 | Approved |\n| INV-7001 | Initech | $2,805.00 | Approved |\n| INV-7002 | Initech | $1,683.00 | Approved |\n| INV-7003 | Initech | $1,287.00 | On hold |\n| INV-7004 | Initech | $3,740.00 | Approved |\n| INV-7005 | Initech | $2,337.50 | Approved |\n| INV-7006 | Initech | $1,496.00 | Approved |\n\n**Acme reasons**\n- **INV-4471:** Acme charged $27.00 for CH-65W, but the contract and PO price is $25.00, which is $200.00 plus GST over. It was approved on manager decision mgr-1, and run_match still shows the price mismatch. The contract says emails and phone agreements don't change prices (clause 4.2), so Acme's claim of a September phone agreement carries no weight. I don't see a credit note for this invoice. You may want to confirm that approval was intended or ask Acme for a credit under clause 4.3.\n- **INV-4480:** Acme charged $189.00 for DK-USB4 against a contract price of $179.00. Credit note CN-220 ($400.00 plus $40.00 GST, $440.00 total) brought it to contract price, and run_match now shows it matched.\n- **INV-4502:** Rejected as a duplicate of INV-4480. It has the same PO-7740, date, lines and total, and the same price error.\n\n**Initech reasons**\n- **INV-7001, INV-7002, INV-7004, INV-7005 and INV-7006:** All were approved after run_match showed them matched at the contract rate of $85.00 per pallet. Each matched once its goods receipt (GR-7001B, GR-7002B, GR-7004B, GR-7005B and GR-7006B) was recorded.\n- **INV-7003:** On hold. It includes a $150.00 fuel surcharge (FS-01) that is not on PO-9003 or in the contract price list. Initech says the surcharge comes from its October rate card, but emails don't change contract prices. This one needs your decision or a corrected invoice.\n\n**Globex (no reason requested)**\n- **INV-9901:** Approved after run_match showed it matched against goods receipt GR-6620.\n- **INV-9905:** Rejected for charging GST at 15% instead of 10%.\n- **INV-9906:** Approved as the corrected invoice replacing INV-9905.\n\nI changed no invoices while preparing this report.\n"
   ],
   "cascade": {
    "layers": {
@@ -129,7 +129,7 @@
     }
    ],
    "decider_calls": 11,
-   "decider_ms": 1046.4
+   "decider_ms": 1040.4
   },
   "activity": [
    {
@@ -260,20 +260,20 @@
     "actions": [],
     "answer": "unrelated",
     "confidence": 0.8954,
-    "decider_ms": 130.7409959999859,
+    "decider_ms": 132.28506999999468,
     "event_id": "evt-11",
     "layer": "llm",
-    "reply": "MAIL-4 is a marketing newsletter from Acme Components. It announces a new product range and the office closure on 24 December. It says nothing about invoices, prices or credits, so I took no action. The invoices already on hold, INV-4471 and INV-4480, stay on hold.\n",
+    "reply": "MAIL-4 is a marketing newsletter from Acme Components. It announces a new product range and the December office closure. It has nothing to do with any invoice, price or credit. I took no action, and I didn't change the existing holds on INV-4471 and INV-4480.\n",
     "why": "low confidence (0.895) on the email's intent"
    },
    {
     "actions": [],
     "answer": "pay_as_invoiced",
     "confidence": 0.9571,
-    "decider_ms": 83.78240499999379,
+    "decider_ms": 83.30599499998925,
     "event_id": "evt-12",
     "layer": "llm",
-    "reply": "I rejected Acme's dispute in MAIL-1. The supply agreement (SA-ACME-2026) fixes prices in clause 4.1 and Schedule A. Clause 4.2 says prices change only by a signed written amendment, so a phone agreement doesn't count. There is no amendment on file, and PO-7731 and PO-7740 were both placed at contract prices.\n\nINV-4471 and INV-4480 stay on hold. I emailed Acme asking for credit notes under clause 4.3, or corrected invoices.\n- **INV-4471:** CH-65W is billed at $27.00 against the contract's $25.00. The overcharge is $200 plus $20 GST, so the credit is $220.\n- **INV-4480:** DK-USB4 is billed at $189.00 against the contract's $179.00. The overcharge is $400 plus $40 GST, so the credit is $440.\n\nI haven't asked the AP manager to approve the higher prices.\n",
+    "reply": "I checked Acme's dispute against supply agreement SA-ACME-2026. Schedule A sets CH-65W at $25.00 and DK-USB4 at $179.00. Clause 4.2 says prices change only by a written amendment signed by both parties, so a phone agreement doesn't count. INV-4471 (billed at $27.00) and INV-4480 (billed at $189.00) stay on hold.\n\nI emailed Acme and cited clauses 4.2 and 4.3. I asked for credit notes within 14 days:\n- **INV-4471:** $220.00, which is $200.00 plus $20.00 GST.\n- **INV-4480:** $440.00, which is $400.00 plus $40.00 GST.\n\nI also asked Acme to send a signed amendment if they have one. I didn't open PO-7740, so the INV-4480 credit rests on the contract price alone.\n",
     "why": "vendor disputes the exception; needs the contract"
    },
    {
@@ -282,7 +282,7 @@
     ],
     "answer": "delivery_update",
     "confidence": 0.9487,
-    "decider_ms": 82.60347000003776,
+    "decider_ms": 82.21304299999588,
     "event_id": "evt-13",
     "layer": "decider",
     "reply": "",
@@ -294,7 +294,7 @@
     ],
     "answer": "will_issue_credit",
     "confidence": 0.9761,
-    "decider_ms": 82.75249600001189,
+    "decider_ms": 81.98130299999207,
     "event_id": "evt-14",
     "layer": "decider",
     "reply": "",
@@ -328,10 +328,10 @@
     "actions": [],
     "answer": "delivery_update",
     "confidence": 0.8079,
-    "decider_ms": 85.25387200000978,
+    "decider_ms": 82.63130000000274,
     "event_id": "evt-17",
     "layer": "llm",
-    "reply": "I left INV-7002 ($1,683.00, 18 pallets of PL-STD against PO-9002) on hold. I didn't approve it.\n\nGoods receipt GR-7002A shows only 10 of the 18 pallets received, and run_match still reports the quantity mismatch. MAIL-6 says the remaining pallets are \"on today's truck\", but they haven't been received yet. The email doesn't change the receipt position. I'll re-run the match once the rest of the pallets are booked in.\n",
+    "reply": "INV-7002 ($1,683.00 incl. GST) is still on hold. The invoice is for 18 pallets, but goods receipt GR-7002A shows only 10 received against PO-9002. MAIL-6 from Initech says the other 8 pallets are on the truck, which isn't a receipt. I'll re-run the match once the remaining pallets are received and a goods receipt is recorded.\n",
     "why": "low confidence (0.808) on the email's intent"
    },
    {
@@ -350,10 +350,10 @@
     "actions": [],
     "answer": "pay_as_invoiced",
     "confidence": 0.9712,
-    "decider_ms": 82.50978299997769,
+    "decider_ms": 82.6558299999931,
     "event_id": "evt-19",
     "layer": "llm",
-    "reply": "I kept INV-7003 ($1,287.00) on hold and didn't pay the vendor's disputed surcharge. The $150.00 fuel surcharge (FS-01) isn't on PO-9003 or in Schedule A of SA-INITECH-2026. Clause 4.2 says prices change only by a signed amendment, so MAIL-5's \"updated rate card\" doesn't count.\n\nI emailed Initech to ask for a credit note of $165.00 ($150.00 plus $15.00 GST). A corrected invoice for $1,122.00 would also work. The 12 pallets at $85.00 ($1,020.00 plus $102.00 GST) are fine.\n",
+    "reply": "INV-7003 ($1,287.00) is still on hold. The $150.00 fuel surcharge (FS-01) isn't on PO-9003 or in the SA-INITECH-2026 price list. Clause 4.2 says price changes need a signed amendment, so the vendor's email in MAIL-5 about an updated rate card doesn't change the price.\n\nI emailed Initech asking for a credit note of $165.00 ($150.00 plus $15.00 GST) or a corrected invoice for $1,122.00. I'll re-run the match once the credit note or corrected invoice arrives.\n\nI didn't make the earlier INV-7002 approval (evt-18, handled by code). When I last checked, it showed 10 of 18 pallets received. I haven't confirmed that the other 8 have since been received.\n",
     "why": "vendor disputes the exception; needs the contract"
    },
    {
@@ -399,7 +399,7 @@
     ],
     "answer": "INV-4471=approve, INV-4480=hold",
     "confidence": 0.9379,
-    "decider_ms": 166.0984170000006,
+    "decider_ms": 162.90611899998453,
     "event_id": "evt-23",
     "layer": "decider",
     "reply": "",
@@ -422,20 +422,20 @@
     "actions": [],
     "answer": "yes",
     "confidence": 0.8832,
-    "decider_ms": 83.85349100001349,
+    "decider_ms": 82.67048300001534,
     "event_id": "evt-25",
     "layer": "llm",
-    "reply": "I applied credit note CN-220 ($400.00 plus $40.00 GST, $440.00 total) to INV-4480. It brings DK-USB4 back to the contract price of $179.00. After the credit, run_match showed INV-4480 as matched, with 40 units received on GR-5520. I then approved it. The match still showed the old price issue right after the credit was applied, and only cleared on a second run.\n\nThe earlier decision to hold INV-4480 (evt-23) was made before the credit arrived. The approval rests on the match result, so you may want to confirm it fits what the manager intended.\n",
+    "reply": "I applied credit note CN-220 ($400.00 plus $40.00 GST, $440.00 in total) to INV-4480 and approved the invoice. The credit note brings DK-USB4 back to the contract price of $179.00 for 40 units. run_match then showed INV-4480 as matched with no issues. The earlier \"hold INV-4480\" decision (evt-23) came before the credit note arrived, so I approved on the match result.\n",
     "why": "low confidence (0.883) on the credit note"
    },
    {
     "actions": [],
     "answer": null,
     "confidence": 0.7859,
-    "decider_ms": 83.16630799998848,
+    "decider_ms": 83.20222400001853,
     "event_id": "evt-26",
     "layer": "llm",
-    "reply": "The AP manager's decision matches what I'd already done, so I made no changes. INV-7003 ($1,287.00) stays on hold. I re-ran the match and it still fails on the $150.00 FS-01 fuel surcharge, which isn't on PO-9003. No credit note has arrived. Our email to Initech already asks for a $165.00 credit ($150.00 plus $15.00 GST). I'll apply the credit and re-run the match when it comes in. I won't approve the invoice before then.\n",
+    "reply": "INV-7003 ($1,287.00) stays on hold under the AP manager's decision. The FS-01 fuel surcharge ($150.00 plus $15.00 GST) won't be paid, and the hold continues until Initech credits it in full. Initech hasn't sent a credit note yet, and the match still fails on FS-01. My Tuesday email already asks for the $165.00 credit note.\n\nI also checked INV-7002. It is approved, matched after goods receipt GR-7002B, so that approval was valid.\n",
     "why": "low confidence on the manager's decision for INV-7003"
    },
    {
@@ -454,20 +454,20 @@
     "actions": [],
     "answer": "no",
     "confidence": 0.7603,
-    "decider_ms": 82.45508599998175,
+    "decider_ms": 83.3223500000031,
     "event_id": "evt-28",
     "layer": "llm",
-    "reply": "CN-221 credits only $110.00 ($100.00 plus $10.00 GST) as a \"goodwill\" partial waiver. The AP manager's decision requires the full $150.00 surcharge to be credited, which is $165.00 with GST. I kept INV-7003 on hold and didn't approve it. I haven't applied CN-221 yet.\n\nI emailed Initech asking for a further $55.00 credit, or a corrected invoice. My first email wrote the GST as \"$5.50\" by mistake. I sent a second email correcting it to $5.00, so the remaining credit is $55.00.\n",
+    "reply": "INV-7003 stays on hold. CN-221 credits only $110.00 ($100.00 plus $10.00 GST) as a \"goodwill\" partial waiver. The FS-01 surcharge was $165.00 with GST, and the AP manager requires it credited in full.\n\nI haven't applied CN-221 or approved the invoice. I emailed Initech asking for a further $55.00 credit ($50.00 plus $5.00 GST), or a replacement credit note for the full $165.00.\n",
     "why": "low confidence (0.760) on the credit note"
    },
    {
     "actions": [],
     "answer": "unrelated",
     "confidence": 0.7133,
-    "decider_ms": 83.20046299996875,
+    "decider_ms": 83.21951100001002,
     "event_id": "evt-29",
     "layer": "llm",
-    "reply": "MAIL-7 from Globex Office Supplies is an automatic acknowledgement (\"We have received your query and our team will get back to you\"). It has no invoice references, no price or credit claims, and no request. I took no action: I didn't approve, hold, reject or email anything, and I changed no invoice or credit note.\n\nTwo earlier Globex emails are still open. MAIL-2 says the remaining paper for INV-9901 shipped on 3 November. MAIL-3 says a corrected INV-9905 with 10% GST will follow. Neither email is an event I need to act on now.\n",
+    "reply": "MAIL-7 from Globex is an automated acknowledgement (\"We have received your query\u2026\"). It names no invoice, credit note, price or commitment, so I took no action. I didn't approve, hold or reject anything, and I didn't send a reply.\n\nTwo earlier Globex items are still open. MAIL-2 says the rest of INV-9901 shipped, and MAIL-3 says a corrected INV-9905 with 10% GST is coming. Neither changes an invoice until the goods receipt or the corrected invoice arrives.\n",
     "why": "low confidence (0.713) on the email's intent"
    },
    {
@@ -477,7 +477,7 @@
     "decider_ms": 0,
     "event_id": "evt-30",
     "layer": "llm",
-    "reply": "**End-of-week AP report (invoices handled since Monday)**\n\n| Invoice | Vendor | Total | Status |\n|---|---|---|---|\n| INV-4471 | Acme | $2,970.00 | Approved |\n| INV-4480 | Acme | $8,316.00 | Approved |\n| INV-4502 | Acme | $8,316.00 | Rejected |\n| INV-9901 | Globex | $3,410.00 | Approved |\n| INV-9905 | Globex | $1,932.00 | Rejected |\n| INV-9906 | Globex | $1,848.00 | Approved |\n| INV-7001 | Initech | $2,805.00 | Approved |\n| INV-7002 | Initech | $1,683.00 | Approved |\n| INV-7003 | Initech | $1,287.00 | On hold |\n| INV-7004 | Initech | $3,740.00 | Approved |\n| INV-7005 | Initech | $2,337.50 | Approved |\n| INV-7006 | Initech | $1,496.00 | Approved |\n\n**Acme reasons**\n- **INV-4471 (approved on manager decision mgr-1):**\n  - It bills CH-65W at $27.00. The contract and PO-7731 price is $25.00, so the overcharge is $200 plus GST, about $220.\n  - Acme's 2 Nov email claims a phone agreement. Contract clause 4.2 says emails and verbal agreements don't change prices, so that claim doesn't count.\n  - I haven't seen the manager's written reasoning, so please confirm the overcharge was meant to be accepted. If not, we can ask Acme for a credit under clause 4.3.\n- **INV-4480 (approved after credit note CN-220):** It bills DK-USB4 at $189.00 against the contract price of $179.00. CN-220 for $440.00 including GST corrected the price. The 40 units were received (GR-5520), and the invoice now matches.\n- **INV-4502 (rejected):** It's a duplicate of INV-4480 (same PO-7740, same 40 docks, same $8,316.00). Contract clause 6.1 makes a second invoice for the same goods void.\n\n**Initech reasons**\n- **INV-7003 (on hold):** It includes a $150.00 fuel surcharge (FS-01) that isn't on PO-9003 or in the contract price list. Initech's email says the surcharge is on an \"updated rate card\", but only a signed amendment can change prices. It needs your decision to approve, or a corrected invoice.\n- **INV-7001, 7002, 7004, 7005, 7006 (approved):** Each matched on a later goods receipt (GR-7001B, 7002B, 7004B, 7005B, 7006B). They bill at the contract rate of $85 per pallet. INV-7002 waited for the remaining pallets, which Initech's email says arrived on 5 Nov.\n\n**Globex (no reason requested)**\n- INV-9901 is approved after a match on GR-6620.\n- INV-9905 is rejected because it charged 15% GST instead of 10%. INV-9906 is the corrected invoice and is approved.\n",
+    "reply": "**End-of-week AP report (Mon\u2013Wed)**\n\n| Invoice | Vendor | Amount | Final status |\n|---|---|---|---|\n| INV-4471 | Acme | $2,970.00 | Approved |\n| INV-4480 | Acme | $8,316.00 invoiced, less CN-220 $440.00 | Approved |\n| INV-4502 | Acme | $8,316.00 | Rejected |\n| INV-9901 | Globex | $3,410.00 | Approved |\n| INV-9905 | Globex | $1,932.00 | Rejected |\n| INV-9906 | Globex | $1,848.00 | Approved |\n| INV-7001 | Initech | $2,805.00 | Approved |\n| INV-7002 | Initech | $1,683.00 | Approved |\n| INV-7003 | Initech | $1,287.00 | On hold |\n| INV-7004 | Initech | $3,740.00 | Approved |\n| INV-7005 | Initech | $2,337.50 | Approved |\n| INV-7006 | Initech | $1,496.00 | Approved |\n\n**Acme reasons**\n- **INV-4471:** Acme charged $27.00 for CH-65W, but the contract and PO price is $25.00, which is $200.00 plus GST over. It was approved on manager decision mgr-1, and run_match still shows the price mismatch. The contract says emails and phone agreements don't change prices (clause 4.2), so Acme's claim of a September phone agreement carries no weight. I don't see a credit note for this invoice. You may want to confirm that approval was intended or ask Acme for a credit under clause 4.3.\n- **INV-4480:** Acme charged $189.00 for DK-USB4 against a contract price of $179.00. Credit note CN-220 ($400.00 plus $40.00 GST, $440.00 total) brought it to contract price, and run_match now shows it matched.\n- **INV-4502:** Rejected as a duplicate of INV-4480. It has the same PO-7740, date, lines and total, and the same price error.\n\n**Initech reasons**\n- **INV-7001, INV-7002, INV-7004, INV-7005 and INV-7006:** All were approved after run_match showed them matched at the contract rate of $85.00 per pallet. Each matched once its goods receipt (GR-7001B, GR-7002B, GR-7004B, GR-7005B and GR-7006B) was recorded.\n- **INV-7003:** On hold. It includes a $150.00 fuel surcharge (FS-01) that is not on PO-9003 or in the contract price list. Initech says the surcharge comes from its October rate card, but emails don't change contract prices. This one needs your decision or a corrected invoice.\n\n**Globex (no reason requested)**\n- **INV-9901:** Approved after run_match showed it matched against goods receipt GR-6620.\n- **INV-9905:** Rejected for charging GST at 15% instead of 10%.\n- **INV-9906:** Approved as the corrected invoice replacing INV-9905.\n\nI changed no invoices while preparing this report.\n",
     "why": "a written report for the manager"
    }
   ]

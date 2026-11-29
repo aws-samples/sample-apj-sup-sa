@@ -28,8 +28,8 @@ prompt caching on in every mode:
 |---|---|---|---|
 | Checks passed | 15/15 | **15/15** | **15/15** |
 | Claude model calls | 96 | 29 (−70%) | 30 (−69%) |
-| Claude input tokens (cache-weighted) | 649,279 | 143,156 (−78%) | 141,903 (−78%) |
-| Time for the week | 169 s | 89 s | 96 s (through the queue) |
+| Claude input tokens (cache-weighted) | 649,279 | 143,156 (−78%) | 146,571 (−77%) |
+| Time for the week | 169 s | 89 s | 106 s (through the queue) |
 | Events per layer | Claude 30 | code 18 · Decider 3 · Claude 9 | code 18 · Decider 3 · Claude 9 |
 
 How to read this:
@@ -105,7 +105,7 @@ Amazon S3 and run state in Amazon DynamoDB. For a real deployment, implement the
 
 ## Try it locally
 
-Prerequisites: Python 3.10+, Python 3.12 for the Decider server, [uv](https://docs.astral.sh/uv/), about 6 GB of
+Prerequisites: Python 3.11+, Python 3.12 for the Decider server, [uv](https://docs.astral.sh/uv/), about 6 GB of
 free memory, and AWS credentials with Amazon Bedrock access to an Anthropic Claude model (default
 `us.anthropic.claude-sonnet-5-5`, us-west-2). Section 4 of the notebook lists the exact AWS Identity and Access Management (IAM) permissions.
 

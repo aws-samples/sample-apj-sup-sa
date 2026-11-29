@@ -12,8 +12,10 @@ BUILD="$ROOT/infra/build"
 rm -rf "$BUILD" && mkdir -p "$BUILD/agentcore" "$BUILD/router" "$BUILD/reference"
 PIP=(uv pip install --python-platform aarch64-manylinux2014 --python-version 3.12 --only-binary=:all: --quiet)
 
-"${PIP[@]}" --target "$BUILD/agentcore" "strands-agents==1.65.0" "bedrock-agentcore>=1.26" "pyyaml>=6.0" "httpx>=0.27" "boto3>=1.40"
-"${PIP[@]}" --target "$BUILD/router" "pyyaml>=6.0" "httpx>=0.27" "boto3>=1.40"
+# Same exact pins as requirements.txt, so local and cloud run the same versions.
+"${PIP[@]}" --target "$BUILD/agentcore" -r "$ROOT/requirements.txt"
+grep -E '^(boto3|httpx|pyyaml)==' "$ROOT/requirements.txt" > "$BUILD/router-requirements.txt"   # the router needs only these
+"${PIP[@]}" --target "$BUILD/router" -r "$BUILD/router-requirements.txt"
 
 copy_code() {
   local dest="$1"
