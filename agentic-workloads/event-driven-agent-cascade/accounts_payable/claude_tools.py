@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
-"""Strands tools for the Claude agent, over any ``APSystem`` (in memory locally, DynamoDB + S3 in the cloud)."""
+"""Strands tools for the Claude agent, over any ``APSystem`` (in memory locally, Amazon DynamoDB and Amazon S3 in the cloud)."""
 from __future__ import annotations
 
 from strands import tool

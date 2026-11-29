@@ -1,10 +1,10 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
-"""Client for Strands Decider's System One API (``POST /v1/systemone``).
+"""Client for the Strands Decider System One API (``POST /v1/systemone``).
 
 Two transports, one request format:
   * local HTTP   - ``strands-decider serve ... --host 127.0.0.1 --port 8000``
-  * SageMaker    - a real-time endpoint running the Decider container (IAM-signed InvokeEndpoint)
+  * Amazon SageMaker AI - a real-time endpoint running the Decider container (IAM-signed InvokeEndpoint)
 
 Configure with ``DECIDER_URL`` or ``DECIDER_SAGEMAKER_ENDPOINT``.
 """
@@ -80,7 +80,7 @@ class DeciderClient:
         return self._parse(raw, questions, latency_ms)
 
     def _invoke(self, body: dict) -> dict:
-        """Send the request. The body is identical for both transports: Decider's System One format."""
+        """Send the request. The body is identical for both transports: the Decider System One format."""
         if self.sagemaker_endpoint:
             # The client is created on first use, so local mode never needs AWS credentials here.
             if self._sagemaker is None:

@@ -1,4 +1,4 @@
-# Event-driven agent cascade: code, Strands Decider and Claude
+# Event-driven agent cascade: code, Strands Decider and Anthropic Claude
 
 An event-driven agent does not need a large language model (LLM) for every event. This sample
 routes each event through a **confidence-gated cascade**, cheapest layer first:
@@ -7,7 +7,7 @@ routes each event through a **confidence-gated cascade**, cheapest layer first:
 |---|---|---|
 | **1. Code** | Identity and deterministic steps: which exception or invoice, the 3-way match, policy actions | A goods receipt arrives → re-run the match → matched → approve |
 | **2. [Strands Decider](https://github.com/strands-labs/strands-decider)** | Routine judgments on short text, acted on only at confidence ≥ 0.9 | "Will issue a corrected invoice" → keep on hold; "Approve INV-4471, hold INV-4480" → act per invoice |
-| **3. Claude** on Amazon Bedrock | Reasoning, and any judgment below the threshold | "Pay as invoiced, the price was agreed by phone" → read the contract, ask the manager |
+| **3. Anthropic Claude** on Amazon Bedrock | Reasoning, and any judgment below the threshold | "Pay as invoiced, the price was agreed by phone" → read the contract, ask the manager |
 
 The rule behind it: **code for identity, a decision model for judgment, an LLM for reasoning.**
 
@@ -21,27 +21,27 @@ Amazon SQS, AWS Lambda, Amazon SageMaker AI and Amazon Bedrock AgentCore Runtime
 ## Results
 
 One week of AP events (`eval/events/ap_week.json`): 30 events across three vendors, checked by
-code (15 checks: final invoice statuses, approval ordering, report contents). Claude Sonnet 5.5 with prompt
-caching on in every mode:
+code (15 checks: final invoice statuses, approval ordering, report contents). Anthropic Claude Sonnet 5.5 with
+prompt caching on in every mode:
 
 | | Claude handles every event | **Cascade, local** | **Cascade, cloud** |
 |---|---|---|---|
 | Checks passed | 15/15 | **15/15** | **15/15** |
-| Claude model calls | 96 | 30 (−69%) | 29 (−70%) |
-| Claude input tokens (cache-weighted) | 649,279 | 143,614 (−78%) | 147,658 (−77%) |
-| Time for the week | 169 s | 78 s | 95 s (through the queue) |
+| Claude model calls | 96 | 29 (−70%) | 30 (−69%) |
+| Claude input tokens (cache-weighted) | 649,279 | 143,156 (−78%) | 141,903 (−78%) |
+| Time for the week | 169 s | 89 s | 96 s (through the queue) |
 | Events per layer | Claude 30 | code 18 · Decider 3 · Claude 9 | code 18 · Decider 3 · Claude 9 |
 
 How to read this:
 
-- **No wrong automated action.** Decider acted on 3 events, all correctly. In 4 more it gave the correct
-  answer at confidence 0.79–0.90, below the 0.9 threshold, so they went to Claude: routing matched our
-  labels on 26 of 30 events (87%), and the 4 differences are safe escalations. Tune the threshold on your
+- **In this test, no automated action was wrong.** Decider acted on 3 events, all correctly. On 4 more its
+  confidence was 0.79–0.90, below the 0.9 threshold, so they went to Claude: routing matched our labels on 26
+  of 30 events (87%), and the 4 differences are escalations to Claude, not wrong actions. Tune the threshold on your
   own data, not on this test.
 - **Cache-weighted** input counts cache reads at 0.1x and cache writes at 1.25x of the base input price;
-  check current pricing for your model. Decider's hosting cost is not included.
+  check current pricing for your model. The hosting cost of Decider is not included.
 - Local runs used Decider on an Apple M4 (`--device mps`); cloud used `ml.g5.xlarge` (A10G). A Decider call
-  took about 0.3 s on the endpoint.
+  took about 0.3 s on that endpoint.
 
 ## How it works
 
@@ -81,7 +81,7 @@ A Decider request is a short state and closed questions; a manager decision abou
 
 ### The AP system and the events
 
-`accounts_payable/ap_system.py` is the AP system the router and Claude's tools work against, with two kinds of data:
+`accounts_payable/ap_system.py` is the AP system that the router and the tools Claude uses work against, with two kinds of data:
 
 - **Reference data, seeded once** (`accounts_payable/data/ap.json`): vendors, contracts, POs, goods receipts, invoices,
   emails and credit notes. Each record has `received_at`, and reads return only records received by the
@@ -99,7 +99,7 @@ Amazon S3 and run state in Amazon DynamoDB. For a real deployment, implement the
    manager's decision, because it never saw that event. The fix: a business rule in the AP system (an
    approved or rejected invoice changes only through a manager decision) and an activity digest in every
    escalation.
-2. **Never ask the decision model about identity.** Telling "exception EX-01 for INV-4471" from "exception
+2. **Don't ask the decision model about identity.** Telling "exception EX-01 for INV-4471" from "exception
    EX-02 for INV-4480" is exact matching for code. In [the experiment](experiments/context_offloading/README.md)
    Decider got that right 25% of the time, against 11 of 11 on short semantic judgments.
 
@@ -107,7 +107,7 @@ Amazon S3 and run state in Amazon DynamoDB. For a real deployment, implement the
 
 Prerequisites: Python 3.10+, Python 3.12 for the Decider server, [uv](https://docs.astral.sh/uv/), about 6 GB of
 free memory, and AWS credentials with Amazon Bedrock access to an Anthropic Claude model (default
-`us.anthropic.claude-sonnet-5-5`, us-west-2). The notebook's section 4 lists the exact IAM permissions.
+`us.anthropic.claude-sonnet-5-5`, us-west-2). Section 4 of the notebook lists the exact AWS Identity and Access Management (IAM) permissions.
 
 **Credentials and Region.** The sample uses the standard
 [boto3 credential chain](https://boto3.amazonaws.com/v1/documentation/api/latest/guide/credentials.html), so
@@ -153,7 +153,7 @@ export AWS_REGION=us-west-2
 aws sts get-caller-identity           # optional: confirms the credentials work
 
 pytest                                # unit tests: no AWS, no Decider (about 1 second)
-jupyter lab walkthrough.ipynb         # MODE = "local", then Run > Run All Cells (about 2 minutes)
+jupyter lab walkthrough.ipynb         # MODE = "local", then Run > Run All Cells (about 2 to 3 minutes)
 ```
 
 [`walkthrough.ipynb`](walkthrough.ipynb) (saved with the outputs of a local run) explains the use case and
@@ -189,17 +189,18 @@ bash infra/deploy.sh
 [`infra/deploy.sh`](infra/deploy.sh) does every step and skips the ones already done, so you can run it again
 after a failure:
 
-1. creates `.venv` if it is missing and installs the requirements, including the CDK app's;
+1. creates `.venv` if it is missing and installs the requirements, including those of the AWS Cloud
+   Development Kit (AWS CDK) app;
 2. checks your credentials and Region;
-3. bootstraps the CDK in the account and Region if needed;
+3. bootstraps the AWS CDK in the account and Region if needed;
 4. deploys the Strands Decider SageMaker endpoint with the upstream
    [Strands Decider SageMaker stack](https://github.com/strands-labs/strands-decider/tree/main/deploy/sagemaker)
    (fetched into `infra/vendor/` at a pinned commit), or reuses the endpoint if it already exists;
 5. builds the deployment packages (`infra/build_packages.sh`: Linux arm64 wheels, no Docker);
 6. deploys the sample's stack (`infra/app.py`).
 
-CDK asks before it creates IAM permissions; answer `y`. To run without prompts, set
-`CDK_REQUIRE_APPROVAL=never`.
+The AWS CDK asks before it creates IAM permissions; review them, then answer `y`. To run without prompts
+after you have reviewed the IAM changes, set `CDK_REQUIRE_APPROVAL=never`.
 
 **Pick the Decider instance** with `DECIDER_INSTANCE` (default `ml.m5.2xlarge`). The endpoint bills for every
 hour it runs, whether or not events arrive (on-demand, us-west-2, November 2026; check
@@ -208,7 +209,7 @@ hour it runs, whether or not events arrive (on-demand, us-west-2, November 2026;
 | Instance | Per hour | Per day idle | Decider call | Notes |
 |---|---|---|---|---|
 | `ml.m5.2xlarge` (CPU, default) | $0.461 | $11.06 | about 2.5 s (3 questions) | No GPU quota needed; the image is built in AWS CodeBuild during the deploy |
-| `ml.g6.xlarge` (L4 GPU) | $1.1267 | $27.04 | not measured | Newer and cheaper than `ml.g5`; often less capacity |
+| `ml.g6.xlarge` (L4 GPU) | $1.1267 | $27.04 | not measured | Lower price than `ml.g5`; capacity varies by Region |
 | `ml.g5.xlarge` (A10G GPU) | $1.408 | $33.79 | about 0.3 s | The instance the results above ran on |
 
 ```bash
@@ -230,11 +231,12 @@ Or open the notebook (`jupyter lab walkthrough.ipynb`, after `pip install -r req
 set `MODE = "cloud"` and run all cells. In cloud mode the notebook needs no local Decider server; the
 identity running it needs the cloud-mode permissions in the notebook's section 4.
 
-Nothing is public: the bucket blocks public access and requires TLS, the queue and table are reachable only
+The stack creates no public endpoints: the bucket blocks public access and requires TLS, the queue and table are reachable only
 with IAM credentials, and the router and the agent each have a role limited to what they call.
 
 **Clean up** as soon as you are done; the Decider endpoint bills by the hour even when idle. The sample's own
-stack (SQS, Lambda, DynamoDB on demand, S3, AgentCore Runtime) costs close to nothing when idle.
+stack (Amazon SQS, AWS Lambda, Amazon DynamoDB on demand, Amazon S3, Amazon Bedrock AgentCore Runtime) has no
+hourly charge when idle; storage, logging and request charges still apply. Check current pricing.
 
 ```bash
 bash infra/destroy.sh               # asks for "yes", then deletes the sample's stack and the Decider endpoint
@@ -290,7 +292,7 @@ walkthrough.ipynb     the guided notebook
 - One synthetic domain and one week of events; tune thresholds and questions on your own data.
 - A vendor's Claude session lives in one AgentCore runtime session; work spanning longer than a session
   would need its conversation persisted (for example with a Strands session manager).
-- Decider's accuracy was measured on short states; long or multi-topic text should go to the LLM.
+- The accuracy of Decider was measured on short states; long or multi-topic text should go to the LLM.
 
 ## Security
 

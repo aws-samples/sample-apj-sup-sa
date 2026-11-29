@@ -1,14 +1,14 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
-"""CDK app for the cloud mode of the event-driven agent cascade.
+"""AWS Cloud Development Kit (AWS CDK) app for the cloud mode of the event-driven agent cascade.
 
-    events -> Amazon SQS (FIFO) -> AWS Lambda router (code + Strands Decider on SageMaker)
+    events -> Amazon SQS (FIFO) -> AWS Lambda router (code + Strands Decider on Amazon SageMaker AI)
                                         | escalations only
                                         v
                          Amazon Bedrock AgentCore Runtime: Claude agent (one session per run and vendor)
     AP system: reference data in Amazon S3 (seeded once), run state in Amazon DynamoDB (per run_id, TTL)
 
-Nothing is public: the queue, table and bucket are private, and every call is IAM-authorized.
+The stack creates no public endpoints: the queue, table and bucket are private, and calls require IAM credentials.
 Build the packages first: infra/build_packages.sh. Strands Decider is deployed separately with the
 upstream Strands Decider SageMaker stack; pass its endpoint name with -c decider_endpoint=<name>.
 """
@@ -40,6 +40,12 @@ def runtime_name(stack_name: str) -> str:
     return ("ap_" + re.sub(r"[^A-Za-z0-9]", "_", stack_name))[:48]
 
 
+def skip_checks(construct, **reasons: str) -> None:
+    """Record Checkov checks that do not apply to this sample, with the reason, in the template metadata."""
+    resource = construct if isinstance(construct, cdk.CfnResource) else construct.node.default_child
+    resource.add_metadata("checkov", {"skip": [{"id": check, "comment": why} for check, why in reasons.items()]})
+
+
 class CascadeStack(cdk.Stack):
     """Everything cloud mode needs, except the Decider endpoint (deployed with the upstream Strands Decider stack)."""
     def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
@@ -53,9 +59,11 @@ class CascadeStack(cdk.Stack):
             block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
             encryption=s3.BucketEncryption.S3_MANAGED,
             enforce_ssl=True,
+            versioned=True,
             removal_policy=RemovalPolicy.DESTROY,
             auto_delete_objects=True,
         )
+        skip_checks(bucket, CKV_AWS_18="Reference data for a sample, written only by the stack; enable access logging for real data.")
         s3deploy.BucketDeployment(
             self, "SeedReferenceData",
             sources=[s3deploy.Source.asset(str(BUILD / "reference"))],
@@ -68,8 +76,10 @@ class CascadeStack(cdk.Stack):
             sort_key=dynamodb.Attribute(name="key", type=dynamodb.AttributeType.STRING),
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
             time_to_live_attribute="expires_at",
+            point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(point_in_time_recovery_enabled=True),
             removal_policy=RemovalPolicy.DESTROY,
         )
+        skip_checks(table, CKV_AWS_119="Encrypted with an AWS owned key; use a customer managed AWS KMS key if your policy requires one.")
 
         # ---------------------------------------------------------- Claude agent on AgentCore Runtime
         agent_code = assets.Asset(self, "AgentCode", path=str(BUILD / "agentcore.zip"))
@@ -125,7 +135,6 @@ class CascadeStack(cdk.Stack):
             environment_variables={"RUN_STATE_TABLE": table.table_name, "REFERENCE_BUCKET": bucket.bucket_name,
                                    "AGENT_MODEL_ID": model_id},
         )
-        runtime.node.add_dependency(agent_role)
 
         # ---------------------------------------------------------- event queue and Lambda router
         dlq = sqs.Queue(self, "EventDLQ", fifo=True, encryption=sqs.QueueEncryption.SQS_MANAGED,
@@ -151,6 +160,8 @@ class CascadeStack(cdk.Stack):
             },
         )
         router.add_event_source(sources.SqsEventSource(queue, batch_size=1))
+        for q in (queue, dlq):
+            skip_checks(q, CKV_AWS_27="Encrypted with SQS managed server-side encryption (SSE-SQS).")
         table.grant_read_write_data(router)
         bucket.grant_read(router, "reference/*")
         router.add_to_role_policy(iam.PolicyStatement(
@@ -161,6 +172,17 @@ class CascadeStack(cdk.Stack):
             actions=["bedrock-agentcore:InvokeAgentRuntime"],
             resources=[runtime.attr_agent_runtime_arn, f"{runtime.attr_agent_runtime_arn}/*"],
         ))
+
+        # Every Lambda function in the stack, including the ones the AWS CDK adds for the S3 seed and clean-up.
+        for function in [c for c in self.node.find_all()
+                         if isinstance(c, cdk.CfnResource) and c.cfn_resource_type == "AWS::Lambda::Function"]:
+            skip_checks(
+                function,
+                CKV_AWS_115="Concurrency is bounded by the FIFO queue (one message group per run); no reserved concurrency needed.",
+                CKV_AWS_116="The router's failed messages go to the SQS dead-letter queue; the other functions are AWS CDK deploy helpers.",
+                CKV_AWS_117="Calls only AWS service APIs over TLS with IAM; no VPC resources to reach.",
+                CKV_AWS_173="Environment variables hold resource names only, no secrets; encrypted at rest by Lambda.",
+            )
 
         for name, value in {
             "EventQueueUrl": queue.queue_url, "RunStateTableName": table.table_name,

@@ -1,6 +1,6 @@
 | Target | Mode | Checks passed | Claude model calls | Billed Claude input (cache-weighted) | Decider calls | Seconds |
 |---|---|---|---|---|---|---|
-| cloud | cascade | 15/15 | 29 | 147,658 | 11 | 95.4 |
+| cloud | cascade | 15/15 | 30 | 141,903 | 11 | 95.8 |
 
 cloud cascade run 1: routing 87%; code 18, Decider 3, Claude 9
 - misrouted evt-11: got llm/unrelated (0.8954), expected {'layer': 'decider', 'answer': 'unrelated'}

@@ -7,7 +7,7 @@ pay off. This folder keeps the code and results so you can check our conclusion.
 
 ## What we compared
 
-Two accounts payable event streams (`ap_scenarios/`), 8 strategies, 2 runs each, Claude Sonnet 5.5:
+Two accounts payable event streams (`ap_scenarios/`), 8 strategies, 2 runs each, Anthropic Claude Sonnet 5.5:
 
 | Strategy | Checks passed | Input tokens / stream | Billed input (cache-weighted) | Seconds / stream |
 |---|---|---|---|---|
@@ -25,16 +25,16 @@ Full results: `results/events_summary.md` and `results/events_results.json`.
 
 ## What we learned
 
-1. **Prompt caching beat every pruning strategy by far**, and it does not change the context.
+1. **Prompt caching had the lowest billed input of the strategies tested**, and it does not change the context.
 2. **Pruning on top of caching made it worse** (task-aware + caching cost 13% more than caching
    alone): every change in the middle of the context invalidates the cache from that point on.
-3. **Strands Decider is the wrong tool for tracking tasks in ID-keyed events.** It matched our
+3. **In our test, Strands Decider did not fit task tracking in ID-keyed events.** It matched our
    expected task labels 25% of the time: "new exception EX-01 for INV-4471" and "new exception
-   EX-02 for INV-4480" mean the same thing and differ only by IDs, so it merged them and never
-   closed them. Code resolves identity exactly; a decision model should not be asked to.
+   EX-02 for INV-4480" mean the same thing and differ only by IDs, so it merged them and did not
+   close them. Code resolves identity exactly; a decision model should not be asked to.
 4. **The same model scored 11 of 11 on short semantic judgments** (what a vendor email asks for,
    what a manager decided per invoice, whether a credit note covers an overcharge), at about
-   200 ms. That is where the cascade in this sample uses it.
+   200 ms per call on an Apple M4. That is where the cascade in this sample uses it.
 
 ## Running it
 

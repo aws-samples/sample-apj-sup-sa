@@ -36,7 +36,7 @@ from .decider_client import DeciderClient, DeciderError
 POLICY_FILE = Path(__file__).resolve().parent / "routing_policy.yaml"
 INVOICE_ID = re.compile(r"\bINV-\d{4}\b")  # how invoice IDs look inside free text such as emails
 
-# The escalation callback: escalate(message, vendor_id) -> Claude's reply.
+# The escalation callback: escalate(message, vendor_id) -> the reply from Claude.
 # vendor_id lets the caller keep one Claude conversation per vendor ("all" for reports).
 # Locally it calls a Strands agent in process; in the cloud it invokes AgentCore Runtime.
 Escalate = Callable[[str, str], str]
@@ -48,11 +48,11 @@ class RoutingOutcome:
 
     event_id: str
     layer: str = "code"  # which layer handled it: "code", "decider" or "llm" (Claude)
-    answer: str | None = None  # Decider's answer, when Decider was asked
-    confidence: float | None = None  # Decider's confidence in that answer
+    answer: str | None = None  # the Decider answer, when Decider was asked
+    confidence: float | None = None  # the Decider confidence in that answer
     actions: list[str] = field(default_factory=list)  # what code did, e.g. ["approve INV-9901"]
     why: str | None = None  # why it was escalated to Claude, if it was
-    reply: str = ""  # Claude's reply, if escalated
+    reply: str = ""  # the reply from Claude, if escalated
     decider_ms: float = 0.0  # time spent in Decider
 
 
@@ -71,7 +71,7 @@ class CascadeRouter:
         self.escalate_fn = escalate
         self.decider = decider or DeciderClient()
         self.policy = policy or yaml.safe_load(POLICY_FILE.read_text())
-        # Decider's answer is acted on automatically only at or above this confidence.
+        # A Decider answer is acted on automatically only at or above this confidence.
         self.threshold = float(self.policy["confidence_threshold"])
 
     # ------------------------------------------------------------------ entry point
@@ -182,7 +182,7 @@ class CascadeRouter:
         if out.layer == "llm":  # Decider unavailable: already escalated
             return
         if label is None:  # Decider answered, but not confidently enough to act on
-            return self._escalate(event, out, f"low confidence ({out.confidence:.2f}) on the email's intent", invoices)
+            return self._escalate(event, out, f"low confidence ({out.confidence:.3f}) on the email's intent", invoices)
         self._act(route["when"][label], event, out, invoices)
 
     def _on_credit_note(self, event: dict, route: dict, out: RoutingOutcome) -> None:
@@ -199,7 +199,7 @@ class CascadeRouter:
         if out.layer == "llm":
             return
         if label is None:
-            return self._escalate(event, out, f"low confidence ({out.confidence:.2f}) on the credit note", [inv])
+            return self._escalate(event, out, f"low confidence ({out.confidence:.3f}) on the credit note", [inv])
         decision = route["when"][label]
         if decision["action"] == "apply_credit_and_rematch":
             self.ap.apply_credit(cn_id, inv, by="code")
@@ -288,8 +288,8 @@ class CascadeRouter:
 
     def _escalate(self, event: dict, out: RoutingOutcome, why: str, invoices: list[str], extra: str = "") -> None:
         """Send the event to Claude, with the IDs code resolved, why it was routed, and a digest of
-        what code and Decider did since Claude's last turn (read from the activity log), so Claude
-        never undoes or repeats another layer's work."""
+        what code and Decider did since the last escalation (read from the activity log), so Claude can
+        avoid undoing or repeating another layer's work."""
         if out.layer == "llm":  # already escalated for this event
             return
         out.layer, out.why = "llm", why

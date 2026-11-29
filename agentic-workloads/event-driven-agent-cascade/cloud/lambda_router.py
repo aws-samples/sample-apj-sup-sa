@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT-0
 """AWS Lambda router: one AP event from Amazon SQS (FIFO) per invocation, through the cascade.
 
-Code and Strands Decider (SageMaker endpoint) handle what they can; escalations go to the Claude agent on
+Code and Strands Decider (Amazon SageMaker AI endpoint) handle what they can; escalations go to the Claude agent on
 Amazon Bedrock AgentCore Runtime, one runtime session per (run, vendor). The router keeps no state: the
 clock, statuses and the activity log live in DynamoDB.
 """

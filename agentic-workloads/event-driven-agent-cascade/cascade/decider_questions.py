@@ -12,7 +12,7 @@ Keep states short and options explicit: Decider is a small model built for judgm
 text, not for reading long documents. Identity (which invoice, which exception) is never asked;
 code resolves it from IDs before Decider is called.
 
-Each builder returns ``(state, questions, read)``. ``read(answer)`` turns Decider's response into
+Each builder returns ``(state, questions, read)``. ``read(answer)`` turns the Decider response into
 ``{key: (label, confidence)}``: key ``"*"`` for one-answer questions, the invoice ID for per-invoice ones.
 """
 from __future__ import annotations

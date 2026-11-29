@@ -4,7 +4,7 @@
 
 Payload: {"run_id": "...", "vendor": "V-ACME", "message": "EVENT ..."}. The router invokes one runtime
 session per (run, vendor), so the agent's conversation for a vendor stays in this session's memory
-across events. Tools read and write the AP system in DynamoDB + S3 (agent/ap_system_dynamodb.py).
+across events. Tools read and write the AP system in Amazon DynamoDB and Amazon S3 (accounts_payable/ap_system_dynamodb.py).
 """
 from __future__ import annotations
 

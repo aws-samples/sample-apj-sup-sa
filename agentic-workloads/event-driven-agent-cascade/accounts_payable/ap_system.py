@@ -270,7 +270,7 @@ class APSystem(ABC):
         """Remember that the activity entry ``seq`` was sent to Claude."""
         self._put("last_escalation", seq)
 
-    # ------------------------------------------------------------------ document reads (Claude's tools)
+    # ------------------------------------------------------------------ document reads (tools Claude uses)
 
     def document(self, kind: str, key: str) -> str | None:
         """The full text of a received document (invoice, PO, contract, credit note)."""

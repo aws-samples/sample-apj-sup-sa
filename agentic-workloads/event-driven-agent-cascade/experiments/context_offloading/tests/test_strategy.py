@@ -7,7 +7,7 @@ from offload_helpers import Ctx, FakeDecider, assistant, policy, stash_all, tool
 from experiments.context_offloading.task_aware import TaskAwareOffload
 
 BIG = [{"line": i, "text": "x" * 120} for i in range(40)]  # ~1,500+ tokens
-LONG = "Contract ACME-MSA-2026 clause 4.2 fixes the unit price at $25.00 until 31 December. " * 12  # >200 tokens
+LONG = "Contract SA-ACME-2026 clause 4.2 fixes the unit price at $25.00 until 31 December. " * 12  # >200 tokens
 
 
 def run(coro):

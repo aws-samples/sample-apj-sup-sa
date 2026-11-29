@@ -50,8 +50,8 @@ def build_model(*, caching: bool = True, model_id: str | None = None) -> Bedrock
 
 
 def build_agent(ap: Any, *, caching: bool = True, model_id: str | None = None, **agent_kwargs: Any) -> Agent:
-    """A Strands agent with the AP tools over ``ap`` (an APSystem). Prompt caching is on by default: it was the best
-    measured option."""
+    """A Strands agent with the AP tools over ``ap`` (an APSystem). Prompt caching is on by default: it had the lowest
+    billed input of the options measured in experiments/context_offloading."""
     agent_kwargs.setdefault("conversation_manager", None if "context_manager" in agent_kwargs else NullConversationManager())
     if agent_kwargs["conversation_manager"] is None:
         agent_kwargs.pop("conversation_manager")

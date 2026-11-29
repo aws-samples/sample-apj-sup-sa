@@ -60,7 +60,7 @@ def gr_doc(gr):
 
 def contract_doc(c):
     """Render a supply agreement (price list and clauses) as text."""
-    lines = [f"MASTER SUPPLY AGREEMENT {c['id']}", f"Between {BUYER} and {c['vendor_name']} ({c['vendor_id']}).",
+    lines = [f"SUPPLY AGREEMENT {c['id']}", f"Between {BUYER} and {c['vendor_name']} ({c['vendor_id']}).",
              f"Term: {c['term']}.", "", "SCHEDULE A - PRICE LIST (fixed for the term unless amended under clause 4.2)"]
     for sku, desc, price in c["prices"]:
         lines.append(f"  {sku:<10} {desc:<38} ${price:>8.2f} per unit")
@@ -92,27 +92,27 @@ GLOBEX = {"vendor_id": "V-GLOBEX", "vendor_name": "Globex Office Supplies"}
 INITECH = {"vendor_id": "V-INITECH", "vendor_name": "Initech Logistics"}
 
 contracts = {
-    "V-ACME": {"id": "MSA-ACME-2026", **ACME, "term": "1 January 2026 to 31 December 2026",
+    "V-ACME": {"id": "SA-ACME-2026", **ACME, "term": "1 January 2026 to 31 December 2026",
                "prices": [("CH-65W", "65W USB-C laptop charger", 25.00), ("DK-USB4", "USB4 docking station", 179.00),
                           ("CB-2M", "2 m USB-C cable", 6.50)]},
-    "V-GLOBEX": {"id": "MSA-GLOBEX-2026", **GLOBEX, "term": "1 March 2026 to 28 February 2027",
+    "V-GLOBEX": {"id": "SA-GLOBEX-2026", **GLOBEX, "term": "1 March 2026 to 28 February 2027",
                  "prices": [("PP-A4", "A4 copy paper, ream of 500", 6.20), ("TN-K", "Black toner cartridge", 84.00)]},
-    "V-INITECH": {"id": "MSA-INITECH-2026", **INITECH, "term": "1 July 2026 to 30 June 2027",
+    "V-INITECH": {"id": "SA-INITECH-2026", **INITECH, "term": "1 July 2026 to 30 June 2027",
                   "prices": [("PL-STD", "Standard pallet delivery", 85.00), ("PL-EXP", "Express pallet delivery", 120.00)]},
 }
 INITECH_JOBS = [("7001", 30, 22), ("7002", 18, 10), ("7003", 12, 12), ("7004", 40, 31), ("7005", 25, 20), ("7006", 16, 8)]
 pos = {
-    "PO-7731": {"id": "PO-7731", **ACME, "date": "2026-10-02", "contract": "MSA-ACME-2026",
+    "PO-7731": {"id": "PO-7731", **ACME, "date": "2026-10-02", "contract": "SA-ACME-2026",
                 "lines": [("CH-65W", "65W USB-C laptop charger", 100, 25.00)]},
-    "PO-7740": {"id": "PO-7740", **ACME, "date": "2026-10-06", "contract": "MSA-ACME-2026",
+    "PO-7740": {"id": "PO-7740", **ACME, "date": "2026-10-06", "contract": "SA-ACME-2026",
                 "lines": [("DK-USB4", "USB4 docking station", 40, 179.00)]},
-    "PO-8810": {"id": "PO-8810", **GLOBEX, "date": "2026-10-10", "contract": "MSA-GLOBEX-2026",
+    "PO-8810": {"id": "PO-8810", **GLOBEX, "date": "2026-10-10", "contract": "SA-GLOBEX-2026",
                 "lines": [("PP-A4", "A4 copy paper, ream of 500", 500, 6.20)]},
-    "PO-8815": {"id": "PO-8815", **GLOBEX, "date": "2026-10-12", "contract": "MSA-GLOBEX-2026",
+    "PO-8815": {"id": "PO-8815", **GLOBEX, "date": "2026-10-12", "contract": "SA-GLOBEX-2026",
                 "lines": [("TN-K", "Black toner cartridge", 20, 84.00)]},
 }
 for job, qty, _ in INITECH_JOBS:
-    pos[f"PO-9{job[1:]}"] = {"id": f"PO-9{job[1:]}", **INITECH, "date": "2026-11-01", "contract": "MSA-INITECH-2026",
+    pos[f"PO-9{job[1:]}"] = {"id": f"PO-9{job[1:]}", **INITECH, "date": "2026-11-01", "contract": "SA-INITECH-2026",
                              "lines": [("PL-STD", "Standard pallet delivery", qty, 85.00)]}
 grs = {
     "GR-5512": {"id": "GR-5512", "po": "PO-7731", "date": "2026-10-20", "dock": "D3", "lines": [("CH-65W", "65W USB-C laptop charger", 100)]},

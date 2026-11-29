@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT-0
 """Cloud implementation of the AP system: reference data in Amazon S3, run state in Amazon DynamoDB.
 
-* Reference data is one JSON object in a private S3 bucket (seeded once by infra/seed.py) and is cached
+* Reference data is one JSON object in a private S3 bucket (seeded once by the stack in infra/app.py) and is cached
   per process: Lambda and AgentCore read it once per cold start.
 * Run state lives in one DynamoDB table, partition key ``run_id`` and sort key ``key``:
   ``status#INV-4471``, ``credits#INV-4480``, ``clock``, ``calls#000012``, ``activity#000003``, ...
