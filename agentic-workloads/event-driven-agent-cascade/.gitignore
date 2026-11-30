@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+*.egg-info/
+dist/
+build/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Streamlit
+
+
+# Local dev
+*.log
+.env
+.venv-decider/
+
+# Build output
+infra/build/
+infra/cdk.out/
+.ipynb_checkpoints/
+Untitled*.ipynb
+
+# Upstream Strands Decider checkout used by infra/deploy.sh
+infra/vendor/

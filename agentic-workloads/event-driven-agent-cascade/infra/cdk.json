@@ -1,0 +1,4 @@
+{
+  "app": "../.venv/bin/python app.py",
+  "output": "cdk.out"
+}

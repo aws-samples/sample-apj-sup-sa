@@ -1,0 +1,51 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+#
+# Routing policy for the event-driven AP agent: which layer handles each event.
+#   code     - identity, the 3-way match and deterministic actions (no model call)
+#   decider  - routine judgments on short text (Strands Decider), acted on only above the threshold
+#   llm      - reasoning: the Claude agent, for escalations and low-confidence judgments
+# Thresholds are data: change them here, not in code.
+
+confidence_threshold: 0.9
+auto_approve_max_total: 10000.00
+
+routes:
+  new_exception:
+    by_exception_type:
+      price_mismatch:     {action: hold_and_request_credit}
+      quantity_mismatch:  {action: hold_until_received}
+      tax_mismatch:       {action: hold_and_request_corrected_invoice}
+      unmatched_line:     {action: hold_and_request_justification}
+      possible_duplicate: {action: reject_if_duplicate}
+
+  goods_receipt:
+    action: rematch_and_approve
+
+  corrected_invoice:
+    action: supersede_and_rematch
+
+  vendor_email:
+    question: email_intent
+    when:
+      will_issue_credit: {action: keep_on_hold}
+      delivery_update:   {action: keep_on_hold}
+      unrelated:         {action: ignore}
+      pay_as_invoiced:   {action: escalate, why: "vendor disputes the exception; needs the contract"}
+
+  credit_note:
+    question: covers_full_overcharge
+    when:
+      "yes": {action: apply_credit_and_rematch}
+      "no":  {action: escalate, why: "credit note does not cover the overcharge"}
+
+  manager_decision:
+    question: decision_per_invoice
+    when:
+      approve: {action: approve}
+      hold:    {action: keep_on_hold}
+      reject:  {action: reject}
+
+  report_request:
+    action: escalate
+    why: "a written report for the manager"
