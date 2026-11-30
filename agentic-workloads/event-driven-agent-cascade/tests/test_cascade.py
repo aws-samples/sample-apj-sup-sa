@@ -59,15 +59,16 @@ def test_routine_events_never_reach_claude():
     assert st["INV-9901"] == "approved"  # goods receipt -> rematch -> approve, by code
     assert st["INV-4502"] == "rejected"  # duplicate, by code
     assert st["INV-9905"] == "rejected" and st["INV-9906"] == "approved"
-    assert st["INV-4480"] == "approved"  # credit note covers the overcharge -> apply -> rematch
+    assert st["INV-4480"] == "approved"  # credit note applied -> manager asked -> manager releases
+    assert backend.basis("INV-4480").startswith("approved by manager")
     assert st["INV-7003"] == "on_hold"
-    assert len(backend.activity()) == 30  # every event is in the activity log
+    assert len(backend.activity()) == 31  # every event is in the activity log
 
 
 def test_code_never_asks_decider_about_identity():
     decider = ScriptedDecider()
     run_stream(decider, [])
-    assert decider.calls == 7 + 2 + 2  # 7 emails, 2 credit notes, 2 manager decisions; nothing else
+    assert decider.calls == 7 + 2 + 3  # 7 emails, 2 credit notes, 3 manager decisions; nothing else
 
 
 def test_low_confidence_escalates():

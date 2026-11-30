@@ -80,7 +80,7 @@ class CascadeRouter:
         """Route one event and return what happened. Called once per event, in time order."""
         # "Now" is the event's time: records received later (e.g. tomorrow's email) stay invisible.
         self.ap.set_clock(event["at"])
-        self.ap.begin_event(event["id"])
+        self.ap.begin_event(event["id"], event["type"])
         out = RoutingOutcome(event_id=event["id"])
 
         route = self.policy["routes"].get(event["type"])
@@ -227,12 +227,15 @@ class CascadeRouter:
         out.answer = ", ".join(f"{inv}={label}" for inv, (label, _) in answers.items())
         for inv, (label, _) in answers.items():
             action = route["when"][label]["action"]
-            note = f"manager decision {event.get('request_id', '')}".strip()
+            # Keep the manager's words: a hold's condition ("until Acme issues a credit note") is in the text.
+            note = f"manager decision {event.get('request_id', '')}: {event['text']}"
             # by="manager": this is the one path allowed to change an approved or rejected invoice.
             if action == "approve":
                 self.ap.approve(inv, note, by="manager")
             elif action == "reject":
                 self.ap.reject(inv, note, by="manager")
+            else:  # keep_on_hold: record the manager's hold, so a later goods receipt cannot auto-approve it
+                self.ap.hold(inv, note, by="manager")
             out.actions.append(f"{label} {inv}")
 
     def _on_report_request(self, event: dict, route: dict, out: RoutingOutcome) -> None:
@@ -278,7 +281,17 @@ class CascadeRouter:
         """Approve an invoice in code only if the 3-way match passes and it is within the auto-approve limit."""
         result = self.ap.match(inv)
         total = self.ap.ref["invoices"][inv]["total"]
-        if result.get("matched") and total <= self.policy["auto_approve_max_total"]:
+        within_limit = total <= self.policy["auto_approve_max_total"]
+        if self.ap.manager_hold(inv):
+            # Only the manager releases their own hold. Code asks once the invoice matches; it never decides
+            # that the manager's condition is met (it may be something no event reports).
+            if result.get("matched") and within_limit and self.ap.request_release(
+                    inv, f"{inv} now passes the 3-way match ({note}). You put it on hold: "
+                         f"'{self.ap.basis(inv)}'. Release the hold and approve {inv}?", by="code"):
+                out.actions.append(f"ask the AP manager to release {inv}")
+            else:
+                out.actions.append(f"still on hold {inv}: the AP manager decided to hold it")
+        elif result.get("matched") and within_limit:
             self.ap.approve(inv, note, by="code")
             out.actions.append(f"approve {inv}")
         else:

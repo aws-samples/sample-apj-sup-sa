@@ -24,7 +24,16 @@ from pathlib import Path
 from typing import Any
 
 DATA_FILE = Path(__file__).resolve().parent / "data" / "ap.json"
+POLICY_FILE = Path(__file__).resolve().parents[1] / "cascade" / "routing_policy.yaml"
 GST = 0.10
+MANAGER_HOLD = "held by manager"  # prefix of the basis recorded when a manager decides to hold an invoice
+
+
+def approval_limit() -> float:
+    """Invoices above this total need a manager decision; the same limit the router uses (routing_policy.yaml)."""
+    import yaml
+
+    return float(yaml.safe_load(POLICY_FILE.read_text())["auto_approve_max_total"])
 WEEK_START = datetime(2026, 11, 2)  # "Mon" in the event stream
 _DAYS = {"Mon": 0, "Tue": 1, "Wed": 2, "Thu": 3, "Fri": 4}
 
@@ -113,9 +122,14 @@ class APSystem(ABC):
         """Every recorded action in this run, in order."""
         return self._list("calls")
 
-    def begin_event(self, event_id: str) -> None:
-        """Mark which event is being handled, so recorded actions are attributed to it."""
+    def begin_event(self, event_id: str, event_type: str | None = None) -> None:
+        """Mark which event is being handled, so recorded actions are attributed to it.
+
+        The event type matters for one rule: only while a manager decision is handled may an invoice that
+        fails the match, or is above the approval limit, be approved (see ``approve``).
+        """
         self._put("event", event_id)
+        self._put("event_type", event_type)
 
     # ------------------------------------------------------------------ lookups by ID (code layer)
 
@@ -161,17 +175,21 @@ class APSystem(ABC):
                     received[sku] = received.get(sku, 0) + qty
         credit = sum(self.ref["credit_notes"][cn]["amount"] for cn in self.credits(invoice_id))
         issues = []
+        priced: list[tuple[str, float, float, int]] = []  # (sku, invoiced price, PO price, qty) above the PO
         for sku, _, qty, price in inv["lines"]:
             if sku not in po_price:
                 issues.append(f"line {sku}: not on purchase order {inv['po']} (${price * qty:.2f})")
                 continue
             if abs(price - po_price[sku]) > 0.005:
-                overcharge = round((price - po_price[sku]) * qty * (1 + GST), 2)
-                if credit + 0.005 < overcharge:
-                    issues.append(f"price {sku}: invoiced ${price:.2f}, PO ${po_price[sku]:.2f}"
-                                  + (f" (credit ${credit:.2f} applied, ${overcharge - credit:.2f} still over)" if credit else ""))
+                priced.append((sku, price, po_price[sku], qty))
             if received.get(sku, 0) < qty:
                 issues.append(f"quantity {sku}: invoiced {qty}, received {received.get(sku, 0)}")
+        # Credits are checked against the total price overcharge, so one credit cannot cover several lines.
+        total_over = round(sum((price - po) * qty * (1 + GST) for _, price, po, qty in priced), 2)
+        if credit + 0.005 < total_over:
+            for sku, price, po, _ in priced:
+                issues.append(f"price {sku}: invoiced ${price:.2f}, PO ${po:.2f}"
+                              + (f" (credit ${credit:.2f} applied, ${total_over - credit:.2f} still over in total)" if credit else ""))
         if abs(inv.get("gst_rate", GST) - GST) > 1e-9:
             issues.append(f"tax: GST {int(inv['gst_rate'] * 100)}%, expected 10%")
         for other_id, other in self.ref["invoices"].items():
@@ -197,17 +215,60 @@ class APSystem(ABC):
         return None
 
     def hold(self, invoice_id: str, reason: str, by: str = "llm") -> dict:
-        """Put an invoice on hold (refused if it is already final, see ``_final``)."""
+        """Put an invoice on hold (refused if it is already final, see ``_final``).
+
+        A manager's hold is recorded, with the manager's words, as the invoice's basis. From then on only a
+        manager decision can approve it (see ``_needs_manager``); a later match only prompts a release request.
+        """
         self.record("hold_invoice", by, invoice_id=invoice_id, reason=reason)
         if refused := self._final(invoice_id, by):
             return refused
         self._put(f"status#{invoice_id}", "on_hold")
+        if by == "manager" or self._get("event_type") == "manager_decision":  # code or Claude applying it
+            self._put(f"basis#{invoice_id}", f"{MANAGER_HOLD}: {reason}")
+            self._put(f"release_asked#{invoice_id}", False)
         return {"invoice": invoice_id, "status": "on_hold"}
 
+    def manager_hold(self, invoice_id: str) -> bool:
+        """Has a manager decided to hold this invoice (and not approved or rejected it since)?"""
+        return (self.basis(invoice_id) or "").startswith(MANAGER_HOLD)
+
+    def request_release(self, invoice_id: str, question: str, by: str = "code") -> dict | None:
+        """Ask the AP manager to release a held invoice, once per hold; None if already asked.
+
+        Holds are often conditional ("until a credit note arrives") and the condition may be something no
+        event reports (an inspection, a legal review), so no layer decides it is met: the manager does.
+        """
+        if self._get(f"release_asked#{invoice_id}"):
+            return None
+        self._put(f"release_asked#{invoice_id}", True)
+        return self.ask_manager(question, by=by)
+
+    def _needs_manager(self, invoice_id: str, by: str) -> dict | None:
+        """Business rule: without a manager decision, approve only a matched invoice within the approval limit.
+
+        Applies to code and to Claude alike, and a manager's hold (``manager_hold``) can be lifted only by a
+        manager decision. Claude may approve such an invoice only while it handles a manager decision event,
+        which is how the manager's approval reaches it.
+        """
+        if by == "manager" or self._get("event_type") == "manager_decision":
+            return None
+        result = self.match(invoice_id)
+        total = self.ref["invoices"][invoice_id]["total"]
+        reasons = list(result.get("issues", [])) if not result.get("matched") else []
+        if total > approval_limit():
+            reasons.append(f"total ${total:,.2f} is above the ${approval_limit():,.2f} approval limit")
+        if self.manager_hold(invoice_id):
+            reasons.append(f"the AP manager decided to hold it ({self.basis(invoice_id)})")
+        if reasons:
+            return {"error": f"{invoice_id} cannot be approved without a manager decision: " + "; ".join(reasons)
+                             + ". Hold it, and ask the AP manager (ask_manager) if it should be paid."}
+        return None
+
     def approve(self, invoice_id: str, note: str, by: str = "llm") -> dict:
-        """Approve an invoice for payment and record why."""
+        """Approve an invoice for payment and record why (refused if final, or if it needs a manager decision)."""
         self.record("approve_invoice", by, invoice_id=invoice_id, note=note)
-        if refused := self._final(invoice_id, by):
+        if refused := self._final(invoice_id, by) or self._needs_manager(invoice_id, by):
             return refused
         self._put(f"status#{invoice_id}", "approved")
         self._put(f"basis#{invoice_id}", f"approved by {by}: {note}")
@@ -225,8 +286,13 @@ class APSystem(ABC):
     def apply_credit(self, credit_note_id: str, invoice_id: str, by: str = "llm") -> dict:
         """Apply a received credit note to an invoice; the next match takes it into account."""
         self.record("apply_credit_note", by, credit_note_id=credit_note_id, invoice_id=invoice_id)
-        if self._ref("credit_notes", credit_note_id) is None:
+        note = self._ref("credit_notes", credit_note_id)
+        if note is None:
             return {"success": False, "error": f"{credit_note_id} not found"}
+        if note.get("for_invoice") != invoice_id:
+            return {"success": False, "error": f"{credit_note_id} is for {note.get('for_invoice')}, not {invoice_id}"}
+        if credit_note_id in self.credits(invoice_id):
+            return {"success": False, "error": f"{credit_note_id} is already applied to {invoice_id}"}
         credits = self.credits(invoice_id) + [credit_note_id]
         self._put(f"credits#{invoice_id}", credits)
         return {"success": True, "invoice": invoice_id, "credits_applied": credits}

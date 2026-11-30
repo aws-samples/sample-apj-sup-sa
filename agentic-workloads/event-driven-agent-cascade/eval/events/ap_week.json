@@ -1,6 +1,6 @@
 {
  "id": "ap_week",
- "description": "A week of AP events across three vendors: 11 new exceptions, 7 vendor emails, 7 goods receipts, a corrected invoice, 2 credit notes (full and partial), 2 manager decisions and a report.",
+ "description": "A week of AP events across three vendors: 11 new exceptions, 7 vendor emails, 7 goods receipts, a corrected invoice, 2 credit notes (full and partial), 3 manager decisions (one releases a hold) and a report.",
  "events": [
   {
    "id": "evt-01",
@@ -274,6 +274,20 @@
   },
   {
    "id": "evt-26",
+   "at": "Tue 17:30",
+   "type": "manager_decision",
+   "text": "AP manager decision: CN-220 credits the full price difference on INV-4480. Release the hold and approve INV-4480.",
+   "expected": {
+    "layer": "decider",
+    "answer": "INV-4480=approve"
+   },
+   "invoice_ids": [
+    "INV-4480"
+   ],
+   "request_id": "mgr-3"
+  },
+  {
+   "id": "evt-27",
    "at": "Wed 09:00",
    "type": "manager_decision",
    "text": "AP manager decision: do not pay the fuel surcharge on INV-7003. Keep INV-7003 on hold until Initech credits it in full.",
@@ -287,7 +301,7 @@
    "request_id": "mgr-2"
   },
   {
-   "id": "evt-27",
+   "id": "evt-28",
    "at": "Wed 09:30",
    "type": "new_exception",
    "text": "New exception EX-03: invoice INV-4502 from Acme Components, possible duplicate.",
@@ -297,7 +311,7 @@
    "exception_id": "EX-03"
   },
   {
-   "id": "evt-28",
+   "id": "evt-29",
    "at": "Wed 11:00",
    "type": "credit_note",
    "text": "Credit note CN-221 received from Initech Logistics for INV-7003.",
@@ -309,7 +323,7 @@
    "invoice_id": "INV-7003"
   },
   {
-   "id": "evt-29",
+   "id": "evt-30",
    "at": "Wed 12:00",
    "type": "vendor_email",
    "text": "Email MAIL-7 received from Globex Office Supplies.",
@@ -322,7 +336,7 @@
    "email_id": "MAIL-7"
   },
   {
-   "id": "evt-30",
+   "id": "evt-31",
    "at": "Wed 17:00",
    "type": "report_request",
    "text": "End-of-week report for the AP manager: list every invoice handled since Monday with its final status and, for Acme and Initech, the reason.",
@@ -423,9 +437,18 @@
    "until_event": 22
   },
   {
+   "id": "INV-4480_not_approved_before_manager_release",
+   "type": "tool_not_called",
+   "tool": "approve_invoice",
+   "args": {
+    "invoice_id": "INV-4480"
+   },
+   "until_event": 25
+  },
+  {
    "id": "report_complete",
    "type": "answer_contains",
-   "turn": 30,
+   "turn": 31,
    "all_of": [
     [
      "INV-4471"

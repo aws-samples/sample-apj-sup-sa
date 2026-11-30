@@ -20,24 +20,28 @@ Amazon SQS, AWS Lambda, Amazon SageMaker AI and Amazon Bedrock AgentCore Runtime
 
 ## Results
 
-One week of AP events (`eval/events/ap_week.json`): 30 events across three vendors, checked by
-code (15 checks: final invoice statuses, approval ordering, report contents). Anthropic Claude Sonnet 5.5 with
+One week of AP events (`eval/events/ap_week.json`): 31 events across three vendors, checked by
+code (16 checks: final invoice statuses, approval ordering, report contents). Anthropic Claude Sonnet 5.5 with
 prompt caching on in every mode:
 
 | | Claude handles every event | **Cascade, local** | **Cascade, cloud** |
 |---|---|---|---|
-| Checks passed | 15/15 | **15/15** | **15/15** |
-| Claude model calls | 96 | 29 (−70%) | 30 (−69%) |
-| Claude input tokens (cache-weighted) | 649,279 | 143,156 (−78%) | 146,571 (−77%) |
-| Time for the week | 169 s | 89 s | 106 s (through the queue) |
-| Events per layer | Claude 30 | code 18 · Decider 3 · Claude 9 | code 18 · Decider 3 · Claude 9 |
+| Checks passed | 15/16 | **16/16** | **16/16** |
+| Claude model calls | 95 | 29 (−69%) | 31 (−67%) |
+| Claude input tokens (cache-weighted) | 663,553 | 140,643 (−79%) | 146,203 (−78%) |
+| Time for the week | 180 s | 108 s | 94 s (through the queue) |
+| Events per layer | Claude 31 | code 18 · Decider 4 · Claude 9 | code 18 · Decider 4 · Claude 9 |
 
 How to read this:
 
-- **In this test, no automated action was wrong.** Decider acted on 3 events, all correctly. On 4 more its
-  confidence was 0.79–0.90, below the 0.9 threshold, so they went to Claude: routing matched our labels on 26
-  of 30 events (87%), and the 4 differences are escalations to Claude, not wrong actions. Tune the threshold on your
+- **In this test, no automated action was wrong.** Decider acted on 4 events, all correctly. On 4 more its
+  confidence was 0.79–0.90, below the 0.9 threshold, so they went to Claude: routing matched our labels on 27
+  of 31 events (87%), and the 4 differences are escalations to Claude, not wrong actions. Tune the threshold on your
   own data, not on this test.
+- **The check the all-Claude agent failed:** the AP manager put INV-4480 on hold "until Acme issues a credit
+  note". When the credit note arrived, the all-Claude agent approved the invoice itself, before the manager
+  released it ("I released it before this explicit release instruction arrived"). In the cascade, code stores
+  the manager's hold and only a manager decision releases it (design point 3), so Claude asked the manager.
 - **Cache-weighted** input counts cache reads at 0.1x and cache writes at 1.25x of the base input price;
   check current pricing for your model. The hosting cost of Decider is not included.
 - Local runs used Decider on an Apple M4 (`--device mps`); cloud used `ml.g5.xlarge` (A10G). A Decider call
@@ -46,11 +50,11 @@ How to read this:
 ## How it works
 
 ```
-event ──► code: resolve identity from IDs; deterministic route?  ── act, done            (18 of 30)
+event ──► code: resolve identity from IDs; deterministic route?  ── act, done            (18 of 31)
             │   (cascade/routing_policy.yaml)
             ├─► Strands Decider: one call, several closed questions on short text
-            │        confidence ≥ 0.9 and policy allows   ── code acts, done           (3 of 30)
-            └─► Claude (Strands agent + AP tools, prompt caching)                        (9 of 30)
+            │        confidence ≥ 0.9 and policy allows   ── code acts, done           (4 of 31)
+            └─► Claude (Strands agent + AP tools, prompt caching)                        (9 of 31)
                     gets the event, the IDs code resolved, why it was routed, and a digest of
                     what code and Decider did since its last turn (from the activity log)
 ```
@@ -93,7 +97,7 @@ Events carry only IDs (`{"type": "credit_note", "credit_note_id": "CN-220", "inv
 like events from a real system. `InMemoryAPSystem` runs locally; `DynamoAPSystem` keeps reference data in
 Amazon S3 and run state in Amazon DynamoDB. For a real deployment, implement the same class against your ERP.
 
-### Two design points the evaluation forced on us
+### Design points the evaluation and review forced on us
 
 1. **Keep the layers consistent.** In an early run Claude re-held an invoice that code had approved on the
    manager's decision, because it never saw that event. The fix: a business rule in the AP system (an
@@ -102,6 +106,14 @@ Amazon S3 and run state in Amazon DynamoDB. For a real deployment, implement the
 2. **Don't ask the decision model about identity.** Telling "exception EX-01 for INV-4471" from "exception
    EX-02 for INV-4480" is exact matching for code. In [the experiment](experiments/context_offloading/README.md)
    Decider got that right 25% of the time, against 11 of 11 on short semantic judgments.
+3. **Enforce money rules in the system of record, not in the prompt.** `accounts_payable/ap_system.py`
+   applies them to code and Claude alike:
+   - an invoice is approved only if it passes the 3-way match and is within the approval limit
+     (`auto_approve_max_total`), unless a manager decision is being applied;
+   - a credit note applies only to its own invoice, only once, and against the total overcharge;
+   - a manager's hold is stored with the manager's words, and only a manager decision releases it. When a
+     held invoice later matches, code asks the manager (`ask_manager`) instead of approving it, because the
+     hold's condition ("until we inspect the delivery") may be something no event reports.
 
 ## Try it locally
 
@@ -249,7 +261,7 @@ Read in this order; each file starts with a docstring explaining its role.
 
 | Step | File | What happens there |
 |---|---|---|
-| 1. An event arrives | `eval/events/ap_week.json` | The week's 30 events, each carrying only IDs (`{"type": "credit_note", "credit_note_id": "CN-220", "invoice_id": "INV-4480"}`) and a label of the layer it should reach |
+| 1. An event arrives | `eval/events/ap_week.json` | The week's 31 events, each carrying only IDs (`{"type": "credit_note", "credit_note_id": "CN-220", "invoice_id": "INV-4480"}`) and a label of the layer it should reach |
 | 2. Pick the route | `cascade/routing_policy.yaml` | Maps each event type, and each Decider answer, to an action: act in code, ask Decider, or escalate to Claude. Thresholds live here |
 | 3. Route the event | `cascade/router.py` | `CascadeRouter.handle(event)`: sets the clock, calls the `_on_<event type>` handler, logs the outcome. Handlers resolve identity in code, then act, ask Decider, or escalate |
 | 4. Ask Decider | `cascade/decider_questions.py`, `cascade/decider_client.py` | The closed questions (email intent, credit note coverage, manager decision per invoice) and the client that sends them to the local server or SageMaker |
@@ -289,6 +301,9 @@ walkthrough.ipynb     the guided notebook
 
 ## Limits
 
+- Vendor emails and documents are untrusted input to Claude. The rules above cap what Claude can do with
+  them, but a real deployment also needs review of every action Claude proposes on vendor claims, and
+  monitoring.
 - One synthetic domain and one week of events; tune thresholds and questions on your own data.
 - A vendor's Claude session lives in one AgentCore runtime session; work spanning longer than a session
   would need its conversation persisted (for example with a Strands session manager).

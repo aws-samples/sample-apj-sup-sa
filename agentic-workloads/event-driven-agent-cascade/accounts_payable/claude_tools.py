@@ -116,6 +116,9 @@ def make_tools(ap: APSystem) -> list:
     def approve_invoice(invoice_id: str, note: str) -> dict:
         """Approve an invoice for payment.
 
+        Refused unless the invoice passes the 3-way match and is within the approval limit, or you are
+        applying an AP manager decision. Otherwise hold it and ask the manager.
+
         Args:
             invoice_id: Invoice ID.
             note: The basis for approval (e.g. matched after credit, manager approval).
