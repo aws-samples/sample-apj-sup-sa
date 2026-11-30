@@ -15,8 +15,12 @@ The example is an accounts payable (AP) exceptions agent built with
 [Strands Agents](https://strandsagents.com/). It runs **locally** in one process, or in the **cloud** on
 Amazon SQS, AWS Lambda, Amazon SageMaker AI and Amazon Bedrock AgentCore Runtime. All data is synthetic.
 
-> **Note:** This is sample code for demonstration purposes and is not intended for production use
-> without additional testing and review. Strands Decider is a Strands Labs project.
+> **This is sample code, not production code. Don't deploy it to production as it is.** It shows a routing
+> pattern on synthetic data. The AP system is a mock: it sends no emails, pays nothing, and doesn't connect to
+> an ERP. The confidence threshold and Decider questions were tuned on one synthetic week. If you build on it:
+> connect a real system of record and keep the money rules there (design point 3), have a person review what
+> Claude does on vendor claims, tune the threshold on your own data, and add authentication for your callers,
+> monitoring and alarms. Strands Decider is a Strands Labs project.
 
 ## Results
 
