@@ -1,7 +1,53 @@
 # Event-driven agent cascade: code, Strands Decider and Anthropic Claude
 
-An event-driven agent does not need a large language model (LLM) for every event. This sample
-routes each event through a **confidence-gated cascade**, cheapest layer first:
+Build AI agents that react to business events without calling a large language model (LLM) for every
+event. This sample sends each event to the cheapest layer that can handle it correctly, and calls Claude
+only when reasoning is needed. On one week of accounts payable events it made **69% fewer Claude calls**
+and used **79% fewer input tokens** than an agent that sends everything to Claude, and it passed more of the
+outcome checks (16 of 16, against 15 of 16).
+
+![Architecture: events flow from Amazon SQS to an AWS Lambda router, which calls Strands Decider on Amazon SageMaker AI or escalates to a Claude agent on Amazon Bedrock AgentCore Runtime; both act on an AP system in Amazon DynamoDB and Amazon S3](docs/architecture.png)
+
+## The problem
+
+Many agents are not chat assistants. They react to **events** from a business system: a new invoice, a
+supplier email, a goods receipt, a manager's decision. Nobody chats with them.
+
+The example here is **accounts payable (AP)**, the team that pays a company's suppliers. Before paying an
+invoice, AP checks that the purchase order, the goods receipt and the invoice agree (the *3-way match*). When
+they don't, the invoice becomes an **exception** that someone has to resolve: read the supplier's email,
+check the contract, apply a credit note, ask a manager. An AI agent can take on that work.
+
+The simplest design sends every event to an LLM. It works, but most events don't need one:
+
+| Event | What it really needs |
+|---|---|
+| "Goods receipt GR-6620 recorded" | Re-run the 3-way match. That is arithmetic: **code**. |
+| "We'll send a corrected invoice this week" | Understand one short email, choosing from a few fixed answers: **a small decision model**. |
+| "The price was agreed by phone, pay as invoiced" | Read the contract, weigh the claim, ask the manager: **an LLM**. |
+
+Sending all of them to an LLM costs tokens and seconds on every event, and the cost grows with volume. It
+can also be less safe: an LLM that decides everything can break a business rule. In our test, the all-Claude
+agent approved an invoice that the AP manager had put on hold.
+
+## What you get from this sample
+
+- **A pattern you can reuse for any event-driven agent** (claims, orders, tickets, alerts), not only AP:
+  code for identity, a decision model for judgment, an LLM for reasoning.
+- **Measured results**, on an evaluation you can run yourself: Claude calls, tokens, time and outcome checks
+  for the cascade against an agent that sends everything to Claude ([Results](#results)).
+- **Routing as data.** Which event goes to which layer, and the confidence threshold, live in one YAML file
+  ([`cascade/routing_policy.yaml`](cascade/routing_policy.yaml)).
+- **Design lessons from the evaluation:** keep the layers consistent, don't ask a decision model about
+  identity, and enforce money rules in the system of record, not in the prompt
+  ([Design points](#design-points-the-evaluation-and-review-forced-on-us)).
+- **Two ways to run it:** locally in one process, or deployed with the AWS CDK on Amazon SQS, AWS Lambda,
+  Amazon SageMaker AI and Amazon Bedrock AgentCore Runtime. A notebook
+  ([`walkthrough.ipynb`](walkthrough.ipynb)) walks through one week of events and estimates the cost at your volume.
+
+## The idea: a confidence-gated cascade
+
+Each event goes through the layers in order, cheapest first:
 
 | Layer | Handles | Example |
 |---|---|---|
@@ -9,11 +55,9 @@ routes each event through a **confidence-gated cascade**, cheapest layer first:
 | **2. [Strands Decider](https://github.com/strands-labs/strands-decider)** | Routine judgments on short text, acted on only at confidence ≥ 0.9 | "Will issue a corrected invoice" → keep on hold; "Approve INV-4471, hold INV-4480" → act per invoice |
 | **3. Anthropic Claude** on Amazon Bedrock | Reasoning, and any judgment below the threshold | "Pay as invoiced, the price was agreed by phone" → read the contract, ask the manager |
 
-The rule behind it: **code for identity, a decision model for judgment, an LLM for reasoning.**
-
-The example is an accounts payable (AP) exceptions agent built with
-[Strands Agents](https://strandsagents.com/). It runs **locally** in one process, or in the **cloud** on
-Amazon SQS, AWS Lambda, Amazon SageMaker AI and Amazon Bedrock AgentCore Runtime. All data is synthetic.
+Decider acts only when it is confident; anything else goes on to Claude, so a hard case is never forced into a
+cheap layer. The agent is built with [Strands Agents](https://strandsagents.com/), and all data is synthetic:
+three fictional suppliers and one week of 31 events.
 
 > **This is sample code, not production code. Don't deploy it to production as it is.** It shows a routing
 > pattern on synthetic data. The AP system is a mock: it sends no emails, pays nothing, and doesn't connect to
@@ -61,6 +105,39 @@ event ──► code: resolve identity from IDs; deterministic route?  ── ac
             └─► Claude (Strands agent + AP tools, prompt caching)                        (9 of 31)
                     gets the event, the IDs code resolved, why it was routed, and a digest of
                     what code and Decider did since its last turn (from the activity log)
+```
+
+The same flow for one event, step by step. Every layer acts through the AP system, which enforces the money
+rules (design point 3), so neither Decider's answer nor Claude's can approve what the rules refuse:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as Event source
+    participant R as Router (code)
+    participant D as Strands Decider
+    participant C as Claude agent
+    participant AP as AP system
+    S->>R: event with IDs only (invoice, email, credit note...)
+    R->>AP: resolve identity from the IDs, run the 3-way match
+    AP-->>R: records, match result, statuses
+    alt deterministic route (18 of 31 events)
+        R->>AP: act in code: approve if matched, apply credit, keep on hold
+    else routine judgment on short text
+        R->>D: short state + closed questions (one call)
+        D-->>R: answer + confidence per question
+        alt confidence ≥ 0.9 (4 of 31 events)
+            R->>AP: act in code on the answer, as routing_policy.yaml says
+        else below the threshold
+            R->>C: escalate (see below)
+        end
+    else needs reasoning (dispute, partial credit, report)
+        R->>C: event + resolved IDs + why it was routed + digest of what code and Decider did
+        C->>AP: read contracts and emails with the AP tools
+        C->>AP: act: hold, approve, email the vendor, ask the manager (9 of 31 events)
+        AP-->>C: refused if a money rule says no
+    end
+    R->>AP: log the outcome (layer, actions, confidence) in the activity log
 ```
 
 Routing is data, not code. [`cascade/routing_policy.yaml`](cascade/routing_policy.yaml) maps each event type and each
@@ -112,8 +189,10 @@ Amazon S3 and run state in Amazon DynamoDB. For a real deployment, implement the
    Decider got that right 25% of the time, against 11 of 11 on short semantic judgments.
 3. **Enforce money rules in the system of record, not in the prompt.** `accounts_payable/ap_system.py`
    applies them to code and Claude alike:
-   - an invoice is approved only if it passes the 3-way match and is within the approval limit
-     (`auto_approve_max_total`), unless a manager decision is being applied;
+   - an invoice is approved only if the AP system has received it, it passes the 3-way match and it is within
+     the approval limit (`auto_approve_max_total`), unless a manager decision that names that invoice is being
+     applied;
+   - only lines priced above the PO count as an overcharge, so a cheaper line cannot hide a dearer one;
    - a credit note applies only to its own invoice, only once, and against the total overcharge;
    - a manager's hold is stored with the manager's words, and only a manager decision releases it. When a
      held invoice later matches, code asks the manager (`ask_manager`) instead of approving it, because the
@@ -268,7 +347,7 @@ Read in this order; each file starts with a docstring explaining its role.
 | 1. An event arrives | `eval/events/ap_week.json` | The week's 31 events, each carrying only IDs (`{"type": "credit_note", "credit_note_id": "CN-220", "invoice_id": "INV-4480"}`) and a label of the layer it should reach |
 | 2. Pick the route | `cascade/routing_policy.yaml` | Maps each event type, and each Decider answer, to an action: act in code, ask Decider, or escalate to Claude. Thresholds live here |
 | 3. Route the event | `cascade/router.py` | `CascadeRouter.handle(event)`: sets the clock, calls the `_on_<event type>` handler, logs the outcome. Handlers resolve identity in code, then act, ask Decider, or escalate |
-| 4. Ask Decider | `cascade/decider_questions.py`, `cascade/decider_client.py` | The closed questions (email intent, credit note coverage, manager decision per invoice) and the client that sends them to the local server or SageMaker |
+| 4. Ask Decider | `cascade/decider_questions.yaml`, `cascade/decider_questions.py`, `cascade/decider_client.py` | The closed questions (email intent, credit note coverage, manager decision per invoice) and the client that sends them to the local server or SageMaker |
 | 5. Act in code | `accounts_payable/ap_system.py` | The AP system: the 3-way match, hold / approve / reject, the rule that final invoices change only by manager decision, the run clock and the activity log |
 | 6. Escalate to Claude | `accounts_payable/claude_agent.py`, `accounts_payable/claude_tools.py` | The Strands agent with prompt caching, and the 15 tools it uses against the AP system |
 | 7. Check the result | `eval/compare.py` | Replays the week (locally or through the deployed stack), runs the checks, and compares with an all-Claude agent |
@@ -283,8 +362,10 @@ DynamoDB and S3, and `infra/app.py` is the CDK stack.
 1. **Identity:** map an event to the records it concerns, from the IDs your events carry (`_invoices` in
    `cascade/router.py`).
 2. **Deterministic steps:** the checks and actions that need no judgment (here `APSystem.match`).
-3. **Judgments:** short, closed questions for Decider (`cascade/decider_questions.py`). Keep the state short and the
-   options explicit; measure confidence on your own data before picking the threshold.
+3. **Judgments:** short, closed questions for Decider. Their wording and options are data, in
+   `cascade/decider_questions.yaml`; `cascade/decider_questions.py` fills in the values and reads the answers. Keep the
+   state short and the options explicit, give every option an action in `routing_policy.yaml` (a unit test checks
+   this), and measure confidence on your own data before picking the threshold.
 4. **Policy:** map events and answers to actions in `routing_policy.yaml`; anything else escalates.
 5. **Invariants:** put rules that must hold whichever layer acts into the system of record, and give the LLM
    a digest of what the other layers did.
@@ -292,7 +373,7 @@ DynamoDB and S3, and `infra/app.py` is the CDK stack.
 ## Project layout
 
 ```
-cascade/              the pattern: router.py, routing_policy.yaml, decider_questions.py, decider_client.py
+cascade/              the pattern: router.py, routing_policy.yaml, decider_questions.yaml and .py, decider_client.py
 accounts_payable/     the example domain: ap_system.py (in memory), ap_system_dynamodb.py (cloud),
                       claude_agent.py, claude_tools.py, data/ (synthetic data and its generator)
 cloud/                lambda_router.py (AWS Lambda), agentcore_claude_agent.py (AgentCore Runtime)
@@ -300,6 +381,7 @@ infra/                deploy.sh and destroy.sh (cloud mode in one command), buil
 eval/                 events/ap_week.json, compare.py, results/
 experiments/          context offloading: the approach we tried first, with its results
 tests/                unit tests (no AWS needed)
+docs/                 architecture.png, and its editable source in diagram/ (HTML and AWS icons)
 walkthrough.ipynb     the guided notebook
 ```
 
