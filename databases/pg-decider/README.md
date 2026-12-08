@@ -86,7 +86,7 @@ WHERE decide(tool_calls, 'The argument values are grounded in what the user said
              when_false => 'an argument was guessed or invented');
 ```
 
-Several questions in one request cost much less than one request per question. The decider encodes the row once and adds only each question's tokens:
+Several questions can go in one request. The decider encodes the row once and adds each question's tokens. On the 16 short tickets in `test/live/live_test.sql`, three questions in one request took about as long as three separate requests (from about 15% faster to 18% slower across three runs), so use it for convenience, not speed. The saving may grow with longer rows, but that has not been measured:
 
 ```sql
 SELECT id, a->'urgent'->>'noul' AS urgent, a->'team'->>'choice' AS team
@@ -155,21 +155,22 @@ Running locally against a server and `pg_config` on PATH: `python3 test/mock_dec
 psql -v url="'http://127.0.0.1:8099/v1/systemone'" -f test/live/live_test.sql
 ```
 
-Measured on 2026-10-05 with strands-decider 0.1.0 and `strands-decider-2B-hobson-v19`, `--device mps`, on an M3 Pro, with Postgres 16 in Docker:
+Measured with `strands-decider-2B-hobson-v19`, `--device mps`, on Apple Silicon, with Postgres 16 in Docker: strands-decider 0.1.0 on an M3 Pro (2026-10-05) and 0.2.0 (2026-12-08, under memory pressure):
 
-| Check | Result |
-|---|---|
-| Team routing, `decide_choice` with descriptions | 15/16 correct |
-| Urgent, `decide` at 0.5 | 15/16 correct |
-| Angry, `decide_score_norm` ≥ 0.5 | 12/16 correct (3 false positives at 0.55–0.64; a threshold of 0.6 would do better) |
-| One question over 16 short rows | about 1.3 s, ~80 ms per row |
-| Re-running a cached query | 2 ms |
-| A row over the 4096-token window | warned and counted as truncated |
-| `statement_timeout = 50ms` during a long request | cancelled cleanly |
+| Check | 0.1.0 | 0.2.0 |
+|---|---|---|
+| Team routing, `decide_choice` with descriptions | 15/16 correct | 15/16 correct |
+| Urgent, `decide` at 0.5 | 15/16 correct | 15/16 correct |
+| Angry, `decide_score_norm` ≥ 0.5 | 12/16 correct (3 false positives at 0.55–0.64) | 12/16 correct (4 false positives at 0.549–0.641) |
+| One question over 16 short rows | about 1.3 s, ~80 ms per row | about 1.7 s, ~108 ms per row |
+| 3 questions per row: `decide_ask` vs 3 separate calls | not measured | 4.5–6.2 s vs 5.2–5.3 s (three runs) |
+| Re-running a cached query | 2 ms | 1 ms |
+| A row over the 4096-token window | warned and counted as truncated | warned and counted as truncated; HTTP 422 with `--strict-window` |
+| `statement_timeout` during a long request | cancelled cleanly (50 ms) | cancelled cleanly (50 ms and 200 ms) |
+
+Every angry false positive in both runs scored below 0.65. Check how many true positives a higher threshold drops before raising it; 16 rows are too few to pick one from.
 
 A cancelled request still runs to completion on the server. The next query in the same session waits for it before sending its own request.
-
-The `decide_ask` timing in section 6 was not measured reliably in that run, so it is left out of the table.
 
 ## Repository layout
 

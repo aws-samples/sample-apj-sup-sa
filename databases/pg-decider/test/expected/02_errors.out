@@ -89,7 +89,7 @@ SET decider.timeout = 1;
 SET decider.retries = 5;
 SELECT clock_timestamp() AS t0 \gset
 SELECT decide(things, 'slowpoke times out') FROM things WHERE id = 1;
-ERROR:  plpy.Error: decider: no Strands Decider server answering at http://127.0.0.1:8766/v1/systemone (no answer within 1 s (decider.timeout); the request was not sent again). Start one with: strands-decider serve StrandsAgents/strands-decider-2B-hobson-v19 --port 8000
+ERROR:  plpy.Error: decider: the Strands Decider server at http://127.0.0.1:8766/v1/systemone did not answer: no answer within 1 s (decider.timeout); the request was not sent again. If the server is only slow, raise decider.timeout
 SELECT clock_timestamp() - :'t0'::timestamptz < interval '2 seconds' AS gave_up_after_1s,
        (mock_stats()->>'posts')::int - :posts_before AS posts_sent;
  gave_up_after_1s | posts_sent 

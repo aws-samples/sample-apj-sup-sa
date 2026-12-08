@@ -99,6 +99,11 @@ class Unavailable(Exception):
     pass
 
 
+class NoAnswer(Unavailable):
+    """The server took the request but gave no answer (timed out or dropped the connection)."""
+    pass
+
+
 class ApiError(Exception):
     pass
 
@@ -291,8 +296,8 @@ def do_request(cfg, method, path, body, cancel):
             if not sent:
                 backoff("connect timed out after %g s" % cfg["timeout"])
                 continue
-            raise Unavailable("no answer within %g s (decider.timeout); the request was not sent again"
-                              % cfg["timeout"])
+            raise NoAnswer("no answer within %g s (decider.timeout); the request was not sent again. "
+                           "If the server is only slow, raise decider.timeout" % cfg["timeout"])
         except STALE as e:
             c.close()
             if reused and not stale_retried:
@@ -304,7 +309,7 @@ def do_request(cfg, method, path, body, cancel):
             c.close()
             reason = "%s: %s" % (type(e).__name__, e)
             if sent:
-                raise Unavailable(reason + "; the request may have reached the server, so it was not sent again")
+                raise NoAnswer(reason + "; the request may have reached the server, so it was not sent again")
             backoff(reason)
             continue
         ms = (time.time() - t0) * 1000
@@ -348,6 +353,8 @@ def call(cfg, method, path, body=None):
 def fail(e):
     with LOCK:
         S["stats"]["errors"] += 1
+    if isinstance(e, NoAnswer):
+        plpy.error("decider: the Strands Decider server at %s did not answer: %s" % (S.get("last_url", "?"), e))
     if isinstance(e, Unavailable):
         plpy.error("decider: no Strands Decider server answering at %s (%s). Start one with: %s"
                    % (S.get("last_url", "?"), e, SERVE_HINT))
