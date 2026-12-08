@@ -1,0 +1,39 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+#
+# The questions the router asks Strands Decider: the text of each state and question, and the options.
+# Change wording and options here; cascade/decider_questions.py fills in the values and reads the answers.
+#
+#   state         the text Decider judges; {placeholders} are filled in by code
+#   instructions  the question itself
+#   type          choice (pick one of the options, with a confidence) or noul (yes/no, the answer is P(yes))
+#   criteria      for choice: each option and a one-line description Decider uses ("" when the name says it all)
+#
+# Keep states short and options explicit: Decider is a small model built for judgments on short text. An option
+# you add or rename here also needs an action in routing_policy.yaml (routes.<event>.when), or the router fails.
+
+email_intent:            # vendor_email: what is the vendor saying?
+  state: "VENDOR EMAIL\nSubject: {subject}\nBody: {body}"
+  key: intent
+  type: choice
+  instructions: "What is the vendor email asking for or saying?"
+  criteria:
+    pay_as_invoiced: "insists the invoice is correct and asks to be paid as issued"
+    will_issue_credit: "agrees to send a credit note or corrected invoice"
+    delivery_update: "says goods were shipped or will arrive"
+    unrelated: "general news, marketing or nothing about any invoice"
+
+covers_full_overcharge:  # credit_note: does it cover the overcharge code computed?
+  state: "CREDIT NOTE\n{credit_note}\n\nOVERCHARGE ON THE INVOICE (including GST): ${overcharge:.2f}"
+  key: full
+  type: noul
+  instructions: "Does the credit note fully cover the overcharge of ${overcharge:.2f} including GST?"
+
+decision_per_invoice:    # manager_decision: one question per invoice, all in one call
+  state: "MANAGER MESSAGE: '{text}'"
+  type: choice
+  instructions: "What does the manager decide for invoice {invoice}?"
+  criteria:
+    approve: ""
+    hold: ""
+    reject: ""

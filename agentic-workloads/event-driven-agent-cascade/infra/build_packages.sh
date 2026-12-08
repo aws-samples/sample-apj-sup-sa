@@ -21,7 +21,7 @@ copy_code() {
   local dest="$1"
   mkdir -p "$dest/accounts_payable" "$dest/cascade" "$dest/cloud"
   cp "$ROOT"/accounts_payable/{__init__,ap_system,ap_system_dynamodb,claude_tools,claude_agent}.py "$dest/accounts_payable/"
-  cp "$ROOT"/cascade/*.py "$ROOT"/cascade/routing_policy.yaml "$dest/cascade/"
+  cp "$ROOT"/cascade/*.py "$ROOT"/cascade/*.yaml "$dest/cascade/"
   cp "$ROOT"/cloud/__init__.py "$ROOT"/cloud/lambda_router.py "$dest/cloud/"
 }
 copy_code "$BUILD/agentcore"

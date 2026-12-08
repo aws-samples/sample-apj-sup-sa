@@ -100,3 +100,18 @@ def test_escalations_carry_a_digest_of_what_code_did():
     # Each code/Decider action is reported once, in the next escalation after it.
     assert sum("approve INV-4471" in m for m in escalations) == 1
     assert all("handled without you" in m for m in escalations[1:])
+
+
+def test_every_decider_answer_has_a_route():
+    """An option added in decider_questions.yaml needs an action in routing_policy.yaml, and vice versa."""
+    import yaml
+
+    from cascade.decider_questions import QUESTIONS
+
+    policy = yaml.safe_load((Path(__file__).resolve().parents[1] / "cascade" / "routing_policy.yaml").read_text())
+    for event_type, route in policy["routes"].items():
+        if "question" not in route:
+            continue
+        spec = QUESTIONS[route["question"]]
+        labels = set(spec["criteria"]) if spec["type"] == "choice" else {"yes", "no"}
+        assert labels == set(route["when"]), f"{event_type}: options {labels} vs routes {set(route['when'])}"
