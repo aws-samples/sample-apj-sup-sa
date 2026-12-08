@@ -1,7 +1,7 @@
 -- Regression tests run against test/mock_decider.py (deterministic answers), never a real model.
 \set VERBOSITY terse
 CREATE EXTENSION decider;
-SET decider.api_url = 'http://127.0.0.1:8766/v1/systemone';
+INSERT INTO decider_config VALUES ('api_url', 'http://127.0.0.1:8766/v1/systemone');
 SELECT decider_version();
  decider_version 
 -----------------
@@ -212,6 +212,56 @@ SELECT (decider_stats()->>'requests')::int - :requests_before AS requests_withou
 (1 row)
 
 RESET decider.cache;
+-- The functions are VOLATILE, so EXPLAIN plans without sending anything, even for constants
+SELECT (decider_stats()->>'requests')::int AS requests_before \gset
+\o /dev/null
+EXPLAIN (COSTS OFF) SELECT id FROM tickets WHERE decide('a constant'::text, 'it is constant');
+\o
+SELECT (decider_stats()->>'requests')::int - :requests_before AS requests_from_explain;
+ requests_from_explain 
+-----------------------
+                     0
+(1 row)
+
+-- decide_confidence() sends one request per row, even with the cache off
+SET decider.cache = off;
+SELECT (decider_stats()->>'requests')::int AS requests_before \gset
+SELECT round(decide_confidence(tickets, 'Which team?', 'choice', ARRAY['billing', 'technical', 'sales'],
+                               ARRAY['payments', 'bugs', 'pricing'])::numeric, 2) AS conf
+FROM tickets ORDER BY id;
+ conf 
+------
+ 0.70
+ 0.70
+ 0.70
+ 0.70
+(4 rows)
+
+SELECT (decider_stats()->>'requests')::int - :requests_before AS requests_for_4_confidences;
+ requests_for_4_confidences 
+----------------------------
+                          4
+(1 row)
+
+RESET decider.cache;
+-- decide_eval() with the same arguments as decide_choice() / decide_prob() reuses their answer
+SELECT (decider_stats()->>'requests')::int AS requests_before \gset
+SELECT decide_choice(tickets, 'Route it', ARRAY['billing', 'technical'], ARRAY['money', 'bugs']) AS team,
+       decide_eval(tickets, 'Route it', 'choice', ARRAY['billing', 'technical'], ARRAY['money', 'bugs'])->>'choice' AS same,
+       decide_prob(tickets, 'is urgent', 'needs help now', 'can wait') AS p,
+       (decide_eval(tickets, 'is urgent', when_true => 'needs help now', when_false => 'can wait')->>'noul')::float8 AS same_p
+FROM tickets WHERE id = 1;
+  team   |  same   |  p  | same_p 
+---------+---------+-----+--------
+ billing | billing | 0.9 |    0.9
+(1 row)
+
+SELECT (decider_stats()->>'requests')::int - :requests_before AS requests_for_2_questions;
+ requests_for_2_questions 
+--------------------------
+                        2
+(1 row)
+
 -- Idle keep-alive connections are pooled per session
 SELECT (decider_stats()->>'connections')::int BETWEEN 1 AND 4 AS pooled_connection;
  pooled_connection 

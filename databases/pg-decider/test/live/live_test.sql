@@ -1,11 +1,14 @@
 -- Live end-to-end check against a real Strands Decider server (not part of `make installcheck`).
+-- Run as a superuser (it sets the endpoint in decider_config):
 --   psql -v url="'http://host.docker.internal:8099/v1/systemone'" -f test/live/live_test.sql
+-- Creates only a TEMP table, so it never touches a real table with the same name.
+\set ON_ERROR_STOP on
 \timing off
-SET decider.api_url = :url;
+CREATE EXTENSION IF NOT EXISTS decider CASCADE;
+INSERT INTO decider_config VALUES ('api_url', :url) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value;
 SET client_min_messages = warning;
 
-DROP TABLE IF EXISTS tickets;
-CREATE TABLE tickets (id int PRIMARY KEY, body text, team text, urgent bool, angry bool);
+CREATE TEMP TABLE tickets (id int PRIMARY KEY, body text, team text, urgent bool, angry bool);
 INSERT INTO tickets VALUES
  ( 1, 'I was charged twice for my subscription this month. Please refund the duplicate payment.',          'billing',   false, false),
  ( 2, 'Your app crashes every time I open the settings page on Android 14.',                               'technical', false, false),
@@ -36,7 +39,8 @@ FROM tickets t ORDER BY p DESC;
 SELECT id, team AS truth,
        decide_choice(t.body, 'Which team should handle this ticket?', ARRAY['billing','technical','sales'],
                      ARRAY['payments, charges, refunds, invoices', 'bugs, crashes, outages, errors', 'pricing, plans, quotes, demos']) AS predicted,
-       round(decide_confidence(t.body, 'Which team should handle this ticket?', 'choice', ARRAY['billing','technical','sales'])::numeric, 3) AS conf_no_desc
+       round(decide_confidence(t.body, 'Which team should handle this ticket?', 'choice', ARRAY['billing','technical','sales'],
+                               ARRAY['payments, charges, refunds, invoices', 'bugs, crashes, outages, errors', 'pricing, plans, quotes, demos'])::numeric, 3) AS confidence
 FROM tickets t ORDER BY id;
 
 \echo '== 4. decide_score(): anger level vs angry label'
@@ -62,7 +66,7 @@ SELECT decider_cache_clear();
 SELECT clock_timestamp() AS t0 \gset
 SELECT sum(length(a::text)) > 0 AS ok FROM (SELECT decide_ask(t.body, '{
    "u": {"type": "noul",   "instructions": "The writer mentions money"},
-   "t": {"type": "choice", "instructions": "Which product area?", "criteria": {"mobile": null, "web": null, "api": null, "account": null}},
+   "t": {"type": "choice", "instructions": "Which product area?", "criteria": {"mobile": "", "web": "", "api": "", "account": ""}},
    "s": {"type": "score",  "instructions": "How polite is the writer?", "criteria": ["rude", "neutral", "polite"]}}') AS a FROM tickets t) s;
 SELECT round(extract(epoch FROM clock_timestamp() - :'t0'::timestamptz)::numeric * 1000) AS ms_ask_3q_16rows \gset
 SELECT clock_timestamp() AS t0 \gset
@@ -90,8 +94,16 @@ SELECT decide(repeat('The quick brown fox jumps over the lazy dog. ', 1500) || '
 SELECT (decider_stats()->>'truncated')::int AS truncated;
 
 \echo '== 10. statement_timeout interrupts a long request'
+-- The cancel is expected, so it is caught here; ON_ERROR_STOP still stops on anything else.
 SET statement_timeout = '50ms';
-SELECT decide(repeat('Long text to make the model work. ', 800) || ' x', 'The text is repetitive, timeout test');
+DO $$
+BEGIN
+  PERFORM decide(repeat('Long text to make the model work. ', 800) || ' x', 'The text is repetitive, timeout test');
+  RAISE WARNING 'statement_timeout did not interrupt the request';
+EXCEPTION WHEN query_canceled THEN
+  RAISE WARNING 'statement_timeout interrupted the request, as expected';
+END
+$$;
 RESET statement_timeout;
 
 \echo '== 11. Session stats'

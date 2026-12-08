@@ -1,6 +1,12 @@
 -- decider 0.1.0: plain-language predicates, choices and scores over table rows, judged by a
 -- Strands Decider server (https://github.com/strands-labs/strands-decider).
 --
+-- Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+-- SPDX-License-Identifier: MIT-0 AND PostgreSQL
+-- Portions of the engine below (keep-alive connection pooling, the cancellable wait loop and the
+-- settings round trip) are derived from pg-jev (https://github.com/realZachi/pg-jev),
+-- Copyright (c) 2026, Zachi, under the PostgreSQL License. See THIRD-PARTY-LICENSES.
+--
 --   SELECT * FROM tickets WHERE decide(tickets, 'the customer is angry');
 --   SELECT subject, decide_prob(t.body, 'the writer threatens to cancel') AS p FROM tickets t ORDER BY p DESC;
 --   SELECT decide_choice(tickets, 'Which team should handle this?', ARRAY['billing','technical','sales']), count(*)
@@ -14,19 +20,40 @@
 -- (decide_ask() sends several at once), and a 2B model is not asked to find rows[i] in a packed
 -- array. Answers are cached per (server, model, row, questions) for the backend session.
 --
+-- Access: only roles granted EXECUTE on _decider(text, text, text) can send requests. The server
+-- endpoint is set by an administrator in the decider_config table, and the bearer key comes only
+-- from the DECIDER_API_KEY environment variable of the PostgreSQL server process. Neither can be
+-- changed by an ordinary role.
+--
 -- Settings (SET decider.<name> = ...):
---   decider.api_url                default 'http://127.0.0.1:8000/v1/systemone'
---   decider.api_key                optional; sent as 'Bearer <key>' (falls back to env DECIDER_API_KEY)
 --   decider.model                  default 'strands-decider-latest' (the server answers with whatever it loaded)
 --   decider.threshold              default 0.5   probability at which decide() returns true
---   decider.timeout                default 60    seconds per HTTP request (first request per input length can be slow on a Mac)
---   decider.retries                default 2     retries on connection errors, 408, 429, 502, 503, 504
---   decider.cache                  default on    session answer cache
+--   decider.timeout                default 60    seconds per HTTP request, 1..600 (first request per input length can be slow on a Mac)
+--   decider.retries                default 2     retries, 0..5, when a request was not delivered or got 408, 429, 502, 503, 504
+--   decider.cache                  default on    session answer cache (at most 10000 answers)
 --   decider.max_rows_per_statement default 0 (off)  abort a statement before it sends more rows than this
 --   decider.truncation             default 'warn'  'warn' | 'error' | 'off': what to do when a row did not fit the model window
 --   decider.notices                default off   NOTICE every 100 rows judged in a statement
 
 \echo Use "CREATE EXTENSION decider" to load this file. \quit
+
+-- ------------------------------------------------------------------ endpoint (administrator only)
+
+-- One row per setting. Only api_url exists. No row means http://127.0.0.1:8000/v1/systemone.
+--   INSERT INTO decider_config VALUES ('api_url', 'http://127.0.0.1:8000/v1/systemone')
+--     ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value;
+CREATE TABLE decider_config (
+  name  text PRIMARY KEY CHECK (name IN ('api_url')),
+  value text NOT NULL CHECK (value ~ '^https?://[^/?#]+')
+);
+REVOKE ALL ON TABLE decider_config FROM PUBLIC;
+SELECT pg_catalog.pg_extension_config_dump('decider_config', '');
+
+-- Reads the pinned endpoint for any caller. The URL is not a secret; the key is never stored here.
+CREATE FUNCTION _decider_endpoint()
+RETURNS text LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT value FROM @extschema@.decider_config WHERE name = 'api_url'
+$$;
 
 -- ------------------------------------------------------------------ engine (PL/Python)
 
@@ -34,24 +61,29 @@ CREATE FUNCTION _decider(op text, state text, questions text)
 RETURNS jsonb
 LANGUAGE plpython3u
 STRICT
-STABLE
+VOLATILE
 AS $py$
-import json, os, time, hashlib, threading, random, ssl, http.client
+import json, os, time, hashlib, threading, random, socket, ssl, http.client
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from urllib.parse import urlsplit
 
 UA = "pg-decider/0.1.0"
-STATE_VERSION = 1
+STATE_VERSION = 2
+CACHE_MAX = 10000
+DEFAULT_URL = "http://127.0.0.1:8000/v1/systemone"
 SERVE_HINT = "strands-decider serve StrandsAgents/strands-decider-2B-hobson-v19 --port 8000"
+# Errors on a pooled connection that mean the server closed it while idle, before reading our
+# request. Only these are re-sent without counting as a retry.
+STALE = (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError)
 
 # ---------------------------------------------------------------- session state (lives for the backend session)
 if GD.get("decider", {}).get("version") != STATE_VERSION:
     GD["decider"] = {
         "version": STATE_VERSION,
-        "cache": {},                      # cache key -> answers object
+        "cache": {},                      # cache key -> answers object, oldest first
         "plans": {},                      # prepared SPI plans
         "lock": threading.Lock(),         # guards conns and stats against the worker thread
-        "pool": None,                     # single worker thread that does the HTTP
+        "worker": None,                   # the one thread that does HTTP, kept for the session
         "conns": {},                      # (scheme, host, port) -> [idle keep-alive connections]
         "ssl": None,
         "window": {},                     # api_url -> model context window from GET /health (None = unknown)
@@ -71,6 +103,10 @@ class ApiError(Exception):
     pass
 
 
+class Cancelled(Exception):
+    pass
+
+
 def plan(name, sql, types=()):
     p = S["plans"].get(name)
     if p is None:
@@ -78,8 +114,7 @@ def plan(name, sql, types=()):
     return p
 
 # ---------------------------------------------------------------- settings: one SPI round trip per call
-CFG_SQL = """SELECT statement_timestamp()::text AS ts,
-  current_setting('decider.api_url', true) AS api_url, current_setting('decider.api_key', true) AS api_key,
+CFG_SQL = """SELECT statement_timestamp()::text AS ts, @extschema@._decider_endpoint() AS api_url,
   current_setting('decider.model', true) AS model, current_setting('decider.timeout', true) AS timeout,
   current_setting('decider.retries', true) AS retries, current_setting('decider.cache', true) AS cache,
   current_setting('decider.max_rows_per_statement', true) AS max_rows,
@@ -97,10 +132,10 @@ def load_cfg():
         v = r[name]
         return default if v in (None, "") else v
 
-    url = g("api_url", "http://127.0.0.1:8000/v1/systemone")
+    url = g("api_url", DEFAULT_URL)
     u = urlsplit(url)
     if u.scheme not in ("http", "https") or not u.hostname:
-        plpy.error("decider: decider.api_url must be an http(s) URL, got %r" % url)
+        plpy.error("decider: the api_url in decider_config must be an http(s) URL, got %r" % url)
     try:
         timeout = float(g("timeout", "60"))
         retries = int(g("retries", "2"))
@@ -117,14 +152,15 @@ def load_cfg():
     return {
         "ts": r["ts"], "url": url, "scheme": u.scheme, "host": u.hostname, "port": u.port,
         "path": path, "health_path": health,
-        "key": g("api_key", None) or os.environ.get("DECIDER_API_KEY"),
+        "key": os.environ.get("DECIDER_API_KEY") or None,
         "model": g("model", "strands-decider-latest"),
-        "timeout": max(1.0, timeout), "retries": max(0, retries), "max_rows": max(0, max_rows),
+        "timeout": min(600.0, max(1.0, timeout)), "retries": min(5, max(0, retries)),
+        "max_rows": max(0, max_rows),
         "cache": truthy(g("cache", "on")), "truncation": truncation,
         "notices": truthy(g("notices", "off")),
     }
 
-# ---------------------------------------------------------------- request validation (mirrors the server's schema)
+# ---------------------------------------------------------------- request validation (mirrors strands-decider 0.2.0 schema.py)
 def no_duplicates(pairs):
     out = {}
     for k, v in pairs:
@@ -134,6 +170,9 @@ def no_duplicates(pairs):
     return out
 
 
+CONTENT = (str, dict, list)
+
+
 def validate(qs):
     if not isinstance(qs, dict) or not qs:
         plpy.error("decider: questions must be a non-empty JSON object of {name: question}")
@@ -141,7 +180,8 @@ def validate(qs):
         if not isinstance(q, dict):
             plpy.error("decider: question %r must be a JSON object" % name)
         kind, instr, crit = q.get("type"), q.get("instructions"), q.get("criteria")
-        if instr is None or (isinstance(instr, str) and not instr.strip()):
+        # Stricter than the server on purpose: blank instructions or levels are always a mistake.
+        if not isinstance(instr, CONTENT) or (isinstance(instr, str) and not instr.strip()):
             plpy.error("decider: question %r needs non-empty instructions" % name)
         if kind == "noul":
             if crit is not None and (not isinstance(crit, dict) or not set(crit) <= {"true", "false"}):
@@ -149,8 +189,8 @@ def validate(qs):
         elif kind == "choice":
             if not isinstance(crit, dict) or not 2 <= len(crit) <= 255:
                 plpy.error("decider: choice %r needs between 2 and 255 distinct options" % name)
-            if not all(isinstance(v, str) for v in crit.values()):
-                plpy.error("decider: choice %r option descriptions must be strings (use \"\" for none)" % name)
+            if not all(v is None or isinstance(v, CONTENT) for v in crit.values()):
+                plpy.error("decider: choice %r option descriptions must be text, JSON objects, arrays or null" % name)
         elif kind == "score":
             if not isinstance(crit, list) or not 2 <= len(crit) <= 10 or \
                     not all(isinstance(x, str) and x.strip() for x in crit):
@@ -164,6 +204,10 @@ def borrow(cfg):
         idle = S["conns"].setdefault((cfg["scheme"], cfg["host"], cfg["port"]), [])
         c = idle.pop() if idle else None
     if c is not None:
+        # A pooled connection keeps the timeout it was opened with: apply the current one.
+        c.timeout = cfg["timeout"]
+        if c.sock is not None:
+            c.sock.settimeout(cfg["timeout"])
         return c, True
     if cfg["scheme"] == "https":
         if S["ssl"] is None:
@@ -182,35 +226,86 @@ def give_back(cfg, c, reusable):
     c.close()
 
 
-def do_request(cfg, method, path, body=None):
+def drop_idle(cfg):
+    with LOCK:
+        idle = S["conns"].pop((cfg["scheme"], cfg["host"], cfg["port"]), [])
+    for c in idle:
+        c.close()
+
+
+def describe(status, raw):
+    """The server's error without the request data it may echo (pydantic puts the input in 422s)."""
+    try:
+        d = json.loads(raw.decode())
+    except ValueError:
+        return "HTTP %d (%d-byte response that is not JSON)" % (status, len(raw))
+    detail = d.get("detail") if isinstance(d, dict) else None
+    if isinstance(detail, list):
+        detail = "; ".join("%s: %s" % (".".join(str(x) for x in e.get("loc", [])), e.get("msg"))
+                           for e in detail if isinstance(e, dict))
+    if not isinstance(detail, str) or not detail:
+        detail = "no detail"
+    return "HTTP %d: %s" % (status, detail[:300])
+
+
+def do_request(cfg, method, path, body, cancel):
+    """Retries only when the server cannot have received the request (connect failures, a stale
+    pooled connection) or said to try again (408, 429, 502, 503, 504). A request that may have
+    reached the server, a read timeout above all, is never sent again."""
     headers = {"User-Agent": UA, "Accept": "application/json"}
     if body is not None:
         headers["Content-Type"] = "application/json"
     if cfg["key"]:
         headers["Authorization"] = "Bearer " + cfg["key"]
-    attempt, delay, last = 0, 0.5, None
+    attempt, delay, stale_retried = 0, 0.5, False
+
+    def backoff(reason):
+        nonlocal attempt, delay
+        attempt += 1
+        if attempt > cfg["retries"]:
+            raise Unavailable(reason)
+        with LOCK:
+            S["stats"]["retries"] += 1
+        if cancel.wait(delay + random.random() * 0.25):
+            raise Cancelled()
+        delay = min(delay * 2, 8)
+
     while True:
+        if cancel.is_set():
+            raise Cancelled()
         c, reused = borrow(cfg)
+        sent = False
         t0 = time.time()
         try:
+            if c.sock is None:
+                c.connect()
+            sent = True
             c.request(method, path, body=body, headers=headers)
             resp = c.getresponse()
             raw = resp.read()
         except ConnectionRefusedError as e:
             c.close()
             raise Unavailable(str(e))
+        except socket.timeout:
+            c.close()
+            if not sent:
+                backoff("connect timed out after %g s" % cfg["timeout"])
+                continue
+            raise Unavailable("no answer within %g s (decider.timeout); the request was not sent again"
+                              % cfg["timeout"])
+        except STALE as e:
+            c.close()
+            if reused and not stale_retried:
+                stale_retried = True     # the other idle connections are likely stale too
+                drop_idle(cfg)
+                continue
+            raise Unavailable("%s: %s" % (type(e).__name__, e))
         except (http.client.HTTPException, OSError) as e:
             c.close()
-            last = "%s: %s" % (type(e).__name__, e)
-            if reused:
-                continue                     # an idle keep-alive connection went stale: retry at once, uncounted
-            attempt += 1
-            if attempt > cfg["retries"]:
-                raise Unavailable(last)
-            with LOCK:
-                S["stats"]["retries"] += 1
-            time.sleep(delay + random.random() * 0.25)
-            delay = min(delay * 2, 8)
+            reason = "%s: %s" % (type(e).__name__, e)
+            if sent:
+                raise Unavailable(reason + "; the request may have reached the server, so it was not sent again")
+            backoff(reason)
             continue
         ms = (time.time() - t0) * 1000
         give_back(cfg, c, not resp.will_close)
@@ -218,24 +313,24 @@ def do_request(cfg, method, path, body=None):
             try:
                 return json.loads(raw.decode()), ms
             except ValueError:
-                raise ApiError("server returned invalid JSON: %r" % raw[:200])
-        last = "HTTP %d: %s" % (resp.status, raw.decode(errors="replace")[:500])
+                raise ApiError("server returned a %d-byte response that is not JSON" % len(raw))
+        reason = describe(resp.status, raw)
         if resp.status in (408, 429, 502, 503, 504) and attempt < cfg["retries"]:
-            attempt += 1
-            with LOCK:
-                S["stats"]["retries"] += 1
-            time.sleep(delay + random.random() * 0.25)
-            delay = min(delay * 2, 8)
+            backoff(reason)
             continue
-        raise ApiError(last)
+        raise ApiError(reason)
 
 
 def call(cfg, method, path, body=None):
-    """Run the request on the worker thread and wait in 250 ms slices. The SPI no-op between
-    slices lets statement_timeout and query cancel interrupt the wait."""
-    if S["pool"] is None:
-        S["pool"] = ThreadPoolExecutor(max_workers=1, thread_name_prefix="decider")
-    fut = S["pool"].submit(do_request, cfg, method, path, body)
+    """Run the request on the session's worker thread and wait in 250 ms slices. The SPI no-op
+    between slices lets statement_timeout and query cancel interrupt the wait.
+
+    There is one worker for the whole session and it is never replaced, so this session never has
+    two requests in flight: a request sent after a cancel queues behind the one still running."""
+    if S["worker"] is None:
+        S["worker"] = ThreadPoolExecutor(max_workers=1, thread_name_prefix="decider")
+    cancel = threading.Event()
+    fut = S["worker"].submit(do_request, cfg, method, path, body, cancel)
     while True:
         try:
             return fut.result(timeout=0.25)
@@ -244,9 +339,9 @@ def call(cfg, method, path, body=None):
         try:
             plpy.execute(plan("noop", "SELECT 1"))
         except Exception:
-            # Cancelled mid-request: abandon this worker (it finishes on its own) so the next
-            # statement does not queue behind it.
-            S["pool"] = None
+            # Cancelled: a request not yet started is dropped; one in flight finishes, but is not retried.
+            cancel.set()
+            fut.cancel()
             raise
 
 
@@ -341,7 +436,8 @@ answers = data.get("answers") if isinstance(data, dict) else None
 if not isinstance(answers, dict) or any(name not in answers for name in qs):
     with LOCK:
         S["stats"]["errors"] += 1
-    plpy.error("decider: server response is missing answers: %s" % json.dumps(data)[:300])
+    plpy.error("decider: server response is missing answers for: %s"
+               % ", ".join(sorted(n for n in qs if not isinstance(answers, dict) or n not in answers)))
 
 usage = data.get("usage") or {}
 tokens = int(usage.get("input_tokens") or 0)
@@ -355,7 +451,10 @@ with LOCK:
 
 check_truncation(cfg, len(qs), tokens)
 if cfg["cache"]:
-    S["cache"][key] = answers
+    cache = S["cache"]
+    while len(cache) >= CACHE_MAX:
+        cache.pop(next(iter(cache)))
+    cache[key] = answers
 if cfg["notices"] and stmt["rows"] % 100 == 0:
     plpy.notice("decider: %d rows judged in this statement (%.0f ms per request this session)"
                 % (stmt["rows"], S["stats"]["client_ms"] / max(1, S["stats"]["requests"])))
@@ -363,7 +462,7 @@ return json.dumps(answers)
 $py$;
 
 COMMENT ON FUNCTION _decider(text, text, text) IS
-  'Internal: sends one state and its questions to the Strands Decider server (op ''ask'') or reads GET /health (op ''health'').';
+  'Internal: sends one state and its questions to the Strands Decider server (op ''ask'') or reads GET /health (op ''health''). GRANT EXECUTE on it to the roles that may use the decider.';
 
 -- ------------------------------------------------------------------ question builders (internal)
 
@@ -376,12 +475,25 @@ RETURNS json LANGUAGE sql IMMUTABLE AS $$
   END
 $$;
 
-CREATE FUNCTION _decider_question(question text, kind text, options text[], descriptions text[] DEFAULT NULL)
+-- Builds one question. The same arguments always give the same JSON, so decide_eval() and
+-- decide_confidence() share cache entries with decide_prob(), decide_choice() and decide_score().
+CREATE FUNCTION _decider_question(question text, kind text, options text[], descriptions text[] DEFAULT NULL,
+                                  when_true text DEFAULT NULL, when_false text DEFAULT NULL)
 RETURNS json LANGUAGE plpgsql IMMUTABLE AS $$
 BEGIN
   IF kind = 'noul' THEN
-    RETURN _decider_noul(question, NULL, NULL);
-  ELSIF kind = 'score' THEN
+    IF options IS NOT NULL OR descriptions IS NOT NULL THEN
+      RAISE EXCEPTION 'decider: options and descriptions are for choice and score questions, not noul';
+    END IF;
+    RETURN @extschema@._decider_noul(question, when_true, when_false);
+  END IF;
+  IF when_true IS NOT NULL OR when_false IS NOT NULL THEN
+    RAISE EXCEPTION 'decider: when_true and when_false are for noul questions, not %', kind;
+  END IF;
+  IF kind = 'score' THEN
+    IF descriptions IS NOT NULL THEN
+      RAISE EXCEPTION 'decider: descriptions are for choice questions; score levels describe themselves';
+    END IF;
     RETURN json_build_object('type', 'score', 'instructions', question, 'criteria', to_json(options));
   ELSIF kind = 'choice' THEN
     IF options IS NULL OR cardinality(options) < 2 THEN
@@ -393,8 +505,8 @@ BEGIN
     IF descriptions IS NOT NULL AND cardinality(descriptions) <> cardinality(options) THEN
       RAISE EXCEPTION 'decider: % descriptions given for % options', cardinality(descriptions), cardinality(options);
     END IF;
-    -- The server's criteria is dict[str, str]: an option without a description gets '' (as the
-    -- upstream CLI does), never null, or the request is rejected with HTTP 422.
+    -- An option without a description gets '' (as the upstream CLI does). strands-decider 0.2.0
+    -- also accepts null, but '' keeps one request shape for every server version.
     RETURN json_build_object('type', 'choice', 'instructions', question, 'criteria',
       (SELECT json_object_agg(o, coalesce(d, '') ORDER BY i)
        FROM unnest(options, descriptions) WITH ORDINALITY AS u(o, d, i)));
@@ -403,71 +515,83 @@ BEGIN
 END
 $$;
 
+CREATE FUNCTION _decider_confidence(a jsonb)
+RETURNS float8 LANGUAGE sql IMMUTABLE STRICT AS $$
+  SELECT CASE WHEN a ? 'confidence' THEN (a->>'confidence')::float8
+              ELSE abs(2 * (a->>'noul')::float8 - 1) END
+$$;
+
 -- ------------------------------------------------------------------ public API
+-- Every function that can send a request is VOLATILE: the planner then never evaluates it while
+-- planning (EXPLAIN sends nothing) and never copies a call into several places in a query.
+-- VOLATILE SQL functions are still inlined, and still work in WHERE.
 
 -- Probability (0..1) that the statement is true of the row. when_true / when_false optionally
 -- describe what each answer means, which sharpens the boundary.
 CREATE FUNCTION decide_prob(rec anyelement, statement text, when_true text DEFAULT NULL, when_false text DEFAULT NULL)
-RETURNS float8 LANGUAGE sql STABLE AS $$
-  SELECT (_decider('ask', to_json($1)::text,
-                   json_build_object('q', _decider_noul($2, $3, $4))::text)->'q'->>'noul')::float8
+RETURNS float8 LANGUAGE sql VOLATILE AS $$
+  SELECT (@extschema@._decider('ask', to_json($1)::text,
+                   json_build_object('q', @extschema@._decider_noul($2, $3, $4))::text)->'q'->>'noul')::float8
 $$;
 
 -- Boolean predicate for WHERE. Threshold: argument, then decider.threshold, then 0.5.
 CREATE FUNCTION decide(rec anyelement, statement text, threshold float8 DEFAULT NULL,
                        when_true text DEFAULT NULL, when_false text DEFAULT NULL)
-RETURNS boolean LANGUAGE sql STABLE AS $$
-  SELECT decide_prob($1, $2, $4, $5)
+RETURNS boolean LANGUAGE sql VOLATILE AS $$
+  SELECT @extschema@.decide_prob($1, $2, $4, $5)
          >= coalesce($3, nullif(current_setting('decider.threshold', true), '')::float8, 0.5)
 $$;
 
 -- Pick one option. descriptions (same length as options) optionally explain each option.
 CREATE FUNCTION decide_choice(rec anyelement, question text, options text[], descriptions text[] DEFAULT NULL)
-RETURNS text LANGUAGE sql STABLE AS $$
-  SELECT _decider('ask', to_json($1)::text,
-                  json_build_object('q', _decider_question($2, 'choice', $3, $4))::text)->'q'->>'choice'
+RETURNS text LANGUAGE sql VOLATILE AS $$
+  SELECT @extschema@._decider('ask', to_json($1)::text,
+                  json_build_object('q', @extschema@._decider_question($2, 'choice', $3, $4))::text)->'q'->>'choice'
 $$;
 
 -- Probability-weighted position on ordered levels, lowest first (0 .. n-1).
 CREATE FUNCTION decide_score(rec anyelement, question text, levels text[])
-RETURNS float8 LANGUAGE sql STABLE AS $$
-  SELECT (_decider('ask', to_json($1)::text,
-                   json_build_object('q', _decider_question($2, 'score', $3))::text)->'q'->>'score')::float8
+RETURNS float8 LANGUAGE sql VOLATILE AS $$
+  SELECT (@extschema@._decider('ask', to_json($1)::text,
+                   json_build_object('q', @extschema@._decider_question($2, 'score', $3))::text)->'q'->>'score')::float8
 $$;
 
 -- Same, normalised to 0..1.
 CREATE FUNCTION decide_score_norm(rec anyelement, question text, levels text[])
-RETURNS float8 LANGUAGE sql STABLE AS $$
-  SELECT decide_score($1, $2, $3) / greatest(cardinality($3) - 1, 1)
+RETURNS float8 LANGUAGE sql VOLATILE AS $$
+  SELECT @extschema@.decide_score($1, $2, $3) / greatest(cardinality($3) - 1, 1)
 $$;
 
--- Full answer object for one question: probabilities, legend, confidence.
-CREATE FUNCTION decide_eval(rec anyelement, question text, kind text DEFAULT 'noul', options text[] DEFAULT NULL)
-RETURNS jsonb LANGUAGE sql STABLE AS $$
-  SELECT _decider('ask', to_json($1)::text,
-                  json_build_object('q', _decider_question($2, $3, $4))::text)->'q'
+-- Full answer object for one question: probabilities, legend, confidence. Takes the same
+-- arguments as decide_prob() (when_true, when_false) and decide_choice() (descriptions), so
+-- passing the same ones asks the same question and reuses its cached answer.
+CREATE FUNCTION decide_eval(rec anyelement, question text, kind text DEFAULT 'noul', options text[] DEFAULT NULL,
+                            descriptions text[] DEFAULT NULL, when_true text DEFAULT NULL, when_false text DEFAULT NULL)
+RETURNS jsonb LANGUAGE sql VOLATILE AS $$
+  SELECT @extschema@._decider('ask', to_json($1)::text,
+                  json_build_object('q', @extschema@._decider_question($2, $3, $4, $5, $6, $7))::text)->'q'
 $$;
 
 -- Confidence (0..1) of a choice or score answer. A noul has no separate confidence; this
 -- returns |2p - 1| for it, which is how far the probability sits from a coin flip.
-CREATE FUNCTION decide_confidence(rec anyelement, question text, kind text, options text[] DEFAULT NULL)
-RETURNS float8 LANGUAGE sql STABLE AS $$
-  SELECT CASE WHEN a ? 'confidence' THEN (a->>'confidence')::float8
-              ELSE abs(2 * (a->>'noul')::float8 - 1) END
-  FROM (SELECT decide_eval($1, $2, $3, $4) AS a) s
+-- One request per row (or none, when the same question is already cached).
+CREATE FUNCTION decide_confidence(rec anyelement, question text, kind text, options text[] DEFAULT NULL,
+                                  descriptions text[] DEFAULT NULL, when_true text DEFAULT NULL, when_false text DEFAULT NULL)
+RETURNS float8 LANGUAGE sql VOLATILE AS $$
+  SELECT @extschema@._decider_confidence(@extschema@.decide_eval($1, $2, $3, $4, $5, $6, $7))
 $$;
 
 -- Several questions about one row in one request: the decider reads the row once and each
 -- extra question costs only its own tokens. questions is {name: {type, instructions, criteria}}
 -- in the server's format; answers come back under the same names.
 CREATE FUNCTION decide_ask(rec anyelement, questions json)
-RETURNS jsonb LANGUAGE sql STABLE AS $$
-  SELECT _decider('ask', to_json($1)::text, $2::text)
+RETURNS jsonb LANGUAGE sql VOLATILE AS $$
+  SELECT @extschema@._decider('ask', to_json($1)::text, $2::text)
 $$;
 
 -- The server's GET /health: loaded checkpoint, device, context window.
 CREATE FUNCTION decider_health()
-RETURNS jsonb LANGUAGE sql VOLATILE AS $$ SELECT _decider('health', '', '') $$;
+RETURNS jsonb LANGUAGE sql VOLATILE AS $$ SELECT @extschema@._decider('health', '', '') $$;
 
 -- Session statistics.
 CREATE FUNCTION decider_stats()
@@ -494,9 +618,24 @@ $py$;
 
 CREATE FUNCTION decider_version() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT '0.1.0' $$;
 
+-- ------------------------------------------------------------------ privileges
+-- Nobody but the owner can send requests until an administrator grants it:
+--   GRANT EXECUTE ON FUNCTION _decider(text, text, text), decider_health(), decider_stats(),
+--     decider_cache_clear() TO app_role;
+-- The public wrappers keep EXECUTE for PUBLIC; they run as the caller, so they fail with
+-- "permission denied for function _decider" for a role without that grant.
+REVOKE ALL ON FUNCTION _decider(text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION decider_health() FROM PUBLIC;
+REVOKE ALL ON FUNCTION decider_stats() FROM PUBLIC;
+REVOKE ALL ON FUNCTION decider_cache_clear() FROM PUBLIC;
+
+COMMENT ON TABLE decider_config IS
+  'Administrator-only decider settings. api_url: the Strands Decider endpoint (default http://127.0.0.1:8000/v1/systemone).';
 COMMENT ON FUNCTION decide(anyelement, text, float8, text, text) IS
   'True when the statement holds for the row (Strands Decider). Usage: WHERE decide(tbl, ''statement'')';
 COMMENT ON FUNCTION decide_prob(anyelement, text, text, text) IS 'Probability that the statement holds for the row.';
 COMMENT ON FUNCTION decide_choice(anyelement, text, text[], text[]) IS 'Classifies the row into one of the options.';
 COMMENT ON FUNCTION decide_score(anyelement, text, text[]) IS 'Probability-weighted level of the row on an ordered scale.';
+COMMENT ON FUNCTION decide_eval(anyelement, text, text, text[], text[], text, text) IS 'Full answer object for one question.';
+COMMENT ON FUNCTION decide_confidence(anyelement, text, text, text[], text[], text, text) IS 'Confidence of the answer to one question.';
 COMMENT ON FUNCTION decide_ask(anyelement, json) IS 'Several decider questions about one row in one request.';

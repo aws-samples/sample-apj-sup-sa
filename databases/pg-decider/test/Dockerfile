@@ -1,4 +1,6 @@
 # Throwaway image that installs the extension and runs the regression suite.
+# Derived from pg-jev (https://github.com/realZachi/pg-jev), Copyright (c) 2026, Zachi,
+# under the PostgreSQL License. See THIRD-PARTY-LICENSES.
 ARG PG_MAJOR=16
 FROM public.ecr.aws/docker/library/postgres:${PG_MAJOR}
 ARG PG_MAJOR

@@ -1,4 +1,6 @@
 # PGXS build for the decider extension (PL/Python only, nothing to compile).
+# Derived from pg-jev (https://github.com/realZachi/pg-jev), Copyright (c) 2026, Zachi,
+# under the PostgreSQL License. See THIRD-PARTY-LICENSES.
 #
 #   make install         # copy decider.control + sql/*.sql into the server's extension dir
 #   make installcheck    # pg_regress against a running server (start test/mock_decider.py first)

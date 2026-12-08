@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-# SPDX-License-Identifier: MIT-0
+# SPDX-License-Identifier: MIT-0 AND PostgreSQL
+# Adapted from pg-jev's test/mock_api.py (https://github.com/realZachi/pg-jev),
+# Copyright (c) 2026, Zachi, under the PostgreSQL License. See THIRD-PARTY-LICENSES.
 """Deterministic stand-in for `strands-decider serve`, used by the regression tests.
 
-Speaks the same wire format as strands_decider/server.py and schema.py:
+Speaks the same wire format as strands-decider 0.2.0's server.py and schema.py:
   POST /v1/systemone  {"state": ..., "model": ..., "questions": {name: {type, instructions, criteria}}}
   GET  /health        {"status": "ok", "max_length": 4096, ...}
 
@@ -18,17 +20,21 @@ Rules, so expected output is stable:
   instructions containing "flaky"      -> HTTP 503 on the first request with that body, 200 after
   state text containing "TOOLONG"      -> usage.input_tokens = max_length (the server's truncation cap)
   usage.input_tokens otherwise = len(state text + instructions) // 4
-  Paths under /auth/ require "Authorization: Bearer test-key"; everything else has no auth,
-  like the real server.
+  Paths under /auth/ require "Authorization: Bearer test-key" and paths under /otherkey/ require
+  "Bearer other-key"; everything else has no auth, like the real server.
+  GET /mock/stats -> {"posts": POSTs received, "max_concurrent": most POSTs in flight at once}
 Run: python3 test/mock_decider.py [port]   (default 8766)
 """
 import json
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_LENGTH = 4096
 SEEN_FLAKY = set()
+LOCK = threading.Lock()
+STATS = {"posts": 0, "in_flight": 0, "max_concurrent": 0}
 
 
 def render(content):
@@ -55,8 +61,8 @@ def answer(state_text, q):
     if kind == "choice":
         if not isinstance(crit, dict) or len(crit) < 2:
             return None, "choice requires at least 2 options"
-        if not all(isinstance(v, str) for v in crit.values()):
-            return None, "choice criteria values must be strings"
+        if not all(v is None or isinstance(v, (str, dict, list)) for v in crit.values()):
+            return None, "choice criteria values must be content or null"
         opts = list(crit)
         k = next((i for i, o in enumerate(opts) if o.lower() in state_text.lower()), len(state_text) % len(opts))
         rest = 0.2 / (len(opts) - 1)
@@ -80,17 +86,36 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _authorised(self):
-        return not self.path.startswith("/auth/") or self.headers.get("Authorization") == "Bearer test-key"
+        got = self.headers.get("Authorization")
+        if self.path.startswith("/auth/"):
+            return got == "Bearer test-key"
+        if self.path.startswith("/otherkey/"):
+            return got == "Bearer other-key"
+        return True
 
     def do_GET(self):
         if not self._authorised():
             return self._send(401, {"detail": "unauthorised"})
+        if self.path == "/mock/stats":
+            with LOCK:
+                return self._send(200, {"posts": STATS["posts"], "max_concurrent": STATS["max_concurrent"]})
         if self.path.endswith("/health"):
             return self._send(200, {"status": "ok", "model": "decider-mock", "checkpoint": "mock",
                                     "base_model": "mock", "max_length": MAX_LENGTH, "device": "cpu"})
         self._send(404, {"detail": "not found"})
 
     def do_POST(self):
+        with LOCK:
+            STATS["posts"] += 1
+            STATS["in_flight"] += 1
+            STATS["max_concurrent"] = max(STATS["max_concurrent"], STATS["in_flight"])
+        try:
+            self._post()
+        finally:
+            with LOCK:
+                STATS["in_flight"] -= 1
+
+    def _post(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if not self._authorised():
             return self._send(401, {"detail": "unauthorised"})
@@ -129,8 +154,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the client gave up on this request (timeout tests); nothing to answer
 
 
 if __name__ == "__main__":
