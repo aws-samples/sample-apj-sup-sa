@@ -2,5 +2,5 @@
 comment = 'Plain-language predicates, choices and scores over table rows, judged by a Strands Decider server'
 default_version = '0.1.0'
 relocatable = false
-schema = public
+schema = decider
 requires = 'plpython3u'

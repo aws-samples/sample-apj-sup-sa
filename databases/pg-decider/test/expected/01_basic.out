@@ -1,6 +1,7 @@
 -- Regression tests run against test/mock_decider.py (deterministic answers), never a real model.
 \set VERBOSITY terse
 CREATE EXTENSION decider;
+SET search_path = public, decider;
 INSERT INTO decider_config VALUES ('api_url', 'http://127.0.0.1:8766/v1/systemone');
 SELECT decider_version();
  decider_version 

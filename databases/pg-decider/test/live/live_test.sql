@@ -5,6 +5,7 @@
 \set ON_ERROR_STOP on
 \timing off
 CREATE EXTENSION IF NOT EXISTS decider CASCADE;
+SET search_path = public, decider;
 INSERT INTO decider_config VALUES ('api_url', :url) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value;
 SET client_min_messages = warning;
 

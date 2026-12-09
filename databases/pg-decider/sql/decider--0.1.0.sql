@@ -20,10 +20,11 @@
 -- (decide_ask() sends several at once), and a 2B model is not asked to find rows[i] in a packed
 -- array. Answers are cached per (server, model, row, questions) for the backend session.
 --
--- Access: only roles granted EXECUTE on _decider(text, text, text) can send requests. The server
--- endpoint is set by an administrator in the decider_config table, and the bearer key comes only
--- from the DECIDER_API_KEY environment variable of the PostgreSQL server process. Neither can be
--- changed by an ordinary role.
+-- Access: only roles granted EXECUTE on _decider(text, text, text) and _decider_endpoint() can
+-- send requests. The server endpoint is set by a superuser in the decider_config table, and the
+-- bearer key comes only from the DECIDER_API_KEY environment variable of the PostgreSQL server
+-- process. Everything lives in the schema "decider", which must be owned by a superuser and
+-- writable by nobody else; the install below refuses any other schema.
 --
 -- Settings (SET decider.<name> = ...):
 --   decider.model                  default 'strands-decider-latest' (the server answers with whatever it loaded)
@@ -37,6 +38,32 @@
 
 \echo Use "CREATE EXTENSION decider" to load this file. \quit
 
+-- ------------------------------------------------------------------ schema check
+-- CREATE EXTENSION reuses an existing schema of this name without checking who owns it. Whoever
+-- owns or can create objects in it could rename it or plant look-alike objects, and every
+-- function here finds its siblings by schema name. So the schema must be owned by a superuser,
+-- grant CREATE to nobody else, and be empty before the install.
+DO $chk$
+DECLARE
+  ns oid := '@extschema@'::regnamespace;
+BEGIN
+  IF NOT (SELECT r.rolsuper FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
+          WHERE n.oid = ns) THEN
+    RAISE EXCEPTION 'decider: schema @extschema@ must be owned by a superuser';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n, pg_catalog.aclexplode(n.nspacl) a
+             WHERE n.oid = ns AND a.privilege_type = 'CREATE' AND a.grantee <> n.nspowner) THEN
+    RAISE EXCEPTION 'decider: schema @extschema@ must not grant CREATE to anyone but its owner';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relnamespace = ns
+             UNION ALL SELECT 1 FROM pg_catalog.pg_proc WHERE pronamespace = ns
+             UNION ALL SELECT 1 FROM pg_catalog.pg_type WHERE typnamespace = ns) THEN
+    RAISE EXCEPTION 'decider: schema @extschema@ must be empty before CREATE EXTENSION decider';
+  END IF;
+END
+$chk$;
+GRANT USAGE ON SCHEMA @extschema@ TO PUBLIC;
+
 -- ------------------------------------------------------------------ endpoint (administrator only)
 
 -- One row per setting. Only api_url exists. No row means http://127.0.0.1:8000/v1/systemone.
@@ -49,11 +76,14 @@ CREATE TABLE decider_config (
 REVOKE ALL ON TABLE decider_config FROM PUBLIC;
 SELECT pg_catalog.pg_extension_config_dump('decider_config', '');
 
--- Reads the pinned endpoint for any caller. The URL is not a secret; the key is never stored here.
+-- Reads the pinned endpoint for roles allowed to use the decider. The URL is not a secret; the key
+-- is never stored here. SECURITY DEFINER, so its body is BEGIN ATOMIC: the table and operator are
+-- bound by OID when the extension is created, never looked up by name at call time.
 CREATE FUNCTION _decider_endpoint()
-RETURNS text LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-  SELECT value FROM @extschema@.decider_config WHERE name = 'api_url'
-$$;
+RETURNS text LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+BEGIN ATOMIC
+  SELECT value FROM @extschema@.decider_config WHERE name OPERATOR(pg_catalog.=) 'api_url'::text;
+END;
 
 -- ------------------------------------------------------------------ engine (PL/Python)
 
@@ -627,11 +657,12 @@ CREATE FUNCTION decider_version() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELE
 
 -- ------------------------------------------------------------------ privileges
 -- Nobody but the owner can send requests until an administrator grants it:
---   GRANT EXECUTE ON FUNCTION _decider(text, text, text), decider_health(), decider_stats(),
---     decider_cache_clear() TO app_role;
+--   GRANT EXECUTE ON FUNCTION decider._decider(text, text, text), decider._decider_endpoint(),
+--     decider.decider_health(), decider.decider_stats(), decider.decider_cache_clear() TO app_role;
 -- The public wrappers keep EXECUTE for PUBLIC; they run as the caller, so they fail with
 -- "permission denied for function _decider" for a role without that grant.
 REVOKE ALL ON FUNCTION _decider(text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION _decider_endpoint() FROM PUBLIC;
 REVOKE ALL ON FUNCTION decider_health() FROM PUBLIC;
 REVOKE ALL ON FUNCTION decider_stats() FROM PUBLIC;
 REVOKE ALL ON FUNCTION decider_cache_clear() FROM PUBLIC;

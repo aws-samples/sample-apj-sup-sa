@@ -1,5 +1,6 @@
 -- Error paths, spend guard, retries, auth and truncation detection.
 \set VERBOSITY terse
+SET search_path = public, decider;
 -- Reads the mock's own counters (POSTs received, most POSTs in flight at once).
 CREATE FUNCTION mock_stats() RETURNS jsonb LANGUAGE plpython3u AS $$
 import urllib.request
@@ -176,7 +177,7 @@ ERROR:  permission denied for function decider_stats
 SELECT * FROM decider_config;
 ERROR:  permission denied for table decider_config
 RESET ROLE;
-GRANT EXECUTE ON FUNCTION _decider(text, text, text) TO decider_tester;
+GRANT EXECUTE ON FUNCTION _decider(text, text, text), _decider_endpoint() TO decider_tester;
 SET ROLE decider_tester;
 SELECT decide('the value is a'::text, 'the value is a') AS granted;
  granted 
@@ -187,8 +188,21 @@ SELECT decide('the value is a'::text, 'the value is a') AS granted;
 UPDATE decider_config SET value = 'http://169.254.169.254/' WHERE name = 'api_url';
 ERROR:  permission denied for table decider_config
 RESET ROLE;
-REVOKE EXECUTE ON FUNCTION _decider(text, text, text) FROM decider_tester;
+REVOKE EXECUTE ON FUNCTION _decider(text, text, text), _decider_endpoint() FROM decider_tester;
 DROP ROLE decider_tester;
+-- The SECURITY DEFINER endpoint reader is bound at install time and not open to PUBLIC, and the
+-- extension's schema is superuser-owned with no CREATE for anyone else
+SELECT p.prosqlbody IS NOT NULL AS endpoint_body_bound,
+       has_function_privilege('public', p.oid, 'EXECUTE') AS endpoint_public_execute,
+       r.rolsuper AS schema_owner_is_superuser,
+       has_schema_privilege('public', n.oid, 'CREATE') AS schema_public_create
+FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_roles r ON r.oid = n.nspowner
+WHERE p.proname = '_decider_endpoint';
+ endpoint_body_bound | endpoint_public_execute | schema_owner_is_superuser | schema_public_create 
+---------------------+-------------------------+---------------------------+----------------------
+ t                   | f                       | t                         | f
+(1 row)
+
 -- Errors are counted, and the session keeps working
 SELECT (decider_stats()->>'errors')::int AS errors;
  errors 

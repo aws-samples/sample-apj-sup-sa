@@ -5,7 +5,8 @@
 Ask your Postgres rows plain-language questions, answered by a [Strands Decider](https://github.com/strands-labs/strands-decider) server running on your own machine.
 
 ```sql
-CREATE EXTENSION decider CASCADE;
+CREATE EXTENSION decider CASCADE;      -- installs into its own schema, "decider"
+SET search_path = public, decider;     -- or schema-qualify: decider.decide(...)
 
 SELECT * FROM tickets WHERE decide(tickets, 'the customer is angry');
 
@@ -44,12 +45,14 @@ Strands Decider is a 2B "decision model". It doesn't generate text. It answers y
    psql -h 127.0.0.1 -U postgres -c "CREATE EXTENSION decider CASCADE"
    ```
    Postgres inside the container reaches the server on your host at `host.docker.internal`. On Docker Desktop (macOS, Windows) the server's default `127.0.0.1` bind works. On Linux, `host.docker.internal` is the Docker bridge address, so start the server with `--host 172.17.0.1` (the bridge IP), not `0.0.0.0`.
+   The extension creates and uses the schema `decider`. If a schema of that name already exists, the install refuses it unless a superuser owns it, nobody else can create objects in it, and it is empty.
 3. Point the extension at the server (superuser only) and let a role use it:
    ```sql
-   INSERT INTO decider_config VALUES ('api_url', 'http://host.docker.internal:8000/v1/systemone')
+   INSERT INTO decider.decider_config VALUES ('api_url', 'http://host.docker.internal:8000/v1/systemone')
      ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value;   -- skip this for the default http://127.0.0.1:8000/v1/systemone
-   GRANT EXECUTE ON FUNCTION _decider(text, text, text), decider_health(), decider_stats(), decider_cache_clear()
-     TO app_role;
+   GRANT EXECUTE ON FUNCTION decider._decider(text, text, text), decider._decider_endpoint(),
+     decider.decider_health(), decider.decider_stats(), decider.decider_cache_clear() TO app_role;
+   ALTER ROLE app_role SET search_path = "$user", public, decider;   -- optional: call decide() unqualified
    ```
 4. Check the connection:
    ```sql
@@ -99,9 +102,9 @@ FROM (SELECT id, decide_ask(tickets, '{
 
 ## Access and endpoint
 
-- Only roles granted `EXECUTE` on `_decider(text, text, text)` can send requests. The public wrappers run with the caller's rights, so a role without that grant gets `permission denied for function _decider`. `decider_health()`, `decider_stats()` and `decider_cache_clear()` are revoked from `PUBLIC` too.
-- The endpoint lives in the `decider_config` table, which only its owner (a superuser) can read or change. Ordinary roles cannot point requests at another host. With no row, the endpoint is `http://127.0.0.1:8000/v1/systemone`.
-- The bearer key comes only from the `DECIDER_API_KEY` environment variable of the PostgreSQL server process. It is never stored in the database and cannot be set or read from SQL. It is sent only to the endpoint in `decider_config`. With Docker, pass it with `-e DECIDER_API_KEY=...` on `docker run`.
+- Only roles granted `EXECUTE` on `_decider(text, text, text)` and `_decider_endpoint()` can send requests. The public wrappers run with the caller's rights, so a role without those grants gets `permission denied for function _decider`. `decider_health()`, `decider_stats()` and `decider_cache_clear()` are revoked from `PUBLIC` too.
+- The endpoint lives in the `decider.decider_config` table. Only a superuser can read or change it, because both the table and the schema `decider` belong to the superuser who installed the extension, and nobody else can create objects in that schema. `_decider_endpoint()`, which reads the table for permitted callers, has a `BEGIN ATOMIC` body, so it is bound to that exact table when the extension is created and cannot be redirected later by renaming or replacing schemas. With no row, the endpoint is `http://127.0.0.1:8000/v1/systemone`.
+- The bearer key comes only from the `DECIDER_API_KEY` environment variable of the PostgreSQL server process. It is never stored in the database and cannot be set or read from SQL. It is sent only to the endpoint in `decider.decider_config`. With Docker, pass it with `-e DECIDER_API_KEY=...` on `docker run`.
 
 ## Settings
 
@@ -132,7 +135,8 @@ All of the extension is in `sql/decider--0.1.0.sql`. One `plpython3u` function, 
 
 ## Caveats
 
-- `plpython3u` is an untrusted language. Only a superuser can `CREATE EXTENSION decider`, and the code runs with the server's OS privileges. That rules out managed hosts: Amazon RDS, Aurora, Supabase and Neon don't offer `plpython3u`.
+- `plpython3u` is an untrusted language. Only a superuser can `CREATE EXTENSION decider`, and the code runs with the server's OS privileges.
+- Keep the `decider` schema superuser-owned and do not `GRANT CREATE` on it. Anyone who owns that schema or can create objects in it can redirect requests, steal the key and, through the `SECURITY DEFINER` function, act as the superuser. Earlier drafts installed into `public`, which a database owner controls on PostgreSQL 15 and later; the install check above rejects that setup. That rules out managed hosts: Amazon RDS, Aurora, Supabase and Neon don't offer `plpython3u`.
 - The decider server has no authentication and binds to `127.0.0.1` by default. Keep it that way, or put it behind an authenticating proxy and set `DECIDER_API_KEY` in the PostgreSQL server's environment.
 - Server error details (up to 300 characters, without the request data the server echoes) appear in SQL errors and so in the Postgres log.
 - Every row the executor asks about is one model call. This is a full scan by design, with no index.
