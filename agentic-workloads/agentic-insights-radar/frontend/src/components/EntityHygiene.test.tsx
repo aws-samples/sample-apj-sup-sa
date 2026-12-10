@@ -86,7 +86,7 @@ describe('Administration > Entities', () => {
       },
       'POST /api/graph/nodes/organization/9/merge': () => {
         finished = true;
-        return { ...plan, duplicate: 'organization/9', into: dup.id, applied: true, ...lostText('Other') };
+        return { ...plan, duplicate: 'organization/9', into: dup.id, applied: true, into_not_filled: 'title is required', into_not_filled_text: { summary: 'Other', description: '' } }; // no attributes
       },
     });
     render(wrap(<EntityHygienePanel />, { api }));
@@ -95,6 +95,7 @@ describe('Administration > Entities', () => {
     // The merge finished from here went into this dialog's duplicate: named by that pair, not the dialog's.
     expect(await screen.findByText('Text from organization/9 that was not copied onto ACME Motor Co')).toBeInTheDocument();
     expect(screen.getByLabelText('Summary of organization/9')).toHaveValue('Other');
+    expect(screen.queryByLabelText('Attributes of organization/9')).not.toBeInTheDocument();
     // The dialog's own merge then: kept next to the first rather than in its place.
     fireEvent.click(await screen.findByRole('button', { name: 'Merge' }));
     expect(await screen.findByText('Text from ACME Motor Co that was not copied onto Acme Motors')).toBeInTheDocument();

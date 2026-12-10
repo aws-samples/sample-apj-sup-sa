@@ -65,6 +65,7 @@ interface LostText {
   dup: string;
   into: { id: string; title: string };
   report: MergeReport;
+  text: NonNullable<MergeReport['into_not_filled_text']>;
 }
 
 /** Merging one entity into another: the dry run's report first, then Merge does it. */
@@ -97,7 +98,7 @@ function MergeDialog({
   // finished from here is kept too and names its own kept entity (code review 97d55b4 #1, #2).
   const keepLost = (done: MergeReport) => {
     if (done.into_not_filled_text)
-      onLost({ dup: label(done.duplicate), into: { id: done.into, title: label(done.into) }, report: done });
+      onLost({ dup: label(done.duplicate), into: { id: done.into, title: label(done.into) }, report: done, text: done.into_not_filled_text });
   };
   const merge = async () => {
     setBusy(true);
@@ -221,7 +222,7 @@ export default function EntityHygienePanel() {
         />
       )}
       {lost.map((l) => {
-        const text = l.report.into_not_filled_text ?? { summary: '', description: '' };
+        const { text } = l;
         // The names were not copied either (code review 97d55b4 #5).
         const names = l.report.aliases_dropped ?? [];
         return (
