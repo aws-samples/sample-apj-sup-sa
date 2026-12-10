@@ -17,6 +17,7 @@ Rules, so expected output is stable:
   score  -> level index len(state text) % n, one-hot, confidence 1.0
   instructions containing "trigger422" -> HTTP 422 (the server's caller-error path)
   instructions containing "slowpoke"   -> the response is delayed 3 s
+  instructions containing "hugeanswer" -> a 5 MB JSON body (over the client's response cap)
   instructions containing "flaky"      -> HTTP 503 on the first request with that body, 200 after
   state text containing "TOOLONG"      -> usage.input_tokens = max_length (the server's truncation cap)
   usage.input_tokens otherwise = len(state text + instructions) // 4
@@ -135,6 +136,8 @@ class Handler(BaseHTTPRequestHandler):
             instr_len += len(instr)
             if "trigger422" in instr:
                 return self._send(*invalid("mock validation failure"))
+            if "hugeanswer" in instr:
+                return self._send(200, {"answers": {}, "pad": "x" * (5 * 1024 * 1024)})
             if "slowpoke" in instr:
                 time.sleep(3)
             if "flaky" in instr and body not in SEEN_FLAKY:

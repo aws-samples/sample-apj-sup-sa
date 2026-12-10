@@ -71,7 +71,7 @@ GRANT USAGE ON SCHEMA @extschema@ TO PUBLIC;
 --     ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value;
 CREATE TABLE decider_config (
   name  text PRIMARY KEY CHECK (name IN ('api_url')),
-  value text NOT NULL CHECK (value ~ '^https?://[^/?#]+')
+  value text NOT NULL CHECK (value ~ '^https?://[^/?#@\s]+([/?#]\S*)?$')   -- no user:password@, no spaces
 );
 REVOKE ALL ON TABLE decider_config FROM PUBLIC;
 SELECT pg_catalog.pg_extension_config_dump('decider_config', '');
@@ -92,6 +92,7 @@ RETURNS jsonb
 LANGUAGE plpython3u
 STRICT
 VOLATILE
+SET search_path = pg_catalog, pg_temp
 AS $py$
 import json, os, time, hashlib, threading, random, socket, ssl, http.client
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
@@ -100,6 +101,8 @@ from urllib.parse import urlsplit
 UA = "pg-decider/0.1.0"
 STATE_VERSION = 2
 CACHE_MAX = 10000
+MAX_RESPONSE = 4 * 1024 * 1024    # bytes; a larger answer means a broken or hostile server
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
 DEFAULT_URL = "http://127.0.0.1:8000/v1/systemone"
 SERVE_HINT = "strands-decider serve StrandsAgents/strands-decider-2B-hobson-v19 --port 8000"
 # Errors on a pooled connection that mean the server closed it while idle, before reading our
@@ -149,7 +152,7 @@ def plan(name, sql, types=()):
     return p
 
 # ---------------------------------------------------------------- settings: one SPI round trip per call
-CFG_SQL = """SELECT statement_timestamp()::text AS ts, @extschema@._decider_endpoint() AS api_url,
+CFG_SQL = """SELECT statement_timestamp()::text AS ts, current_user::text AS role, @extschema@._decider_endpoint() AS api_url,
   current_setting('decider.model', true) AS model, current_setting('decider.timeout', true) AS timeout,
   current_setting('decider.retries', true) AS retries, current_setting('decider.cache', true) AS cache,
   current_setting('decider.max_rows_per_statement', true) AS max_rows,
@@ -180,14 +183,17 @@ def load_cfg():
     truncation = g("truncation", "warn").strip().lower()
     if truncation not in ("warn", "error", "off"):
         plpy.error("decider: decider.truncation must be 'warn', 'error' or 'off', got %r" % truncation)
+    key = os.environ.get("DECIDER_API_KEY") or None
+    if key and u.scheme == "http" and not (u.hostname in LOOPBACK or u.hostname.startswith("127.")):
+        plpy.error("decider: refusing to send DECIDER_API_KEY over plain http to %s; use an https api_url" % u.hostname)
     path = u.path or "/"
     health = path[: -len("/v1/systemone")] + "/health" if path.endswith("/v1/systemone") else None
     if u.query:
         path += "?" + u.query
     return {
-        "ts": r["ts"], "url": url, "scheme": u.scheme, "host": u.hostname, "port": u.port,
+        "ts": r["ts"], "role": r["role"], "url": url, "scheme": u.scheme, "host": u.hostname, "port": u.port,
         "path": path, "health_path": health,
-        "key": os.environ.get("DECIDER_API_KEY") or None,
+        "key": key,
         "model": g("model", "strands-decider-latest"),
         "timeout": min(600.0, max(1.0, timeout)), "retries": min(5, max(0, retries)),
         "max_rows": max(0, max_rows),
@@ -317,7 +323,11 @@ def do_request(cfg, method, path, body, cancel):
             sent = True
             c.request(method, path, body=body, headers=headers)
             resp = c.getresponse()
-            raw = resp.read()
+            raw = resp.read(MAX_RESPONSE + 1)
+            if len(raw) > MAX_RESPONSE:
+                resp.close()
+                c.close()
+                raise ApiError("server response is larger than %d bytes" % MAX_RESPONSE)
         except ConnectionRefusedError as e:
             c.close()
             raise Unavailable(str(e))
@@ -451,7 +461,8 @@ try:
 except ValueError as e:
     plpy.error("decider: state is not valid JSON: %s" % e)
 
-key = hashlib.sha1(json.dumps([cfg["url"], cfg["model"], state, questions]).encode()).hexdigest()
+# Keyed by role too, so a SET ROLE in the same session never reuses another role's answers.
+key = hashlib.sha256(json.dumps([cfg["role"], cfg["url"], cfg["model"], state, questions]).encode()).hexdigest()
 if cfg["cache"]:
     hit = S["cache"].get(key)
     if hit is not None:
@@ -504,7 +515,7 @@ COMMENT ON FUNCTION _decider(text, text, text) IS
 -- ------------------------------------------------------------------ question builders (internal)
 
 CREATE FUNCTION _decider_noul(statement text, when_true text, when_false text)
-RETURNS json LANGUAGE sql IMMUTABLE AS $$
+RETURNS json LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
   SELECT CASE WHEN $2 IS NULL AND $3 IS NULL
     THEN json_build_object('type', 'noul', 'instructions', $1)
     ELSE json_build_object('type', 'noul', 'instructions', $1,
@@ -516,7 +527,7 @@ $$;
 -- decide_confidence() share cache entries with decide_prob(), decide_choice() and decide_score().
 CREATE FUNCTION _decider_question(question text, kind text, options text[], descriptions text[] DEFAULT NULL,
                                   when_true text DEFAULT NULL, when_false text DEFAULT NULL)
-RETURNS json LANGUAGE plpgsql IMMUTABLE AS $$
+RETURNS json LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
   IF kind = 'noul' THEN
     IF options IS NOT NULL OR descriptions IS NOT NULL THEN
@@ -553,7 +564,7 @@ END
 $$;
 
 CREATE FUNCTION _decider_confidence(a jsonb)
-RETURNS float8 LANGUAGE sql IMMUTABLE STRICT AS $$
+RETURNS float8 LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
   SELECT CASE WHEN a ? 'confidence' THEN (a->>'confidence')::float8
               ELSE abs(2 * (a->>'noul')::float8 - 1) END
 $$;
@@ -561,12 +572,15 @@ $$;
 -- ------------------------------------------------------------------ public API
 -- Every function that can send a request is VOLATILE: the planner then never evaluates it while
 -- planning (EXPLAIN sends nothing) and never copies a call into several places in a query.
--- VOLATILE SQL functions are still inlined, and still work in WHERE.
+-- Every function also pins search_path = pg_catalog, pg_temp, so a role that can create objects in
+-- a schema on the caller's search_path (public, on PostgreSQL 14) cannot plant a better-matching
+-- to_json(text) or similar and run code as the caller. That stops the wrappers being inlined;
+-- the cost is microseconds against a model call of about 100 ms.
 
 -- Probability (0..1) that the statement is true of the row. when_true / when_false optionally
 -- describe what each answer means, which sharpens the boundary.
 CREATE FUNCTION decide_prob(rec anyelement, statement text, when_true text DEFAULT NULL, when_false text DEFAULT NULL)
-RETURNS float8 LANGUAGE sql VOLATILE AS $$
+RETURNS float8 LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
   SELECT (@extschema@._decider('ask', to_json($1)::text,
                    json_build_object('q', @extschema@._decider_noul($2, $3, $4))::text)->'q'->>'noul')::float8
 $$;
@@ -574,28 +588,28 @@ $$;
 -- Boolean predicate for WHERE. Threshold: argument, then decider.threshold, then 0.5.
 CREATE FUNCTION decide(rec anyelement, statement text, threshold float8 DEFAULT NULL,
                        when_true text DEFAULT NULL, when_false text DEFAULT NULL)
-RETURNS boolean LANGUAGE sql VOLATILE AS $$
+RETURNS boolean LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
   SELECT @extschema@.decide_prob($1, $2, $4, $5)
          >= coalesce($3, nullif(current_setting('decider.threshold', true), '')::float8, 0.5)
 $$;
 
 -- Pick one option. descriptions (same length as options) optionally explain each option.
 CREATE FUNCTION decide_choice(rec anyelement, question text, options text[], descriptions text[] DEFAULT NULL)
-RETURNS text LANGUAGE sql VOLATILE AS $$
+RETURNS text LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
   SELECT @extschema@._decider('ask', to_json($1)::text,
                   json_build_object('q', @extschema@._decider_question($2, 'choice', $3, $4))::text)->'q'->>'choice'
 $$;
 
 -- Probability-weighted position on ordered levels, lowest first (0 .. n-1).
 CREATE FUNCTION decide_score(rec anyelement, question text, levels text[])
-RETURNS float8 LANGUAGE sql VOLATILE AS $$
+RETURNS float8 LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
   SELECT (@extschema@._decider('ask', to_json($1)::text,
                    json_build_object('q', @extschema@._decider_question($2, 'score', $3))::text)->'q'->>'score')::float8
 $$;
 
 -- Same, normalised to 0..1.
 CREATE FUNCTION decide_score_norm(rec anyelement, question text, levels text[])
-RETURNS float8 LANGUAGE sql VOLATILE AS $$
+RETURNS float8 LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
   SELECT @extschema@.decide_score($1, $2, $3) / greatest(cardinality($3) - 1, 1)
 $$;
 
@@ -604,7 +618,7 @@ $$;
 -- passing the same ones asks the same question and reuses its cached answer.
 CREATE FUNCTION decide_eval(rec anyelement, question text, kind text DEFAULT 'noul', options text[] DEFAULT NULL,
                             descriptions text[] DEFAULT NULL, when_true text DEFAULT NULL, when_false text DEFAULT NULL)
-RETURNS jsonb LANGUAGE sql VOLATILE AS $$
+RETURNS jsonb LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
   SELECT @extschema@._decider('ask', to_json($1)::text,
                   json_build_object('q', @extschema@._decider_question($2, $3, $4, $5, $6, $7))::text)->'q'
 $$;
@@ -614,7 +628,7 @@ $$;
 -- One request per row (or none, when the same question is already cached).
 CREATE FUNCTION decide_confidence(rec anyelement, question text, kind text, options text[] DEFAULT NULL,
                                   descriptions text[] DEFAULT NULL, when_true text DEFAULT NULL, when_false text DEFAULT NULL)
-RETURNS float8 LANGUAGE sql VOLATILE AS $$
+RETURNS float8 LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
   SELECT @extschema@._decider_confidence(@extschema@.decide_eval($1, $2, $3, $4, $5, $6, $7))
 $$;
 
@@ -622,17 +636,17 @@ $$;
 -- extra question costs only its own tokens. questions is {name: {type, instructions, criteria}}
 -- in the server's format; answers come back under the same names.
 CREATE FUNCTION decide_ask(rec anyelement, questions json)
-RETURNS jsonb LANGUAGE sql VOLATILE AS $$
+RETURNS jsonb LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
   SELECT @extschema@._decider('ask', to_json($1)::text, $2::text)
 $$;
 
 -- The server's GET /health: loaded checkpoint, device, context window.
 CREATE FUNCTION decider_health()
-RETURNS jsonb LANGUAGE sql VOLATILE AS $$ SELECT @extschema@._decider('health', '', '') $$;
+RETURNS jsonb LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $$ SELECT @extschema@._decider('health', '', '') $$;
 
 -- Session statistics.
 CREATE FUNCTION decider_stats()
-RETURNS jsonb LANGUAGE plpython3u VOLATILE AS $py$
+RETURNS jsonb LANGUAGE plpython3u VOLATILE SET search_path = pg_catalog, pg_temp AS $py$
 import json
 d = GD.get("decider", {})
 s = {"requests": 0, "rows_evaluated": 0, "cache_hits": 0, "input_tokens": 0,
@@ -647,13 +661,13 @@ $py$;
 
 -- Forget cached answers (and the cached context window) for this session.
 CREATE FUNCTION decider_cache_clear()
-RETURNS void LANGUAGE plpython3u VOLATILE AS $py$
+RETURNS void LANGUAGE plpython3u VOLATILE SET search_path = pg_catalog, pg_temp AS $py$
 if "decider" in GD:
     GD["decider"]["cache"].clear()
     GD["decider"]["window"].clear()
 $py$;
 
-CREATE FUNCTION decider_version() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT '0.1.0' $$;
+CREATE FUNCTION decider_version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$ SELECT '0.1.0' $$;
 
 -- ------------------------------------------------------------------ privileges
 -- Nobody but the owner can send requests until an administrator grants it:

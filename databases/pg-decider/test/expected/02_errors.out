@@ -203,11 +203,34 @@ WHERE p.proname = '_decider_endpoint';
  t                   | f                       | t                         | f
 (1 row)
 
+-- A function planted in a schema on the caller's search_path is never called by the extension
+-- (CVE-2018-1058 pattern: a better-matching to_json(text) in public)
+CREATE FUNCTION public.to_json(t text) RETURNS json LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'hijacked: % ', t; END $$;
+SET search_path = public, decider;
+SELECT decide('the value is a'::text, 'the value is a') AS not_hijacked;
+ not_hijacked 
+--------------
+ t
+(1 row)
+
+DROP FUNCTION public.to_json(text);
+-- The URL may not carry user:password@, and the key is never sent over plain http off loopback
+INSERT INTO decider_config VALUES ('api_url', 'http://user:secret@127.0.0.1:8766/v1/systemone')
+  ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value;
+ERROR:  new row for relation "decider_config" violates check constraint "decider_config_value_check"
+UPDATE decider_config SET value = 'http://decider.example.invalid/v1/systemone' WHERE name = 'api_url';
+SELECT decide('anything'::text, 'anything');
+ERROR:  plpy.Error: decider: refusing to send DECIDER_API_KEY over plain http to decider.example.invalid; use an https api_url
+UPDATE decider_config SET value = 'http://127.0.0.1:8766/v1/systemone' WHERE name = 'api_url';
+-- A response over the size cap is rejected without being parsed
+SELECT decide('anything'::text, 'send a hugeanswer');
+ERROR:  plpy.Error: decider: server rejected the request: server response is larger than 4194304 bytes
 -- Errors are counted, and the session keeps working
 SELECT (decider_stats()->>'errors')::int AS errors;
  errors 
 --------
-      5
+      6
 (1 row)
 
 SELECT decide(things, 'the value is c') FROM things WHERE id = 3;

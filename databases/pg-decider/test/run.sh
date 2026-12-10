@@ -8,17 +8,21 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PGBIN="$(pg_config --bindir)"
-export PGDATA="${PGDATA:-/tmp/pg-decider-data}"
+# Private data and socket directories: the cluster uses trust auth and has plpython3u, so on a
+# shared machine a world-reachable socket would let any local user run code as you.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/pg-decider-test.XXXXXX")"
+chmod 700 "$WORK"
+export PGDATA="${PGDATA:-$WORK/data}"
 export PGPORT="${PGPORT:-5498}"
-export PGHOST=/tmp
+export PGHOST="$WORK"
 export PGUSER="${PGUSER:-$(whoami)}"
 # The engine reads its bearer key only from the server's environment. The mock checks it under /auth/.
 export DECIDER_API_KEY=test-key
 
 if [ ! -f "$PGDATA/PG_VERSION" ]; then "$PGBIN/initdb" -D "$PGDATA" -U "$PGUSER" --auth=trust >/dev/null; fi
-"$PGBIN/pg_ctl" -D "$PGDATA" -o "-p $PGPORT -k /tmp -c listen_addresses=''" -l "$PGDATA/log" -w start >/dev/null
+"$PGBIN/pg_ctl" -D "$PGDATA" -o "-p $PGPORT -k $WORK -c listen_addresses='' -c unix_socket_permissions=0700" -l "$PGDATA/log" -w start >/dev/null
 python3 test/mock_decider.py 8766 & MOCK=$!
-trap '"$PGBIN/pg_ctl" -D "$PGDATA" -m fast stop >/dev/null; kill $MOCK 2>/dev/null' EXIT
+trap '"$PGBIN/pg_ctl" -D "$PGDATA" -m fast stop >/dev/null || true; kill $MOCK 2>/dev/null || true; rm -rf "$WORK"' EXIT
 sleep 1
 
 if make installcheck; then

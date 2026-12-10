@@ -118,6 +118,24 @@ SELECT p.prosqlbody IS NOT NULL AS endpoint_body_bound,
 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_roles r ON r.oid = n.nspowner
 WHERE p.proname = '_decider_endpoint';
 
+-- A function planted in a schema on the caller's search_path is never called by the extension
+-- (CVE-2018-1058 pattern: a better-matching to_json(text) in public)
+CREATE FUNCTION public.to_json(t text) RETURNS json LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'hijacked: % ', t; END $$;
+SET search_path = public, decider;
+SELECT decide('the value is a'::text, 'the value is a') AS not_hijacked;
+DROP FUNCTION public.to_json(text);
+
+-- The URL may not carry user:password@, and the key is never sent over plain http off loopback
+INSERT INTO decider_config VALUES ('api_url', 'http://user:secret@127.0.0.1:8766/v1/systemone')
+  ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value;
+UPDATE decider_config SET value = 'http://decider.example.invalid/v1/systemone' WHERE name = 'api_url';
+SELECT decide('anything'::text, 'anything');
+UPDATE decider_config SET value = 'http://127.0.0.1:8766/v1/systemone' WHERE name = 'api_url';
+
+-- A response over the size cap is rejected without being parsed
+SELECT decide('anything'::text, 'send a hugeanswer');
+
 -- Errors are counted, and the session keeps working
 SELECT (decider_stats()->>'errors')::int AS errors;
 SELECT decide(things, 'the value is c') FROM things WHERE id = 3;
