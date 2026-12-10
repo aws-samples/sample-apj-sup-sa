@@ -3,8 +3,8 @@
 
 """Identifiers.
 
-UUIDv7 (RFC 9562) gives ids whose lexical order is creation order, which the graph table
-relies on for "newest first" without a separate sort key. Python 3.12's ``uuid`` module has
+UUIDv7 (RFC 9562) gives ids whose lexical order is creation order, which the graph relies on
+for "newest first" within a type without a separate sort property. Python 3.12's ``uuid`` module has
 no ``uuid7``, so it is built here from the RFC layout. Randomness comes from ``secrets``.
 """
 

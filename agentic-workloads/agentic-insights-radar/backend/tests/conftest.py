@@ -12,6 +12,7 @@ import pytest
 from moto import mock_aws
 
 from insights_radar.core.clock import FixedClock
+from tests.cypher_local import LocalCypher, bolt_settings
 
 T0 = datetime(2026, 10, 2, 8, 0, tzinfo=UTC)
 
@@ -62,9 +63,21 @@ def clock() -> FixedClock:
     return FixedClock(T0)
 
 
+@pytest.fixture(scope="session")
+def _bolt() -> Iterator[LocalCypher]:
+    settings = bolt_settings()
+    if settings is None:
+        pytest.skip("no local graph engine: set AIR_TEST_BOLT_PASSWORD or AIR_TEST_BOLT_ENV (tests/cypher_local.py)")
+    engine = LocalCypher(*settings)
+    yield engine
+    engine.close()
+
+
 @pytest.fixture
-def graph_table(aws: None) -> Any:
-    return make_table("mr-graph-test")
+def cypher(aws: None, _bolt: LocalCypher) -> LocalCypher:
+    """The graph's openCypher engine, emptied for each test."""
+    _bolt.reset()
+    return _bolt
 
 
 @pytest.fixture

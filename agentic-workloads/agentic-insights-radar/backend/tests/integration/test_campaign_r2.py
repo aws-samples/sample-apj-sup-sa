@@ -27,8 +27,8 @@ ROLES = ("anon", "viewer", "editor", "admin")
 
 
 @pytest.fixture
-def world(graph_table: Any, ops_table: Any, clock: FixedClock) -> dict[str, Any]:
-    ctx = TestContext(graph_table, ops_table, clock)
+def world(cypher: Any, ops_table: Any, clock: FixedClock) -> dict[str, Any]:
+    ctx = TestContext(cypher, ops_table, clock)
     api = Client(Application(ctx))
     acme, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Acme Motors"), "u")
     fact = ctx.graph.create(
@@ -380,8 +380,8 @@ FILTERS = {"none": None, "match": ["trend", "fact", "organization"], "other": ["
 
 @pytest.mark.parametrize("reader", ["viewer", "admin"])
 @pytest.mark.parametrize(("graph", "flt"), list(itertools.product(GRAPHS, FILTERS)))
-def test_ask_coverage(graph_table: Any, ops_table: Any, clock: FixedClock, graph: str, flt: str, reader: str) -> None:
-    ctx = TestContext(graph_table, ops_table, clock)
+def test_ask_coverage(cypher: Any, ops_table: Any, clock: FixedClock, graph: str, flt: str, reader: str) -> None:
+    ctx = TestContext(cypher, ops_table, clock)
     api = Client(Application(ctx))
     if graph != "empty":
         acme, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Acme tariff motors"), "u")

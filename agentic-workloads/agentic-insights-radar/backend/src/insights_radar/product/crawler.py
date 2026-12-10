@@ -3,10 +3,10 @@
 
 """Crawl a product's public documentation into the knowledge base's S3 data source.
 
-Bedrock's managed web-crawler data source is only available for OpenSearch Serverless vector
-stores. This solution uses S3 Vectors (no idle cost), so it crawls the documentation itself and
-stores each page as text under ``docs/<product>/web/`` with a metadata sidecar; the shared S3 data
-source then indexes it like an uploaded document.
+The solution crawls the documentation itself rather than through Bedrock's managed web-crawler
+data source, so the scope, robots.txt and address checks below are its own. It stores each page
+as text under ``docs/<product>/web/`` with a metadata sidecar; the shared S3 data source then
+indexes it like an uploaded document.
 
 Scope and manners:
 

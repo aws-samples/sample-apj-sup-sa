@@ -24,8 +24,8 @@ from insights_radar.radars.service import MemoryBlobStore, RadarService
 ADMIN = Principal(PrincipalKind.USER, "adm", Role.ADMIN, "admin@example.com")
 
 
-def test_loads_a_linked_graph_and_radar_once(graph_table: Any, ops_table: Any, clock: FixedClock) -> None:
-    graph = GraphRepository(graph_table, clock)
+def test_loads_a_linked_graph_and_radar_once(cypher: Any, ops_table: Any, clock: FixedClock) -> None:
+    graph = GraphRepository(cypher, clock)
     radars = RadarService(ops_table, MemoryBlobStore(), clock)
     sample = SampleData(graph, radars)
     first = sample.load(ADMIN)
@@ -44,9 +44,9 @@ def test_loads_a_linked_graph_and_radar_once(graph_table: Any, ops_table: Any, c
 
 
 def test_finishes_an_empty_sample_radar_and_ignores_a_claimed_address(
-    graph_table: Any, ops_table: Any, clock: FixedClock
+    cypher: Any, ops_table: Any, clock: FixedClock
 ) -> None:
-    graph = GraphRepository(graph_table, clock)
+    graph = GraphRepository(cypher, clock)
     radars = RadarService(ops_table, MemoryBlobStore(), clock)
     radars.create(ADMIN, RADAR_SLUG, RADAR_NAME, template="competitor_landscape", description=RADAR_DESCRIPTION)
     assert SampleData(graph, radars).load(ADMIN).radar == RADAR_SLUG  # entries were missing: saved now

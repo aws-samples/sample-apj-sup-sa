@@ -26,6 +26,7 @@ from insights_radar.insights.service import InsightService
 from insights_radar.modules.model import Source, SourceType
 from insights_radar.modules.repository import ModuleRepository, ModuleRun
 from insights_radar.modules.service import ModuleService, StepFunctionsLauncher
+from tests.graph_faults import drop_node
 
 URL = "https://news.example.com/x"
 
@@ -113,13 +114,13 @@ def test_role_changes_and_reenable(users: tuple[UserAdmin, Any, str]) -> None:
 
 
 @pytest.fixture
-def insights(graph_table: Any, ops_table: Any, clock: FixedClock) -> tuple[InsightService, GraphRepository]:
-    repo = GraphRepository(graph_table, clock)
+def insights(cypher: Any, ops_table: Any, clock: FixedClock) -> tuple[InsightService, GraphRepository]:
+    repo = GraphRepository(cypher, clock, ddb=boto3.resource("dynamodb", region_name="us-east-1"))
     return InsightService(repo, HybridSearch(repo, InMemoryVectorIndex(), HashEmbedder()), ops_table, clock), repo
 
 
 def test_detail_groups_other_edges_skips_missing_and_briefs_insights(
-    insights: tuple[InsightService, GraphRepository], graph_table: Any
+    insights: tuple[InsightService, GraphRepository], cypher: Any
 ) -> None:
     svc, repo = insights
     a, _ = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Acme"), "u")
@@ -131,7 +132,7 @@ def test_detail_groups_other_edges_skips_missing_and_briefs_insights(
     repo.link(a.id, EdgeType.COMPETES_WITH, gone.id, "u")
     repo.link(fact.id, EdgeType.ABOUT, a.id, "u")
     repo.link(move.id, EdgeType.SUPPORTS, fact.id, "u")
-    graph_table.delete_item(Key={"pk": f"N#{gone.id}", "sk": "META"})
+    drop_node(cypher, gone.id)  # vanished without its delete: its edges go with it
     d = svc.detail(a.id)
     assert [x["node"]["id"] for x in d["evidence"]["other"]] == [b.id, fact.id] or {
         x["node"]["id"] for x in d["evidence"]["other"]

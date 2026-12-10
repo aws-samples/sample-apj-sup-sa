@@ -119,7 +119,8 @@ export function shrinkOf(err: unknown, code: 'shrinking_import' | 'shrinking_sav
 }
 
 /** 503s a GET is not sent again for: they last until an administrator acts, or until UTC midnight. */
-const NO_RETRY = new Set(['genai_disabled', 'budget_exhausted']);
+// graph_too_big: the same query runs out of graph memory again (code review a5b165c #2).
+const NO_RETRY = new Set(['genai_disabled', 'budget_exhausted', 'graph_too_big']);
 
 /** The codes of a request that got no answer from the API itself. */
 const UNCERTAIN = new Set(['timeout', 'network', 'gateway']);

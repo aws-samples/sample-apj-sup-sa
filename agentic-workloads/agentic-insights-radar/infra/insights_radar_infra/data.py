@@ -60,6 +60,7 @@ class Data(Construct):
         def table(
             name: str, stream: bool, extra: list[ddb.GlobalSecondaryIndexPropsV2]
         ) -> ddb.TableV2:
+            # The knowledge graph lives in Neptune (graph.py); DynamoDB keeps the operational records.
             return ddb.TableV2(
                 self,
                 name,
@@ -77,7 +78,6 @@ class Data(Construct):
                 removal_policy=removal,
             )
 
-        self.graph_table = table("GraphTable", stream=True, extra=[])
         # Digest delivery: the subscriptions that are due, by time (a sparse index: only a delivery
         # subscription carries due_pk="DELIVERY_DUE" and due_sk="<next_at>#<sub>#<id>").
         self.ops_table = table(
@@ -86,6 +86,15 @@ class Data(Construct):
             extra=[index(DUE_INDEX, "due_pk", "due_sk")]
             if config.digest.enabled
             else [],
+        )
+
+        # Release 1.0's graph table, kept on an upgrade until the seed has imported it into Neptune
+        # (graph/legacy.py): the same logical ID and properties, so CloudFormation neither replaces nor
+        # deletes it. Nothing writes it any more; a new install has none.
+        self.legacy_graph_table = (
+            table("GraphTable", stream=True, extra=[])
+            if config.legacy_graph_table
+            else None
         )
 
         self.access_logs = s3.Bucket(
@@ -131,8 +140,8 @@ class Data(Construct):
         # memory is encrypted with ``key``, so it depends on the key and the key cannot depend back.
         self.waits_for_memory = [
             self.run_key,
-            self.graph_table,
             self.ops_table,
+            *([self.legacy_graph_table] if self.legacy_graph_table else []),
             self.access_logs,
             self.assets,
         ]

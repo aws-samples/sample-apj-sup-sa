@@ -6,11 +6,12 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
+import boto3
 import pytest
 
 from insights_radar.core.clock import FixedClock
 from insights_radar.core.errors import NotFoundError, ValidationError
-from insights_radar.graph.indexer import StreamIndexer
+from insights_radar.graph.indexer import OutboxIndexer
 from insights_radar.graph.model import Node
 from insights_radar.graph.registry import EdgeType, NodeType
 from insights_radar.graph.repository import GraphRepository
@@ -23,18 +24,20 @@ ED = Principal(PrincipalKind.USER, "sub-ed", Role.EDITOR, "ed@example.com")
 ED2 = Principal(PrincipalKind.USER, "sub-2", Role.EDITOR, "two@example.com")
 
 
+def _DDB() -> Any:
+    return boto3.resource("dynamodb", region_name="us-east-1")
+
+
 @pytest.fixture
-def env(
-    graph_table: Any, ops_table: Any, clock: FixedClock
-) -> tuple[InsightService, GraphRepository, InMemoryVectorIndex]:
-    repo = GraphRepository(graph_table, clock)
+def env(cypher: Any, ops_table: Any, clock: FixedClock) -> tuple[InsightService, GraphRepository, InMemoryVectorIndex]:
+    repo = GraphRepository(cypher, clock, ddb=_DDB())
     idx = InMemoryVectorIndex()
     return InsightService(repo, HybridSearch(repo, idx, HashEmbedder()), ops_table, clock), repo, idx
 
 
 def index(idx: InMemoryVectorIndex, *nodes: Node) -> None:
     for n in nodes:
-        idx.put(n.id, HashEmbedder().embed(n.search_text), StreamIndexer.metadata(n))
+        idx.put(n.id, HashEmbedder().embed(n.search_text), OutboxIndexer.document(n))
 
 
 @pytest.mark.parametrize(
@@ -169,8 +172,8 @@ def test_working_on(env: Any) -> None:
         svc.set_working(sig.id, ED, True)
 
 
-def test_search_unconfigured(graph_table: Any, ops_table: Any, clock: FixedClock) -> None:
-    svc = InsightService(GraphRepository(graph_table, clock), None, ops_table, clock)
+def test_search_unconfigured(cypher: Any, ops_table: Any, clock: FixedClock) -> None:
+    svc = InsightService(GraphRepository(cypher, clock, ddb=_DDB()), None, ops_table, clock)
     with pytest.raises(ValidationError, match="not configured"):
         svc.browse(InsightKind.parse("signals"), query="x desks")
 

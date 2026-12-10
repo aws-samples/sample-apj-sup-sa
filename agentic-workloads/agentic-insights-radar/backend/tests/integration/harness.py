@@ -16,9 +16,10 @@ from insights_radar.api.context import Settings
 from insights_radar.audit.log import AuditLog
 from insights_radar.chat.budget import ChatBudget
 from insights_radar.core.clock import FixedClock
+from insights_radar.graph.indexer import OutboxIndexer
 from insights_radar.graph.moderation import RunOrphans
 from insights_radar.graph.repository import GraphRepository
-from insights_radar.graph.search import HashEmbedder, HybridSearch, InMemoryVectorIndex
+from insights_radar.graph.search import HashEmbedder, HybridSearch, InMemoryVectorIndex, VectorHit
 from insights_radar.identity.run_token import LocalHmac, RunTokenService
 from insights_radar.identity.users import UserAdmin
 from insights_radar.insights.delivery import DeliveryService
@@ -201,10 +202,28 @@ class TokenRoles:
         return principal
 
 
+class SyncedIndex(InMemoryVectorIndex):
+    """The in-memory index, brought up to date from the graph's outbox before each query."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sync: Any = None
+
+    def query(self, vector: Any, top_k: int, filters: dict[str, Any] | None) -> list[VectorHit]:
+        if self.sync is not None:
+            self.sync()
+        return super().query(vector, top_k, filters)
+
+    def keyword(self, text: str, top_k: int, filters: dict[str, Any] | None) -> list[VectorHit]:
+        if self.sync is not None:
+            self.sync()
+        return super().keyword(text, top_k, filters)
+
+
 class TestContext:
     __test__ = False
 
-    def __init__(self, graph_table: Any, ops_table: Any, clock: FixedClock) -> None:
+    def __init__(self, cypher: Any, ops_table: Any, clock: FixedClock) -> None:
         self.clock = clock
         self.settings = replace(
             Settings.from_env({}),
@@ -228,8 +247,12 @@ class TestContext:
         # taken from the token; tests of the live check build a LiveRoles over real pool users.
         self.live_roles = TokenRoles()
         self.cognito = cognito
-        self.graph = GraphRepository(graph_table, clock)
-        self.index = InMemoryVectorIndex()
+        self.cypher = cypher
+        self.graph = GraphRepository(cypher, clock, ddb=boto3.resource("dynamodb", region_name="us-east-1"))
+        # The index is fed from the graph's outbox before every search, as the indexer would within a minute.
+        self.index = SyncedIndex()
+        self.indexer = OutboxIndexer(self.graph, self.index, HashEmbedder())
+        self.index.sync = self.indexer.drain
         self.search = HybridSearch(self.graph, self.index, HashEmbedder())
         self.modules = ModuleRepository(ops_table, clock)
         self.skills = SkillRepository(ops_table, clock)
@@ -255,6 +278,7 @@ class TestContext:
         self.delivery_outlets = FakeOutlets(clock)
         self.watch = WatchStore(ops_table)
         self.watch_requests = 0
+        self.legacy_import: Any = None  # no 1.0 graph table to import
         self.watch_enabled = True
 
     @property
@@ -272,26 +296,11 @@ class TestContext:
     def unstamp(self, *node_ids: str) -> None:
         """Make nodes look as they were written before nodes were stamped private or public (SR2-01)."""
         for node_id in node_ids:
-            self.graph._table.update_item(
-                Key={"pk": f"N#{node_id}", "sk": "META"},
-                UpdateExpression="REMOVE #p",
-                ExpressionAttributeNames={"#p": "private"},
-            )
+            self.cypher.run("MATCH (n:V:Node {`~id`: $id}) REMOVE n.private", {"id": node_id})
 
     def reindex(self) -> None:
-        from insights_radar.graph.indexer import StreamIndexer
-        from insights_radar.graph.registry import NodeType
-
-        emb = HashEmbedder()
-        for t in NodeType:
-            if t is NodeType.INSIGHT:
-                continue
-            for n in self.graph.iterate(t):
-                self.index.put(n.id, emb.embed(n.search_text), StreamIndexer.metadata(n))
-        for m in self.modules.list_all():
-            if m.insight_kind:
-                for n in self.graph.iterate(NodeType.INSIGHT, insight_kind=m.insight_kind):
-                    self.index.put(n.id, emb.embed(n.search_text), StreamIndexer.metadata(n))
+        """Drain the outbox now (search does this itself before it reads)."""
+        self.indexer.drain()
 
 
 ROLES: dict[str, dict[str, Any] | None] = {

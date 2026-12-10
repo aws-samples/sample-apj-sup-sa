@@ -240,7 +240,9 @@ export class WebIdentitySigner implements RequestSigner {
     }
     const aud = claims.aud;
     const audiences = Array.isArray(aud) ? aud.map(String) : [String(aud ?? '')];
-    if (String(claims.iss ?? '') !== this.config.issuer) {
+    // Compared without a trailing slash: some providers (Auth0) issue `https://tenant/` while the deployment
+    // stores the issuer without one (code review 436ea04 #5).
+    if (String(claims.iss ?? '').replace(/\/+$/, '') !== this.config.issuer.replace(/\/+$/, '')) {
       throw new WebIdentityError(`the id token is from ${String(claims.iss)}, not ${this.config.issuer}`);
     }
     if (!audiences.includes(this.config.audience)) {
@@ -250,7 +252,13 @@ export class WebIdentitySigner implements RequestSigner {
       throw new WebIdentityError('the id token has expired: sign in again with your identity provider');
     }
     const subject = String(claims.sub ?? '');
-    if (!SUBJECT.test(subject)) throw new WebIdentityError('the id token has no usable subject');
+    if (!SUBJECT.test(subject)) {
+      // STS takes only 2 to 64 of letters, digits and _+=,.@- as a session name; a provider whose subjects use
+      // other characters (Auth0's `auth0|...`) cannot use this sign-in (code review e0762b1 #1).
+      throw new WebIdentityError(
+        'the id token has no usable subject: it must be 2 to 64 of letters, digits and _+=,.@- to be an STS session name',
+      );
+    }
     return subject;
   }
 }

@@ -137,11 +137,14 @@ dynamodb = [
 kms = [
     { name = "mypy-boto3-kms" },
 ]
+neptunedata = [
+    { name = "mypy-boto3-neptunedata" },
+]
+opensearchserverless = [
+    { name = "mypy-boto3-opensearchserverless" },
+]
 s3 = [
     { name = "mypy-boto3-s3" },
-]
-s3vectors = [
-    { name = "mypy-boto3-s3vectors" },
 ]
 stepfunctions = [
     { name = "mypy-boto3-stepfunctions" },
@@ -708,10 +711,11 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "boto3-stubs", extra = ["bedrock-agent", "bedrock-agent-runtime", "bedrock-agentcore", "bedrock-runtime", "cognito-idp", "dynamodb", "kms", "s3", "s3vectors", "stepfunctions"] },
+    { name = "boto3-stubs", extra = ["bedrock-agent", "bedrock-agent-runtime", "bedrock-agentcore", "bedrock-runtime", "cognito-idp", "dynamodb", "kms", "neptunedata", "opensearchserverless", "s3", "stepfunctions"] },
     { name = "hypothesis" },
     { name = "moto", extra = ["cognitoidp", "dynamodb", "s3", "stepfunctions"] },
     { name = "mypy" },
+    { name = "neo4j" },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "ruff" },
@@ -721,15 +725,16 @@ dev = [
 requires-dist = [
     { name = "boto3", specifier = "==1.43.102" },
     { name = "httpcore", specifier = "==1.0.9" },
-    { name = "tzdata", specifier = ">=2025.2" },
+    { name = "tzdata", specifier = "==2026.6" },
 ]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "boto3-stubs", extras = ["dynamodb", "s3", "kms", "stepfunctions", "s3vectors", "bedrock-runtime", "bedrock-agent", "bedrock-agent-runtime", "bedrock-agentcore", "cognito-idp"], specifier = "==1.43.102" },
+    { name = "boto3-stubs", extras = ["dynamodb", "s3", "kms", "stepfunctions", "neptunedata", "opensearchserverless", "bedrock-runtime", "bedrock-agent", "bedrock-agent-runtime", "bedrock-agentcore", "cognito-idp"], specifier = "==1.43.102" },
     { name = "hypothesis", specifier = "==6.168.1" },
     { name = "moto", extras = ["dynamodb", "s3", "kms", "stepfunctions", "cognitoidp"], specifier = "==5.2.3" },
     { name = "mypy", specifier = "==2.3.1" },
+    { name = "neo4j", specifier = "==6.4.1" },
     { name = "pytest", specifier = "==9.1.1" },
     { name = "pytest-cov", specifier = "==7.1.0" },
     { name = "ruff", specifier = "==0.16.9" },
@@ -1082,21 +1087,30 @@ wheels = [
 ]
 
 [[package]]
+name = "mypy-boto3-neptunedata"
+version = "1.43.121"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/2d/b2/518502ab7229b6bbc031ae3307ae54e7e757e929f3216579b195c84d0327/mypy_boto3_neptunedata-1.43.121.tar.gz", hash = "sha256:f1204749e4fb1be0a55489968c132acb5e9c0ce098e8de45c57a82a142537f08", size = 26045, upload-time = "2026-10-28T19:35:48.796Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f7/1b/a1b7706b171ab35538817d0290aaef4921d7fc1f2747b4e8add7158d5adb/mypy_boto3_neptunedata-1.43.121-py3-none-any.whl", hash = "sha256:cf898e774c6dc5ea877b1f69971744206093105eefc7ef26b10880787fcfc5bc", size = 31602, upload-time = "2026-10-28T19:35:45.798Z" },
+]
+
+[[package]]
+name = "mypy-boto3-opensearchserverless"
+version = "1.43.118"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/29/e7/b69d47a06e16073ba80c3afea536eae8d69a4c892d728d0925b604e7e39b/mypy_boto3_opensearchserverless-1.43.118.tar.gz", hash = "sha256:705a20d6a1027316c50a42c4b169bf29ae0b26a5ee1033f41f4f7deec0b3bbe0", size = 31771, upload-time = "2026-10-22T19:26:32.198Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9f/8b/b78d0d2e02ff0fb5619b13ceb4befd59ef306d1b60b8a8c1bbb2bc5532fc/mypy_boto3_opensearchserverless-1.43.118-py3-none-any.whl", hash = "sha256:9bb59ac61bd16c80811d878a4209413e1146b129147d82fbfd7fa13eeff62e1b", size = 35777, upload-time = "2026-10-22T19:26:29.905Z" },
+]
+
+[[package]]
 name = "mypy-boto3-s3"
 version = "1.43.93"
 source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/97/3b/8ca4c299090b3a7fe97c6db8e17a6d7db92cb9b456804e59426ddea84824/mypy_boto3_s3-1.43.93.tar.gz", hash = "sha256:858e1ffe738ece3fa83ebc2b50f19aa53d0d69c1084739b37ec671b060713192", size = 79411, upload-time = "2026-09-11T19:44:36.959Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2a/f1/7ebc5d419bda7ab80dba0e59d5484a70229e617cf346665882f70fa499c3/mypy_boto3_s3-1.43.93-py3-none-any.whl", hash = "sha256:52be1672a8b65ff3a1f779b46f7ed4fab85e78f15b353ce7eb5e20a9f15e7b9b", size = 86721, upload-time = "2026-09-11T19:44:35.263Z" },
-]
-
-[[package]]
-name = "mypy-boto3-s3vectors"
-version = "1.43.31"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/76/18/93a2916a2a8708c394c60455fccc102623944e222b739f93c5a58aadb2a7/mypy_boto3_s3vectors-1.43.31.tar.gz", hash = "sha256:78addd924098c3f20d22fe4f08643df539318f0543a5b965ce11c45522c2c6b2", size = 18761, upload-time = "2026-06-16T20:37:49.401Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/bb/bb/93663bb8bea4b199bc5f73d5be43a022f97648e32854a5aea851253d8dd8/mypy_boto3_s3vectors-1.43.31-py3-none-any.whl", hash = "sha256:b65acc53719b437965f13a2c05e784bf7a8d10c85c43e55a9cb0bead95e1cf70", size = 25013, upload-time = "2026-06-16T20:37:46.517Z" },
 ]
 
 [[package]]
@@ -1115,6 +1129,18 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/a2/6e/371856a3fb9d31ca8dac321cda606860fa4548858c0cc45d9d1d4ca2628b/mypy_extensions-1.1.0.tar.gz", hash = "sha256:52e68efc3284861e772bbcd66823fde5ae21fd2fdb51c62a211403730b916558", size = 6343, upload-time = "2025-04-22T14:54:24.164Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/79/7b/2c79738432f5c924bef5071f933bcc9efd0473bac3b4aa584a6f7c1c8df8/mypy_extensions-1.1.0-py3-none-any.whl", hash = "sha256:1be4cccdb0f2482337c4743e60421de3a356cd97508abadd57d47403e94f5505", size = 4963, upload-time = "2025-04-22T14:54:22.983Z" },
+]
+
+[[package]]
+name = "neo4j"
+version = "6.4.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pytz" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/d1/d1/bc40a291c60b06738ce92d5f0259d348eee1f07ba10d569a881c848c8afe/neo4j-6.4.1.tar.gz", hash = "sha256:fac99b7cb9679b93ef97dc23f22a3f0e7c3feb2db223eddfd2521f27005cfeaf", size = 287897, upload-time = "2026-10-15T10:47:26.666Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/07/69/3036bdcacfba561c6ef4b00fe72529e0a1b6241a6b2de82572a0940a276b/neo4j-6.4.1-py3-none-any.whl", hash = "sha256:f56a281c74355522fc2642df8919bec450115431531b8f3f6fe1cc17acb57a27", size = 390684, upload-time = "2026-10-15T10:47:25.236Z" },
 ]
 
 [[package]]
@@ -1211,6 +1237,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/66/c0/0c8b6ad9f17a802ee498c46e004a0eb49bc148f2fd230864601a86dcf6db/python-dateutil-2.9.0.post0.tar.gz", hash = "sha256:37dd54208da7e1cd875388217d5e00ebd4179249f90fb72437e91a35459a0ad3", size = 342432, upload-time = "2024-03-01T18:36:20.211Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ec/57/56b9bcc3c9c6a792fcbaf139543cee77261f3651ca9da0c93f5c1221264b/python_dateutil-2.9.0.post0-py2.py3-none-any.whl", hash = "sha256:a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427", size = 229892, upload-time = "2024-03-01T18:36:18.57Z" },
+]
+
+[[package]]
+name = "pytz"
+version = "2026.6"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f5/b0/168030b0bfcc334cf09fa3313afdb888d892c8a0027324683d1de0ec277e/pytz-2026.6.tar.gz", hash = "sha256:3b0fc2727707663d6e517936f444fd8a8b240f1fc32f4bf7ee03274245945284", size = 318520, upload-time = "2026-10-29T09:05:47.011Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b6/25/564f3fc5b70c1398d706c51f2b1470d0ea0b1b2f96fee67877b6f5bdf3b6/pytz-2026.6-py2.py3-none-any.whl", hash = "sha256:7fed3fee8fd6bd4a2b7b75a8d56021d0624127bf69bd5691f115db929ac570b3", size = 506321, upload-time = "2026-10-29T09:05:45.14Z" },
 ]
 
 [[package]]

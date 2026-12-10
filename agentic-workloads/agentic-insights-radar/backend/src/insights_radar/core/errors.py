@@ -116,6 +116,14 @@ class BudgetExhaustedError(ServiceUnavailableError):
     code = "budget_exhausted"
 
 
+class GraphTooBigError(ServiceUnavailableError):
+    """The graph ran out of memory for this query. The same query runs out again, so no Retry-After is sent and
+    the message asks for a narrower one (code review a30a66e #3)."""
+
+    code = "graph_too_big"
+    retryable = False
+
+
 class GenAiDisabledError(ServiceUnavailableError):
     code = "genai_disabled"
     retryable = False  # switched off by an administrator: nothing to wait for

@@ -1,0 +1,646 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+"""An upgrade from 1.0: the seed reads the retained DynamoDB graph table into Neptune, once."""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import replace
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+from insights_radar.api import workers
+from insights_radar.core.clock import FixedClock
+from insights_radar.core.dynamo import MigrationLedger
+from insights_radar.core.names import NameNormalizer
+from insights_radar.graph import legacy
+from insights_radar.graph.legacy import LegacyGraphImport
+from insights_radar.graph.model import Node
+from insights_radar.graph.registry import EdgeType, NodeType
+from tests.conftest import make_table
+from tests.integration.harness import TestContext
+
+ACME, BOLT, FACT, GONE = (
+    "organization/0190a000-0000-7000-8000-000000000001",
+    "organization/0190a000-0000-7000-8000-000000000002",
+    "fact/0190a000-0000-7000-8000-000000000003",
+    "organization/0190a000-0000-7000-8000-000000000004",
+)
+
+
+def _node(node_id: str, title: str, **extra: Any) -> dict[str, Any]:
+    """A node item as release 1.0 wrote it (numbers are Decimals, as boto3 returns them)."""
+    node_type = node_id.split("/", maxsplit=1)[0]
+    return {
+        "pk": f"N#{node_id}",
+        "sk": "META",
+        "gsi1pk": f"T#{node_type}",
+        "gsi1sk": f"2026-09-01T00:00:00.000Z#{node_id}",
+        "kind": "node",
+        "id": node_id,
+        "type": node_type,
+        "title": title,
+        "summary": f"{title} summary",
+        "description": "",
+        "created_by": "u-editor",
+        "created_at": "2026-09-01T00:00:00.000Z",
+        "updated_at": "2026-09-02T00:00:00.000Z",
+        "version": Decimal(3),
+        "in_degree": Decimal(9),  # counters 1.0 kept; Neptune counts edges instead
+        "out_degree": Decimal(9),
+        **extra,
+    }
+
+
+def _edge(source: str, edge: EdgeType, target: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "pk": f"N#{source}",
+        "sk": f"E#{edge.value}#{target}",
+        "gsi1pk": f"R#{target}",
+        "gsi1sk": f"{edge.value}#{source}",
+        "kind": "edge",
+        "source": source,
+        "target": target,
+        "edge_type": edge.value,
+        "created_by": "u-editor",
+        "created_at": "2026-09-03T00:00:00.000Z",
+        **extra,
+    }
+
+
+def _key(node_type: str, name: str, node_id: str) -> dict[str, Any]:
+    return {"pk": f"K#{node_type}#{NameNormalizer.key(name)}", "sk": "KEY", "node_id": node_id, "kind": "key"}
+
+
+@pytest.fixture
+def table(aws: None) -> Any:
+    t = make_table("air-1-0-graph")
+    for item in [
+        _node(
+            ACME, "Acme Motors", fetched=True, attributes={"hq": "Detroit", "rank": Decimal("1.5")}, aliases=["Acme"]
+        ),
+        _node(BOLT, "Bolt Energy", private=True),
+        _node(FACT, "Acme partners with Bolt", evidence_url="https://news.example.com/a", confidence=Decimal("0.8")),
+        _key("organization", "Acme Motors", ACME),
+        _key("organization", "Acme", ACME),
+        _key("organization", "Bolt Energy", BOLT),
+        _edge(ACME, EdgeType.PARTNERS_WITH, BOLT, confidence=Decimal("0.9"), run_id="run-1"),
+        _edge(FACT, EdgeType.ABOUT, ACME),
+        _edge(FACT, EdgeType.ABOUT, GONE),  # its target was deleted in 1.0: skipped
+        {**_edge(ACME, EdgeType.USES, BOLT), "edge_type": "teleports_to"},  # a type this release lacks
+        # Not imported: idempotency keys lapse, listings are replaced by created_at, a malformed node.
+        {"pk": "D#run-1#x", "sk": "KEY", "kind": "dedupe", "node_id": ACME},
+        {"pk": "L#organization", "sk": f"2026-09-01#{ACME}", "kind": "listing", "node_id": ACME},
+        {"pk": "N#broken", "sk": "META", "kind": "node"},
+    ]:
+        t.put_item(Item=item)
+    return t
+
+
+@pytest.fixture
+def ctx(cypher: Any, ops_table: Any, clock: FixedClock, table: Any) -> TestContext:
+    c = TestContext(cypher, ops_table, clock)
+    c.settings = replace(c.settings, legacy_graph_table="air-1-0-graph")
+    c.legacy_import = LegacyGraphImport(table, cypher, clock, ops_table=ops_table)
+    return c
+
+
+def _seed_log(caplog: pytest.LogCaptureFixture) -> dict[str, Any]:
+    (line,) = [json.loads(r.getMessage()) for r in caplog.records if '"event": "seed"' in r.getMessage()]
+    caplog.clear()
+    out: dict[str, Any] = line
+    return out
+
+
+def test_the_seed_imports_nodes_keys_and_edges_as_1_0_had_them(
+    ctx: TestContext, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO, logger=workers.log.name):
+        workers.seed({}, None, ctx)
+    report = _seed_log(caplog)["graph_imported"]
+    assert report["nodes"] == 3 and report["keys"] == 3 and report["edges"] == 2 and report["finished"]
+    assert "N#broken" in report["skipped"]
+    assert [s for s in report["skipped"] if s.startswith("1 about edges to missing nodes (page from E#")]
+    assert any(s.endswith(f"|E#uses#{BOLT}") for s in report["skipped"])  # the unknown "teleports_to"
+
+    acme = ctx.graph.get(ACME)
+    assert (acme.title, acme.version, acme.created_at, acme.created_by) == (
+        "Acme Motors",
+        3,
+        "2026-09-01T00:00:00.000Z",
+        "u-editor",
+    )
+    assert acme.attributes == {"hq": "Detroit", "rank": 1.5} and acme.aliases == ("Acme",)
+    assert (acme.in_degree, acme.out_degree) == (1, 1)  # counted from the edges, not the 1.0 counters
+    assert acme.fetched
+    assert acme.stamped is False  # 1.0 never stamped it: still unknown, never declared public (SR2-01)
+    bolt = ctx.graph.get(BOLT)
+    assert bolt.private and bolt.stamped
+    fact = ctx.graph.get(FACT)
+    assert fact.evidence_url == "https://news.example.com/a" and fact.confidence == 0.8
+    # The name keys work: both spellings find Acme, and a new write of the name reuses it.
+    assert ctx.graph.find_entity(NodeType.ORGANIZATION, "ACME") == acme
+    again, created = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Acme Motors"), "u")
+    assert again.id == ACME and not created
+    (partner,) = [e for e in ctx.graph.edges(ACME, limit=None) if e.type is EdgeType.PARTNERS_WITH]
+    assert (partner.target, partner.confidence, partner.run_id) == (BOLT, 0.9, "run-1")
+    # Each imported node is in the outbox, so the indexer puts it in the search index.
+    assert {c["node_id"] for c in ctx.graph.pending_changes()} == {ACME, BOLT, FACT}
+    ctx.reindex()
+    assert [h.node.id for h in ctx.search.search_result("Acme Motors", limit=5).hits][:1] == [ACME]
+
+
+def test_the_import_runs_once_and_never_overwrites_what_neptune_has(
+    ctx: TestContext, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Something the new release wrote first is kept: the import only fills what is missing.
+    ctx.cypher.run(
+        "CREATE (n:V:Node {`~id`: $id}) SET n += $p",
+        {"id": BOLT, "p": {"id": BOLT, "type": "organization", "title": "Bolt (new)", "version": 7}},
+    )
+    with caplog.at_level(logging.INFO, logger=workers.log.name):
+        workers.seed({}, None, ctx)
+        assert _seed_log(caplog)["graph_imported"]["nodes"] == 2
+        assert ctx.graph.get(BOLT).title == "Bolt (new)" and ctx.graph.get(BOLT).version == 7
+        changes = len(ctx.graph.pending_changes())
+        workers.seed({}, None, ctx)  # the next deploy: both passes are marked done, the table is not read
+        assert _seed_log(caplog)["graph_imported"] is None
+    assert len(ctx.graph.pending_changes()) == changes
+    marks = [
+        ctx.ops_table.get_item(Key={"pk": f"MIGRATION#import_graph_{p}:air-1-0-graph", "sk": "DONE"})
+        for p in ("nodes", "edges")
+    ]
+    assert all("Item" in m for m in marks)
+
+
+def test_an_import_that_runs_out_of_time_resumes_where_it_stopped(
+    ctx: TestContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from insights_radar.core.dynamo import MigrationLedger
+
+    monkeypatch.setattr(legacy, "PAGE", 2)
+    ledger = MigrationLedger(ctx.ops_table)
+    budget = iter([True, False])  # one page, then out of time
+    out = legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: next(budget, False), "air-1-0-graph")
+    assert out is not None and not out["finished"]
+    assert ledger.cursor("import_graph_nodes:air-1-0-graph:v1") is not None  # its place is kept
+    assert ctx.graph.edges(ACME, limit=None) == []  # edges wait for every node
+    # Out of time before a pass starts: nothing is read.
+    assert legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: False, "air-1-0-graph") == {
+        "nodes": 0,
+        "keys": 0,
+        "edges": 0,
+        "skipped": [],
+        "finished": False,
+    }
+    # The next deploys finish the nodes, then the edges, then stop for good.
+    out = legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph")
+    assert out is not None and out["finished"] and out["edges"] == 2
+    # The done mark counts every run that worked on the pass, not the last one's rows (code review 72418f2 #5).
+    mark = ctx.ops_table.get_item(Key={"pk": "MIGRATION#import_graph_nodes:air-1-0-graph", "sk": "DONE"})["Item"]
+    assert mark["runs"] == 2 and mark["nodes"] == 3  # ACME, BOLT and FACT, over both runs
+    assert ctx.graph.get(FACT).out_degree == 1
+    assert legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph") is None
+
+
+def test_a_pass_that_raises_part_way_still_counts_the_pages_it_wrote(
+    ctx: TestContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review e82ca5c #4: the totals were written only after the pass returned, so a later page that
+    # raised lost the counts of the pages already recorded.
+    from insights_radar.core.dynamo import MigrationLedger
+
+    monkeypatch.setattr(legacy, "PAGE", 2)
+    table = ctx.legacy_import._table
+    real_scan = table.scan
+    seen = {"node": False}
+
+    def flaky_scan(**kw: object) -> object:
+        # The page after the first one that held a node fails (a scan page can hold only filtered-out items).
+        if seen["node"]:
+            raise RuntimeError("Neptune busy")
+        page = real_scan(**kw)
+        seen["node"] = any(i.get("kind") == "node" for i in page.get("Items", []))
+        return page
+
+    monkeypatch.setattr(table, "scan", flaky_scan)
+    ledger = MigrationLedger(ctx.ops_table)
+    with pytest.raises(RuntimeError, match="Neptune busy"):
+        legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph")
+    total = ctx.ops_table.get_item(Key={"pk": "MIGRATION#import_graph_nodes:air-1-0-graph", "sk": "TOTAL"})["Item"]
+    assert total["runs"] == 1 and total["nodes"] + total["keys"] >= 1  # the recorded pages are counted
+    monkeypatch.setattr(table, "scan", real_scan)
+    out = legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph")
+    assert out is not None and out["finished"]
+    mark = ctx.ops_table.get_item(Key={"pk": "MIGRATION#import_graph_nodes:air-1-0-graph", "sk": "DONE"})["Item"]
+    assert mark["nodes"] == 3 and mark["keys"] == total["keys"]  # nothing counted twice or lost
+
+
+def test_a_failure_to_add_the_totals_does_not_hide_the_import_error(
+    ctx: TestContext, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Code review 0ce1412 #3: the totals' own DynamoDB error replaced the import's real one.
+    def neptune_busy(*_a: object, **_k: object) -> object:
+        raise RuntimeError("Neptune busy")
+
+    def throttled(*_a: object, **_k: object) -> object:
+        raise RuntimeError("ProvisionedThroughputExceeded")
+
+    monkeypatch.setattr(ctx.legacy_import._table, "scan", neptune_busy)
+    monkeypatch.setattr(legacy, "_add_totals", throttled)
+    with caplog.at_level(logging.ERROR, logger=legacy.log.name), pytest.raises(RuntimeError, match="Neptune busy"):
+        legacy.run_import(
+            ctx.ops_table, MigrationLedger(ctx.ops_table), ctx.legacy_import, lambda: True, "air-1-0-graph"
+        )
+    assert any("could not add the nodes pass's totals" in r.getMessage() for r in caplog.records)
+
+
+def test_totals_that_cannot_be_added_after_a_clean_pass_still_fail_the_run(
+    ctx: TestContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def throttled(*_a: object, **_k: object) -> object:
+        raise RuntimeError("ProvisionedThroughputExceeded")
+
+    monkeypatch.setattr(legacy, "_add_totals", throttled)
+    with pytest.raises(RuntimeError, match="ProvisionedThroughputExceeded"):
+        legacy.run_import(
+            ctx.ops_table, MigrationLedger(ctx.ops_table), ctx.legacy_import, lambda: True, "air-1-0-graph"
+        )
+
+
+def test_a_node_of_an_unknown_or_mismatched_type_is_reported_not_imported(ctx: TestContext, table: Any) -> None:
+    # Code review 0ce1412 #2: one such vertex made every read that included it fail.
+    odd = "organization/0190a000-0000-7000-8000-000000000009"
+    table.put_item(Item=_node(odd, "Odd Co", type="spaceship", gsi1pk="T#spaceship"))
+    table.put_item(Item=_node(f"fact/{odd.split('/')[1]}", "Wrong prefix", type="organization"))
+    out = legacy.run_import(
+        ctx.ops_table, MigrationLedger(ctx.ops_table), ctx.legacy_import, lambda: True, "air-1-0-graph"
+    )
+    assert out is not None and out["finished"] and out["nodes"] == 3
+    assert f"N#{odd}" in out["skipped"] and f"N#fact/{odd.split('/')[1]}" in out["skipped"]
+    assert ctx.graph.find_entity(NodeType.ORGANIZATION, "Acme Motors") is not None
+
+
+def test_releasing_the_gate_with_no_1_0_table_sends_no_null_parameter(ctx: TestContext) -> None:
+    # Code review 0ce1412 #1: a fresh install sent $t = null on every Seed run.
+    sent: list[dict[str, Any]] = []
+    real = ctx.cypher.run
+
+    def spy(query: str, params: dict[str, Any] | None = None) -> Any:
+        sent.append(dict(params or {}))
+        return real(query, params or {})
+
+    ctx.cypher.run = spy  # type: ignore[method-assign]
+    ctx.graph.release_import_gate(None)
+    ctx.graph.release_import_gate("air-1-0-graph")
+    # The mark clean-up after each adds queries with no parameters (code review 83214ad #5).
+    assert all(None not in p.values() for p in sent) and [p for p in sent if p] == [{"t": "air-1-0-graph"}]
+
+
+def test_a_name_the_live_app_took_during_the_import_is_reported_not_duplicated_silently(ctx: TestContext) -> None:
+    # Code review 16ba76e #2: someone creates "Acme Motors" in 2.0 before the import reaches 1.0's Acme.
+    live, created = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Acme Motors"), "user:1")
+    assert created
+    out = legacy.run_import(
+        ctx.ops_table, MigrationLedger(ctx.ops_table), ctx.legacy_import, lambda: True, "air-1-0-graph"
+    )
+    assert out is not None and out["finished"]
+    clashes = [s for s in out["skipped"] if "merge them" in s]
+    assert clashes == [
+        f"K#organization#{NameNormalizer.key('Acme Motors')} names {live.id}, not 1.0 node {ACME}: merge them"
+    ]
+    assert ctx.graph.find_entity(NodeType.ORGANIZATION, "Acme Motors") == ctx.graph.get(live.id)
+    assert ctx.graph.get(ACME).title == "Acme Motors"  # imported, for the operator to merge
+    assert ctx.graph.find_entity(NodeType.ORGANIZATION, "Acme") == ctx.graph.get(ACME)  # its other name is its own
+
+
+def test_a_delete_the_sweep_dropped_before_the_import_is_queued_again(ctx: TestContext, table: Any) -> None:
+    # Code review ddb340c #1: the sweep found the 1.0 node missing from the empty graph and dequeued it.
+    from insights_radar.graph.moderation import QUEUE_PK
+
+    assert legacy.DELETE_QUEUE_PK == QUEUE_PK
+    table.put_item(Item=_node(GONE, "Gone Ltd", deleting=True))
+    ctx.cypher.run(  # a live node of a flagged id the import does not overwrite is never queued
+        "CREATE (n:V:Node {`~id`: $id}) SET n += $p",
+        {"id": BOLT, "p": {"id": BOLT, "type": "organization", "title": "Bolt (new)", "version": 1}},
+    )
+    table.put_item(Item=_node(BOLT, "Bolt Energy", deleting=True))
+    legacy.run_import(ctx.ops_table, MigrationLedger(ctx.ops_table), ctx.legacy_import, lambda: True, "air-1-0-graph")
+    queued = ctx.ops_table.get_item(Key={"pk": QUEUE_PK, "sk": GONE})["Item"]
+    assert queued["requested_by"] == "system:import" and queued["title"] == "Gone Ltd"
+    assert "Item" not in ctx.ops_table.get_item(Key={"pk": QUEUE_PK, "sk": BOLT})
+    assert "Item" not in ctx.ops_table.get_item(Key={"pk": QUEUE_PK, "sk": ACME})
+
+
+def test_marks_left_by_an_import_into_another_graph_are_not_trusted(ctx: TestContext) -> None:
+    # Code review ddb340c #2: an update rolled back and made the cluster again; DONE said there was nothing to do.
+    ledger = MigrationLedger(ctx.ops_table)
+    first = legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph")
+    assert first is not None and first["finished"] and first["nodes"] == 3
+    assert legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph") is None
+    ctx.cypher.run("MATCH (n) DETACH DELETE n", {})  # a new, empty cluster; the ops table is retained
+    again = legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph")
+    assert again is not None and again["finished"] and again["nodes"] == 3 and again["edges"] == 2
+    mark = ctx.ops_table.get_item(Key={"pk": "MIGRATION#import_graph_nodes:air-1-0-graph", "sk": "DONE"})["Item"]
+    assert mark["runs"] == 1 and mark["nodes"] == 3  # counted afresh for this graph
+
+
+def test_a_problem_reported_again_by_a_later_run_is_counted_once(ctx: TestContext) -> None:
+    # Code review ddb340c #5: a page a resumed run read again added its problems to the totals again.
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.ops_table.put_item(
+        Item={"pk": "MIGRATION#import_graph_nodes:air-1-0-graph", "sk": "TOTAL", "skipped": {"N#broken"}}
+    )
+    legacy.run_import(ctx.ops_table, MigrationLedger(ctx.ops_table), ctx.legacy_import, lambda: True, "air-1-0-graph")
+    mark = ctx.ops_table.get_item(Key={"pk": "MIGRATION#import_graph_nodes:air-1-0-graph", "sk": "DONE"})["Item"]
+    assert mark["skipped_count"] == 0 and mark["skipped"] == ["N#broken"]
+
+
+def test_the_edges_pass_resumes_after_the_nodes_pass_is_done(ctx: TestContext) -> None:
+    from insights_radar.core.dynamo import MigrationLedger
+
+    ledger = MigrationLedger(ctx.ops_table)
+    budget = iter([True, False])  # time for the nodes pass (one page), none left for the edges
+    out = legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: next(budget, False), "air-1-0-graph")
+    assert out is not None and not out["finished"] and out["nodes"] == 3 and out["edges"] == 0
+    out = legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph")
+    assert out is not None and out["finished"] and out["nodes"] == 0 and out["edges"] == 2
+
+
+def test_a_node_1_0_was_deleting_is_finished_by_the_next_sweep(ctx: TestContext, table: Any) -> None:
+    table.put_item(Item=_node(GONE, "Gone Ltd", deleting=True))
+    workers.seed({}, None, ctx)
+    assert ctx.graph.is_deleting(GONE)
+    # The edge 1.0 had to it is not linked to a node being deleted (code review 3704886 #2): the sweep's delete
+    # would have taken it anyway.
+    assert ctx.graph.get(GONE).in_degree == 0
+
+
+def test_a_merge_that_stopped_in_1_0_can_be_run_again(ctx: TestContext, table: Any) -> None:
+    # Code review 64c647c #3: 1.0's merge claim set deleting on the duplicate; kept, it blocked every merge.
+    claim = {"merge_claim": "tok-1", "merge_at": "2026-09-04T00:00:00.000Z"}
+    table.put_item(Item=_node(GONE, "Gone Ltd", deleting=True, **claim))
+    table.put_item(Item=_node(BOLT, "Bolt Inc", merge_target="tok-1", merge_at=claim["merge_at"]))
+    workers.seed({}, None, ctx)
+    assert not ctx.graph.is_deleting(GONE)
+    done = ctx.graph.merge_entity(GONE, BOLT, "u-admin", apply=True)
+    assert done and ctx.graph.get(BOLT).in_degree >= 1  # the edge to the duplicate moved to the kept entity
+
+
+def test_an_edges_pass_read_again_counts_only_the_edges_it_made(ctx: TestContext) -> None:
+    # Code review 3286fc3 #7: a resumed pass re-reads a page whose edges are already in; they are not counted twice.
+    report = ctx.legacy_import.edges(ctx.legacy_import.nodes(legacy.ImportReport()))
+    assert report.edges == 2
+    again = ctx.legacy_import.edges(legacy.ImportReport())
+
+    def lost(r: legacy.ImportReport) -> list[str]:
+        return [s for s in r.skipped if "missing nodes" in s]
+
+    assert again.edges == 0 and lost(again) == lost(report) and len(lost(report)) == 1  # the same entry
+
+
+def test_a_merge_waits_for_the_import_to_bring_in_the_edges(ctx: TestContext) -> None:
+    # Code review cdba815 #2: a merge between the passes moved no edges, and the edge pass then skipped them all.
+    from insights_radar.core.errors import ConflictError
+
+    ledger = MigrationLedger(ctx.ops_table)
+    budget = iter([True, False])  # the nodes pass, then out of time
+    legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: next(budget, False), "air-1-0-graph")
+    assert ctx.graph.merge_entity(BOLT, ACME, "u-admin")  # a dry run still answers
+    with pytest.raises(ConflictError, match=r"1\.0 graph import"):
+        ctx.graph.merge_entity(BOLT, ACME, "u-admin", apply=True)
+    assert not ctx.graph.is_deleting(BOLT)
+    legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph")
+    assert ctx.graph.merge_entity(BOLT, ACME, "u-admin", apply=True)
+
+
+def test_an_import_no_longer_configured_stops_holding_merges(ctx: TestContext) -> None:
+    # Code review 0fa605c #1: an unfinished import whose table is no longer configured is never finished by a
+    # Seed; its gate goes, while the configured table's unfinished import keeps its own.
+    from insights_radar.core.errors import ConflictError
+
+    ledger = MigrationLedger(ctx.ops_table)
+    budget = iter([True, False])
+    legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: next(budget, False), "air-1-0-graph")
+    ctx.graph.release_import_gate("air-1-0-graph")
+    with pytest.raises(ConflictError, match=r"1\.0 graph import"):
+        ctx.graph.merge_entity(BOLT, ACME, "u-admin", apply=True)
+    ctx.graph.release_import_gate(None)
+    assert ctx.graph.merge_entity(BOLT, ACME, "u-admin", apply=True)
+
+
+def test_a_marker_without_the_gate_never_holds_merges(ctx: TestContext) -> None:
+    # A graph an earlier build imported carries a marker with no pending flag.
+    legacy.run_import(ctx.ops_table, MigrationLedger(ctx.ops_table), ctx.legacy_import, lambda: True, "air-1-0-graph")
+    ctx.cypher.run("CREATE (m:V:ImportMark {`~id`: 'IMPORT#old'}) SET m.table = 'old'", {})
+    assert ctx.graph.merge_entity(BOLT, ACME, "u-admin", apply=True)
+
+
+def test_a_node_deleted_while_the_import_is_unfinished_is_not_brought_back(ctx: TestContext) -> None:
+    # Code review c71b334 #3: a rerun of a page re-created a node deleted in 2.0 since it was first read.
+    from insights_radar.core.errors import NotFoundError
+
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.graph.delete(BOLT)
+    ctx.legacy_import.nodes(legacy.ImportReport())  # the same pages again, as after a timed-out Seed
+    with pytest.raises(NotFoundError):
+        ctx.graph.get(BOLT)
+    assert not ctx.cypher.run("MATCH (k:V:NameKey) WHERE k.node_id = $id RETURN 1 AS ok", {"id": BOLT})
+    ctx.legacy_import.mark_finished("air-1-0-graph")
+    assert not ctx.cypher.run("MATCH (g:V:Gone) RETURN 1 AS ok", {})  # the marks go with the import
+
+
+def test_a_delete_with_no_import_running_leaves_no_mark(ctx: TestContext) -> None:
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.graph.delete(BOLT)
+    assert not ctx.cypher.run("MATCH (g:V:Gone) RETURN 1 AS ok", {})
+
+
+def test_a_delete_that_failed_during_the_import_keeps_the_entitys_name(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 83214ad #2: the mark of a delete that did not happen dropped the live entity's name key.
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MATCH (k:V:NameKey) WHERE k.node_id = $id DETACH DELETE k", {"id": ACME})  # as if not yet read
+    ctx.cypher.run("MERGE (:V:Gone {`~id`: $g})", {"g": f"GONE#{ACME}"})  # left by a delete that failed
+    report = ctx.legacy_import.nodes(legacy.ImportReport())
+    assert ctx.graph.find_entity(NodeType.ORGANIZATION, "Acme Motors") == ctx.graph.get(ACME)
+    assert not [s for s in report.skipped if "merge them" in s]
+
+
+def test_a_deleted_entitys_old_name_taken_again_is_not_a_clash(ctx: TestContext) -> None:
+    # Code review 83214ad #6: the import told the operator to merge an entity deleted on purpose.
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.graph.delete(ACME)
+    ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Acme Motors"), "user:u-a")
+    report = ctx.legacy_import.nodes(legacy.ImportReport())
+    assert not [s for s in report.skipped if "merge them" in s]
+
+
+def test_dropping_an_unconfigured_import_gate_drops_its_delete_marks(ctx: TestContext) -> None:
+    # Code review 83214ad #5: the marks outlived an import no Seed will ever finish.
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.graph.delete(BOLT)
+    assert ctx.cypher.run("MATCH (g:V:Gone) RETURN 1 AS ok", {})
+    ctx.graph.release_import_gate(None)
+    assert not ctx.cypher.run("MATCH (g:V:Gone) RETURN 1 AS ok", {})
+
+
+def test_the_edge_pass_adds_no_link_to_a_node_being_deleted(ctx: TestContext) -> None:
+    # Code review 3704886 #2: the pass linked a node whose delete had already read its links.
+    report = ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.graph.mark_deleting(BOLT)
+    report = ctx.legacy_import.edges(report)
+    assert not list(ctx.graph.edges(BOLT, limit=None))
+    assert [s for s in report.skipped if "being deleted" in s]
+
+
+def test_problems_past_the_kept_room_are_flagged_not_counted_again(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 3704886 #7: problems that did not fit were counted again by every resumed run.
+    monkeypatch.setattr(legacy, "SKIPPED_KEPT", 1)
+    mark = {"pk": "MIGRATION#import_graph_nodes:air-1-0-graph"}
+    report = legacy.ImportReport()
+    report.skipped += ["N#a", "N#b", "N#c"]
+    legacy._add_totals(ctx.ops_table, mark, report, (0, 0, 0, 0))
+    again = legacy._add_totals(ctx.ops_table, mark, report, (0, 0, 0, 0))
+    assert again["skipped_count"] == 1 and again["skipped_more"] is True
+
+
+def test_a_1_0_draft_of_an_idea_being_deleted_goes_with_it(ctx: TestContext, table: Any) -> None:
+    # Code review 3704886 #2: not linked to its idea, the draft would be left behind without one.
+    idea, draft = (
+        "content_idea/0190a000-0000-7000-8000-0000000000a1",
+        "content_draft/0190a000-0000-7000-8000-0000000000a2",
+    )
+    table.put_item(Item={**_node(idea, "Idea", deleting=True), "type": "content_idea", "module": "content"})
+    table.put_item(Item={**_node(draft, "Draft"), "type": "content_draft", "module": "draft"})
+    table.put_item(Item=_edge(idea, EdgeType.HAS_DRAFT, draft))
+    workers.seed({}, None, ctx)
+    assert ctx.graph.is_deleting(draft)
+    assert "Item" in ctx.ops_table.get_item(Key={"pk": "GRAPHDELETE", "sk": draft}, ConsistentRead=True)
+
+
+def test_a_flagged_1_0_draft_whose_queue_write_failed_is_queued_on_the_rerun(ctx: TestContext, table: Any) -> None:
+    # Code review 1529b0d #2: once flagged, the draft was never returned again, so never queued.
+    idea, draft = (
+        "content_idea/0190a000-0000-7000-8000-0000000000b1",
+        "content_draft/0190a000-0000-7000-8000-0000000000b2",
+    )
+    table.put_item(Item={**_node(idea, "Idea", deleting=True), "module": "content"})
+    table.put_item(Item={**_node(draft, "Draft"), "module": "draft"})
+    table.put_item(Item=_edge(idea, EdgeType.HAS_DRAFT, draft))
+    report = ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $d}) SET n.deleting = true", {"d": draft})  # flagged, queue write lost
+    ctx.legacy_import.edges(report)
+    assert "Item" in ctx.ops_table.get_item(Key={"pk": "GRAPHDELETE", "sk": draft}, ConsistentRead=True)
+
+
+def test_a_merge_duplicates_1_0_edges_are_imported_for_the_rerun(ctx: TestContext) -> None:
+    # Code review 1529b0d #3: a merge's duplicate is not being deleted; its rerun moves the edges.
+    report = ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $d}) SET n.deleting = true, n.merge_into = $t", {"d": BOLT, "t": ACME})
+    report = ctx.legacy_import.edges(report)
+    assert list(ctx.graph.edges(BOLT, limit=None))
+    assert not [s for s in report.skipped if "being deleted" in s]
+
+
+def test_without_an_ops_table_no_draft_is_flagged(ctx: TestContext, table: Any, cypher: Any, clock: Any) -> None:
+    # Code review 1529b0d #5: flagged with nothing to queue it on, it was never removed.
+    idea, draft = (
+        "content_idea/0190a000-0000-7000-8000-0000000000c1",
+        "content_draft/0190a000-0000-7000-8000-0000000000c2",
+    )
+    table.put_item(Item={**_node(idea, "Idea", deleting=True), "module": "content"})
+    table.put_item(Item={**_node(draft, "Draft"), "module": "draft"})
+    table.put_item(Item=_edge(idea, EdgeType.HAS_DRAFT, draft))
+    bare = LegacyGraphImport(table, cypher, clock)
+    bare.edges(bare.nodes(legacy.ImportReport()))
+    assert not ctx.graph.is_deleting(draft)
+
+
+def test_an_edge_with_a_missing_end_is_reported_once(ctx: TestContext, table: Any) -> None:
+    # Code review 1529b0d #6: it was reported as missing and again as being deleted.
+    report = ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.graph.mark_deleting(ACME)
+    report = ctx.legacy_import.edges(report)
+    missing = [s for s in report.skipped if "missing nodes" in s]
+    held = [s for s in report.skipped if "being deleted" in s]
+    assert missing and not any(s.split()[1] == m.split()[1] and "uses" in s for s in held for m in missing)
+
+
+def test_a_1_0_draft_of_an_idea_deleted_during_the_import_goes_too(ctx: TestContext, table: Any) -> None:
+    # Code review 0158793 #1: with its idea already deleted (only the delete mark left), the draft stayed live.
+    idea, draft = (
+        "content_idea/0190a000-0000-7000-8000-0000000000d1",
+        "content_draft/0190a000-0000-7000-8000-0000000000d2",
+    )
+    table.put_item(Item={**_node(idea, "Idea"), "type": "content_idea", "module": "content"})
+    table.put_item(Item={**_node(draft, "Draft"), "type": "content_draft", "module": "draft"})
+    table.put_item(Item=_edge(idea, EdgeType.HAS_DRAFT, draft))
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    report = ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.graph.delete(idea)  # before the edge pass: no link to its draft yet
+    ctx.legacy_import.edges(report)
+    assert ctx.graph.is_deleting(draft)
+    assert "Item" in ctx.ops_table.get_item(Key={"pk": "GRAPHDELETE", "sk": draft}, ConsistentRead=True)
+
+
+def test_problems_past_the_kept_room_are_said_in_the_done_mark_and_the_report(
+    ctx: TestContext, caplog: pytest.LogCaptureFixture, monkeypatch: Any
+) -> None:
+    # Code review a9dac6f #2: the overflow flag stayed on the totals item, so the floor read as the full count.
+    monkeypatch.setattr(legacy, "SKIPPED_KEPT", 0)
+    with caplog.at_level(logging.INFO, logger=workers.log.name):
+        workers.seed({}, None, ctx)
+    assert _seed_log(caplog)["graph_imported"]["skipped_more"] is True
+    done = ctx.ops_table.get_item(
+        Key={"pk": "MIGRATION#import_graph_nodes:air-1-0-graph", "sk": "DONE"}, ConsistentRead=True
+    )["Item"]
+    assert done["skipped_more"] is True
+
+
+def test_a_draft_held_by_a_merge_is_not_queued_by_the_import(ctx: TestContext, table: Any) -> None:
+    # Code review a9dac6f #3: the import queued a node a merge still owned.
+    idea, draft = (
+        "content_idea/0190a000-0000-7000-8000-0000000000e1",
+        "content_draft/0190a000-0000-7000-8000-0000000000e2",
+    )
+    table.put_item(Item={**_node(idea, "Idea", deleting=True), "type": "content_idea", "module": "content"})
+    table.put_item(Item={**_node(draft, "Draft"), "type": "content_draft", "module": "draft"})
+    table.put_item(Item=_edge(idea, EdgeType.HAS_DRAFT, draft))
+    report = ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $d}) SET n.deleting = true, n.merge_into = $t", {"d": draft, "t": ACME})
+    ctx.legacy_import.edges(report)
+    assert "Item" not in ctx.ops_table.get_item(Key={"pk": "GRAPHDELETE", "sk": draft}, ConsistentRead=True)
+
+
+def test_delete_marks_are_kept_while_an_import_is_pending(ctx: TestContext) -> None:
+    # Code review a9dac6f #7: a Seed starting between the check and the clearing lost its marks.
+    ctx.cypher.run("MERGE (:V:Gone {`~id`: 'GONE#x'})", {})
+    ctx.cypher.run("MERGE (m:V:ImportMark {`~id`: 'IMPORT#t'}) SET m.pending = true", {})
+    legacy.clear_gone(ctx.cypher)
+    assert ctx.cypher.run("MATCH (g:V:Gone) RETURN 1 AS ok", {})
+    ctx.cypher.run("MATCH (m:V:ImportMark) REMOVE m.pending", {})
+    legacy.clear_gone(ctx.cypher)
+    assert not ctx.cypher.run("MATCH (g:V:Gone) RETURN 1 AS ok", {})
+
+
+def test_a_pass_finished_on_an_earlier_run_still_says_its_problems_overflowed(
+    ctx: TestContext, caplog: pytest.LogCaptureFixture, monkeypatch: Any
+) -> None:
+    # Code review 4d45f0b #6: only passes run in this invocation said skipped_more.
+    monkeypatch.setattr(legacy, "SKIPPED_KEPT", 0)
+    workers.seed({}, None, ctx)
+    ctx.ops_table.delete_item(Key={"pk": "MIGRATION#import_graph_edges:air-1-0-graph", "sk": "DONE"})
+    ctx.cypher.run("MATCH (m:V:ImportMark) SET m.pending = true", {})
+    monkeypatch.setattr(legacy, "SKIPPED_KEPT", 1000)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=workers.log.name):
+        workers.seed({}, None, ctx)
+    assert _seed_log(caplog)["graph_imported"]["skipped_more"] is True

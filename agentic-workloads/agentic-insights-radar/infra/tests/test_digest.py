@@ -568,7 +568,7 @@ def test_the_sender_reads_users_of_this_pool_only(full: Synth) -> None:
 
 
 def test_the_scheduler_cannot_read_the_graph(full: Synth) -> None:
-    assert "DataGraphTable" not in json.dumps(
+    assert "neptune-db:" not in json.dumps(
         _statements(full, "BackendDigestScheduleRole")
     )
 
@@ -576,7 +576,9 @@ def test_the_scheduler_cannot_read_the_graph(full: Synth) -> None:
 # ---- SES identity and DNS ------------------------------------------------------------------------
 
 
-def test_a_custom_domain_gets_an_identity_with_easy_dkim_and_dmarc_reject(full: Synth) -> None:
+def test_a_custom_domain_gets_an_identity_with_easy_dkim_and_dmarc_reject(
+    full: Synth,
+) -> None:
     (identity,) = full.props("AWS::SES::EmailIdentity")
     assert identity["EmailIdentity"] == "digest.example.com"
     assert "DkimSigningAttributes" not in identity  # Easy DKIM, the default

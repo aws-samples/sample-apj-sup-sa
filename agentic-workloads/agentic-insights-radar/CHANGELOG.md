@@ -15,7 +15,25 @@ runs (it said v1.0.0 after every upgrade so far).
 
 ### Changed permissions
 
-- The `Finalize` function gets read/write on the graph table (it had none), to remove the entities a
+- **The graph moves to Neptune Serverless and search to OpenSearch Serverless** (see Replaced
+  resources). Every function that reads or writes the graph gets `neptune-db:connect`,
+  `ReadDataViaQuery` and `GetQueryStatus` on the cluster's resource id, and those that write it also
+  `WriteDataViaQuery` and `DeleteDataViaQuery`: the API handler, the agent tools, `Finalize`,
+  `Sweep`, `Seed` and the `Indexer` (read/write), and the digest sender (read). The graph
+  table's `dynamodb:*` grants go. The API handler and the agent tools get `aoss:APIAccessAll` on the
+  collection, granted read-only by its data access policy; the `Indexer` and the Knowledge Base role
+  get it with write. The S3 Vectors grants (`s3vectors:*`) go.
+- **The API handler, the agent tools, `Finalize`, `Sweep`, `Seed`, the `Indexer` and the digest
+  sender now run in the stack's VPC** (private subnets, one security group that Neptune and the
+  OpenSearch VPC endpoint admit), so their roles, and the deploy-time search index creator's, get
+  the AWS managed policy `AWSLambdaVPCAccessExecutionRole` (the network-interface actions Lambda
+  needs to place a function in a VPC). Neptune and the collection accept nothing from outside the VPC.
+- The deploy-time search index creator waits up to 5 minutes for the collection to accept its new
+  data access policy (it retries HTTP 401 and 403), so its timeout goes from 2 to 7 minutes.
+- The `Indexer` function loses its graph-table stream grants; it now runs every minute from the
+  `<prefix>-index` rule (with the failed-events dead-letter queue) and publishes `OutboxAgeSeconds`
+  to the `AgenticInsightsRadar/<prefix>` namespace through its log (embedded metric format).
+- The `Finalize` function gets read/write on the graph (it had none), to remove the entities a
   run that ended early left unlinked; the `Sweep` function's graph grant goes from read to read/write,
   and it gets `s3:DeleteObject` on `drafts/*` (never an object version), to finish the deletes an
   administrator queued.
@@ -40,8 +58,9 @@ runs (it said v1.0.0 after every upgrade so far).
   grant in the role's default policy every gateway delete failed (rollback, `destroy.sh`, web
   search turned off), and the failed upgrades left an orphaned gateway behind (r3 P3-001). The
   data-key chat memory likewise waits for its role's key grant, on create and on delete.
-- The `Seed` function gets read/write on the graph table (it was ops table only) and a 300-second
-  timeout (was 30), for this release's one-time migrations of stored nodes and entity name keys.
+- The `Seed` function gets read/write on the graph (it was ops table only) and a 300-second
+  timeout (was 30), for this release's one-time migrations, including the import of an existing
+  deployment's graph table into Neptune (it gets `dynamodb:Scan` on the old table for that).
 - cdk-nag suppressions for COG8, CFR1, CFR4, APIG4 and SQS3 moved from the stack to the single
   resource each is about. No permission changed; a new unauthenticated route or a queue without a
   dead-letter queue is now a finding again.
@@ -58,6 +77,22 @@ runs (it said v1.0.0 after every upgrade so far).
 
 ### Replaced resources
 
+- **The knowledge graph moves from the DynamoDB graph table to Amazon Neptune Serverless** (openCypher,
+  IAM database authentication, in a new VPC), as in the internal radar this solution comes from. The
+  graph table is **not deleted**: `deploy.sh` keeps it unchanged under its logical ID
+  (`legacyGraphTable=true`, set from the stack's own resources), and the deploy's Seed step imports
+  it into Neptune, resumably, once (see [Upgrading](docs/implementation-guide.md#upgrading)). A direct
+  `cdk deploy` of a 1.0 stack must pass `-c legacyGraphTable=true`, or the table leaves the template.
+  Its stream consumer (the 1.0 indexer's event source mapping) is removed.
+- **Search moves from S3 Vectors to Amazon OpenSearch Serverless** (one vector search collection,
+  BM25 and k-NN fused by reciprocal rank, reached through a VPC endpoint). The S3 Vectors bucket and
+  index are deleted; they held only derived embeddings, which the Indexer rebuilds from the graph's
+  outbox. The product-knowledge Knowledge Base moves to its own index in the same collection, so it
+  is replaced and its data source re-syncs the product documents (the documents in S3 are kept).
+- **The `Indexer` function is updated in place, and its trigger changes**: the graph table's stream
+  mapping is removed and the `<prefix>-index` rule runs it every minute to drain the graph's change
+  outbox. The `IndexerIteratorAge` alarm is replaced by `IndexerBacklog` (`OutboxAgeSeconds` 15
+  minutes or more) and `IndexFailures`.
 - **AgentCore Memory (chat history) is not replaced on an upgrade.** A new install encrypts it with
   the deployment's KMS data key (`chatMemoryKey=data-key`, memory `<prefix>_chat_k`). An existing
   deployment keeps its memory, name and AWS-owned key (`chatMemoryKey=aws-owned`): both

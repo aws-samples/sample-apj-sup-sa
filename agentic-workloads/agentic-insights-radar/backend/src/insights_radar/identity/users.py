@@ -19,7 +19,13 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
-from insights_radar.core.errors import AccountDisabledError, ConflictError, NotFoundError, ValidationError
+from insights_radar.core.errors import (
+    AccountDisabledError,
+    ConflictError,
+    NotFoundError,
+    RateLimitedError,
+    ValidationError,
+)
 from insights_radar.identity.principal import Principal, PrincipalKind, Role
 
 # What Cognito answers for a PaginationToken it cannot read (the name differs by API version).
@@ -222,6 +228,23 @@ class UserAdmin:
             )
         except self._c.exceptions.UsernameExistsException as err:
             raise ConflictError("a user with that email already exists") from err
+        except self._c.exceptions.LimitExceededException as err:
+            said = str(getattr(err, "response", {}).get("Error", {}).get("Message", "")).lower()
+            if "email limit" not in said:
+                # Another Cognito limit: waiting a day or connecting SES would not fix it (code review a30a66e #4).
+                # Cognito's own message is matched, not the whole exception text (code review 9129496 #5).
+                raise RateLimitedError(
+                    "the user pool refused the invitation for one of its limits; try again later",
+                    {"code": "user_pool_limit"},
+                ) from err
+            # The pool's invitation emails are capped per day (50 without Amazon SES): a clear 429, not a bare
+            # 500, so the admin knows to wait or connect SES (e2e 796c837). Cognito does not document when the
+            # count resets, so the wait is a fixed hour rather than the next UTC midnight (code review 9129496 #4).
+            raise RateLimitedError(
+                "the user pool has sent its daily allowance of invitation emails; try again in an hour, or set "
+                "the pool up to send through Amazon SES",
+                {"code": "email_limit", "retry_after": 3600},
+            ) from err
         username = res["User"]["Username"]
         if role is not Role.VIEWER:
             self._forget_groups()

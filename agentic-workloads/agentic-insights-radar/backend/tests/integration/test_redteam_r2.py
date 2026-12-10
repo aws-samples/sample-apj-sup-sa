@@ -33,8 +33,8 @@ URL2 = "https://news.example.com/b"
 
 
 @pytest.fixture
-def ctx(graph_table: Any, ops_table: Any, clock: FixedClock) -> TestContext:
-    return TestContext(graph_table, ops_table, clock)
+def ctx(cypher: Any, ops_table: Any, clock: FixedClock) -> TestContext:
+    return TestContext(cypher, ops_table, clock)
 
 
 @pytest.fixture
@@ -1412,29 +1412,6 @@ def test_b2_068_a_garbage_users_cursor_is_a_400(api: Client, ctx: TestContext) -
     assert api.call("GET", "/api/users")[0] == 503
 
 
-def test_b2_069_a_transaction_cancelled_by_throttling_is_retried(ctx: TestContext) -> None:
-    from botocore.exceptions import ClientError
-
-    from insights_radar.graph.repository import GraphRepository
-
-    throttled = ClientError(
-        {
-            "Error": {"Code": "TransactionCanceledException"},
-            "CancellationReasons": [{"Code": "ThrottlingError"}, {"Code": "None"}],
-        },
-        "TransactWriteItems",
-    )
-    assert GraphRepository._conflicted(throttled) is True
-    conflict = ClientError(
-        {
-            "Error": {"Code": "TransactionCanceledException"},
-            "CancellationReasons": [{"Code": "ConditionalCheckFailed"}],
-        },
-        "TransactWriteItems",
-    )
-    assert GraphRepository._conflicted(conflict) is False
-
-
 def test_b2_070_a_413_still_carries_the_cors_header(api: Client, ctx: TestContext) -> None:
     res = api.app.handle(
         {
@@ -2220,18 +2197,21 @@ def test_b2_058_a_failed_archive_does_not_fail_the_delete(api: Client, ctx: Test
     assert next(r for r in _audit(ctx) if r["action"] == "product.delete")["details"]["archive"] == ""
 
 
-def test_b2_082_deleting_a_hub_node_is_refused_rather_than_timing_out(api: Client, ctx: TestContext) -> None:
+def test_b2_082_deleting_a_hub_node_is_refused_rather_than_timing_out(
+    api: Client, ctx: TestContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from insights_radar.api import routes
 
+    monkeypatch.setattr(routes, "MAX_DELETE_EDGES", 2)
     hub, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Hub"), "user:u-admin")
-    ctx.graph._table.update_item(
-        Key={"pk": f"N#{hub.id}", "sk": "META"},
-        UpdateExpression="SET in_degree = :n",
-        ExpressionAttributeValues={":n": routes.MAX_DELETE_EDGES + 1},
-    )
+    for i in range(3):
+        fact = ctx.graph.create(
+            Node(id="", type=NodeType.FACT, title=f"F{i}", evidence_url=f"https://n.example.com/{i}"), "u"
+        )
+        ctx.graph.link(fact.id, EdgeType.ABOUT, hub.id, "u")
     status, body, _ = api.call("DELETE", f"/api/graph/nodes/{hub.id}")
     # r3 B3-069: queued for the sweep to take apart, rather than refused.
-    assert status == 202 and body == {"queued": True, "edges": routes.MAX_DELETE_EDGES + 1}
+    assert status == 202 and body == {"queued": True, "edges": 3}
 
 
 def test_b2_084_a_disabled_account_is_not_softened_by_throttling(ctx: TestContext) -> None:

@@ -229,7 +229,9 @@ def test_source_validation_on_the_scout(api: dict[str, Api]) -> None:
 
 
 def _any_insight(api: dict[str, Api]) -> str | None:
-    for kind in ("signals", "trends", "gaps", "content"):
+    # Only the kinds a viewer may read: the test reads the node back as the viewer, and gaps and content ideas
+    # need product.read (B3-018), so a fresh install with no signals yet reached a 403 on gaps.
+    for kind in ("signals", "trends"):
         items = ok(api["viewer"].call("GET", f"/api/insights/{kind}")).get("items", [])
         if items:
             return str(items[0]["id"])
@@ -278,7 +280,10 @@ def test_hostile_search_input_is_handled(api: dict[str, Api], query: str) -> Non
 
 def test_user_administration(api: dict[str, Api], deployment: Any) -> None:
     admin, email = api["admin"], f"air-e2e-temp-{RUN}@example.com"
-    user = ok(admin.call("POST", "/api/users", {"email": email, "role": "viewer"}), 200, 201)
+    status, body = admin.call("POST", "/api/users", {"email": email, "role": "viewer"})
+    if status == 429 and (body.get("details") or {}).get("code") == "email_limit":
+        pytest.skip("the user pool's daily invitation email quota is used up; rerun once it resets")
+    user = ok((status, body), 200, 201)
     name = user["username"]
     try:
         assert ok(admin.call("PATCH", f"/api/users/{name}", {"role": "editor"}))["role"] == "editor"

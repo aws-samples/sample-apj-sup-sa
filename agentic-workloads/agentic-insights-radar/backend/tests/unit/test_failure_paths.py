@@ -16,12 +16,13 @@ import pytest
 from botocore.exceptions import ClientError
 
 from insights_radar.core.clock import FixedClock
-from insights_radar.core.errors import ConflictError
+from insights_radar.core.errors import ConflictError, ServiceUnavailableError
 from insights_radar.graph.model import Node
 from insights_radar.graph.registry import EdgeType, NodeType
 from insights_radar.graph.repository import GraphRepository
 from insights_radar.modules.repository import ModuleRepository, ModuleRun, RunStatus
 from insights_radar.modules.templates import builtin_modules
+from tests.graph_faults import Faulty, drop_node
 
 URL = "https://news.example.com/a"
 
@@ -92,54 +93,38 @@ def _custom(*extra: Any) -> Any:
 # ---- graph ------------------------------------------------------------------------------------
 
 
-def test_graph_create_reraises_unexpected_errors(graph_table: Any, clock: FixedClock) -> None:
-    # r3 B3-052: an output and its listing are one transaction.
-    repo = GraphRepository(Chaos(graph_table, {"transact_write_items": THROTTLE}), clock)
-    with pytest.raises(ClientError):
+def test_graph_create_reraises_unexpected_errors(cypher: Any, clock: FixedClock) -> None:
+    # r3 B3-052: an output and its outbox entry are one query.
+    repo = GraphRepository(Faulty(cypher, "CREATE (n:V:Node"), clock)
+    with pytest.raises(ServiceUnavailableError):
         repo.create(Node(id="", type=NodeType.FACT, title="t", evidence_url=URL), "u")
+    assert GraphRepository(cypher, clock).pending_changes() == []
 
 
-def test_graph_upsert_reraises_unexpected_errors(graph_table: Any, clock: FixedClock) -> None:
-    repo = GraphRepository(Chaos(graph_table, {"transact_write_items": THROTTLE}), clock)
-    with pytest.raises(ClientError):
+def test_graph_upsert_reraises_unexpected_errors(cypher: Any, clock: FixedClock) -> None:
+    repo = GraphRepository(Faulty(cypher, "CREATE (n:V:Node"), clock)
+    with pytest.raises(ServiceUnavailableError):
         repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Acme"), "u")
 
 
-def test_graph_update_reraises_unexpected_errors(graph_table: Any, clock: FixedClock) -> None:
-    node = GraphRepository(graph_table, clock).create(Node(id="", type=NodeType.SIGNAL, title="s"), "u")
-    repo = GraphRepository(Chaos(graph_table, {"update_item": THROTTLE}), clock)
-    with pytest.raises(ClientError):
+def test_graph_update_reraises_unexpected_errors(cypher: Any, clock: FixedClock) -> None:
+    node = GraphRepository(cypher, clock).create(Node(id="", type=NodeType.SIGNAL, title="s"), "u")
+    repo = GraphRepository(Faulty(cypher, "SET n += $p"), clock)
+    with pytest.raises(ServiceUnavailableError):
         repo.update(node.id, {"summary": "x"}, 1, "u")
 
 
-def test_graph_link_reraises_unexpected_errors(graph_table: Any, clock: FixedClock) -> None:
-    good = GraphRepository(graph_table, clock)
+def test_graph_link_reraises_unexpected_errors(cypher: Any, clock: FixedClock) -> None:
+    good = GraphRepository(cypher, clock)
     a = good.create(Node(id="", type=NodeType.SIGNAL, title="s"), "u")
     b = good.create(Node(id="", type=NodeType.FACT, title="f", evidence_url=URL), "u")
-    repo = GraphRepository(Chaos(graph_table, {"transact_write_items": THROTTLE}), clock)
-    with pytest.raises(ClientError):
+    repo = GraphRepository(Faulty(cypher, "CREATE (a)-[r"), clock)
+    with pytest.raises(ServiceUnavailableError):
         repo.link(a.id, EdgeType.SUPPORTS, b.id, "u")
 
 
-def test_graph_degree_bump_tolerates_missing_node_but_not_throttling(graph_table: Any, clock: FixedClock) -> None:
-    good = GraphRepository(graph_table, clock)
-    a = good.create(Node(id="", type=NodeType.SIGNAL, title="s"), "u")
-    b = good.create(Node(id="", type=NodeType.FACT, title="f", evidence_url=URL), "u")
-    good.link(a.id, EdgeType.SUPPORTS, b.id, "u")
-    graph_table.delete_item(Key={"pk": f"N#{b.id}", "sk": "META"})
-    assert good.unlink(a.id, EdgeType.SUPPORTS, b.id)
-    assert good.get(a.id).out_degree == 0
-    good.link(
-        a.id, EdgeType.SUPPORTS, good.create(Node(id="", type=NodeType.FACT, title="g", evidence_url=URL), "u").id, "u"
-    )
-    target = good.edges(a.id)[0].target
-    repo = GraphRepository(Chaos(graph_table, {"update_item": THROTTLE}), clock)
-    with pytest.raises(ClientError):
-        repo.unlink(a.id, EdgeType.SUPPORTS, target)
-
-
-def test_graph_upsert_fills_empty_description(graph_table: Any, clock: FixedClock) -> None:
-    repo = GraphRepository(graph_table, clock)
+def test_graph_upsert_fills_empty_description(cypher: Any, clock: FixedClock) -> None:
+    repo = GraphRepository(cypher, clock)
     a, _ = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Acme"), "u")
     b, created = repo.upsert_entity(
         Node(id="", type=NodeType.ORGANIZATION, title="ACME", description="Motor maker"), "u"
@@ -147,17 +132,16 @@ def test_graph_upsert_fills_empty_description(graph_table: Any, clock: FixedCloc
     assert not created and b.id == a.id and b.description == "Motor maker"
 
 
-def test_graph_iterate_follows_pages(graph_table: Any, clock: FixedClock) -> None:
-    good = GraphRepository(graph_table, clock)
+def test_graph_iterate_follows_pages(cypher: Any, clock: FixedClock, monkeypatch: pytest.MonkeyPatch) -> None:
+    import insights_radar.graph.repository as repository
+
+    good = GraphRepository(cypher, clock)
     for i in range(5):
         good.create(Node(id="", type=NodeType.SIGNAL, title=f"s{i}"), "u")
         clock.advance(timedelta(seconds=1))
-    paged = GraphRepository(Chaos(graph_table, page=True), clock)
-    assert len(list(paged.iterate(NodeType.SIGNAL))) == 5
-
-
-def test_condition_failed_is_false_for_other_codes() -> None:
-    assert not GraphRepository._condition_failed(_error(THROTTLE, "x"))
+    monkeypatch.setattr(repository, "MAX_PAGE", 2)
+    assert len(list(good.iterate(NodeType.SIGNAL))) == 5
+    assert len(list(good.iterate(NodeType.SIGNAL, cap=3))) == 3
 
 
 # ---- modules ----------------------------------------------------------------------------------
@@ -255,7 +239,7 @@ def test_stale_runs_do_not_hold_a_slot(ops_table: Any, clock: FixedClock) -> Non
 RACE = "ConditionalCheckFailedException"
 
 
-def test_lost_races_become_conflicts(graph_table: Any, ops_table: Any, clock: FixedClock) -> None:
+def test_lost_races_become_conflicts(cypher: Any, ops_table: Any, clock: FixedClock) -> None:
     import boto3
 
     from insights_radar.identity.principal import Principal, PrincipalKind, Role
@@ -263,9 +247,9 @@ def test_lost_races_become_conflicts(graph_table: Any, ops_table: Any, clock: Fi
     from insights_radar.product.service import ProductService
     from insights_radar.radars.service import MemoryBlobStore, RadarService
 
-    node = GraphRepository(graph_table, clock).create(Node(id="", type=NodeType.SIGNAL, title="s"), "u")
+    node = GraphRepository(cypher, clock).create(Node(id="", type=NodeType.SIGNAL, title="s"), "u")
     with pytest.raises(ConflictError):
-        GraphRepository(Chaos(graph_table, {"update_item": RACE}), clock).update(node.id, {"summary": "x"}, 1, "u")
+        GraphRepository(_Bumped(cypher, node.id), clock).update(node.id, {"summary": "x"}, 1, "u")
 
     ModuleRepository(ops_table, clock).seed_builtins()
     racing = ModuleRepository(Chaos(ops_table, {"put_item": RACE}), clock)
@@ -287,64 +271,6 @@ def test_lost_races_become_conflicts(graph_table: Any, ops_table: Any, clock: Fi
         RadarService(Chaos(ops_table, {"put_item": RACE}), store, clock).update_meta(owner, "r", {"name": "R2"}, 1)
 
 
-class Conflicting:
-    """Fails the first ``n`` transactions with TransactionConflict, then delegates."""
-
-    def __init__(self, client: Any, n: int, codes: list[str] | None = None) -> None:
-        self._client, self.n, self.codes = client, n, codes or ["None", "None", "TransactionConflict"]
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._client, name)
-
-    def transact_write_items(self, **kw: Any) -> Any:
-        if self.n > 0:
-            self.n -= 1
-            raise ClientError(
-                {
-                    "Error": {"Code": "TransactionCanceledException", "Message": "x"},
-                    "CancellationReasons": [{"Code": c} for c in self.codes],
-                },
-                "TransactWriteItems",
-            )
-        return self._client.transact_write_items(**kw)
-
-
-def _with_client(table: Any, client: Any) -> Any:
-    class T:
-        def __getattr__(self, name: str) -> Any:
-            return getattr(table, name)
-
-    t = T()
-    t.meta = type("M", (), {"client": client})()  # type: ignore[attr-defined]
-    return t
-
-
-def test_transaction_conflicts_are_retried_then_become_409(graph_table: Any, clock: FixedClock) -> None:
-    good = GraphRepository(graph_table, clock)
-    a = good.create(Node(id="", type=NodeType.FACT, title="f", evidence_url=URL), "u")
-    org, _ = good.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Acme"), "u")
-    sleeps: list[float] = []
-    flaky = GraphRepository(
-        _with_client(graph_table, Conflicting(graph_table.meta.client, 2)), clock, sleep=sleeps.append
-    )
-    _, created = flaky.link(a.id, EdgeType.ABOUT, org.id, "u")
-    assert created and len(sleeps) == 2 and all(0 < s <= 1.0 for s in sleeps)
-    stuck = GraphRepository(
-        _with_client(graph_table, Conflicting(graph_table.meta.client, 99)), clock, sleep=lambda s: None
-    )
-    with pytest.raises(ConflictError, match="busy"):
-        stuck.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Beta"), "u")
-    mixed = GraphRepository(
-        _with_client(
-            graph_table, Conflicting(graph_table.meta.client, 1, ["ConditionalCheckFailed", "TransactionConflict"])
-        ),
-        clock,
-        sleep=lambda s: None,
-    )
-    with pytest.raises(ClientError):
-        mixed.link(a.id, EdgeType.ABOUT, org.id, "u")
-
-
 def test_runs_budgets_and_audit_expire(ops_table: Any, clock: FixedClock) -> None:
     from insights_radar.audit.log import AuditLog
     from insights_radar.core.clock import iso
@@ -361,3 +287,31 @@ def test_runs_budgets_and_audit_expire(ops_table: Any, clock: FixedClock) -> Non
     ttls = {i["pk"].split("#")[0]: int(i["ttl"]) - now for i in items if "ttl" in i}
     assert ttls == {"MODULE": 180 * 86400, "BUDGET": 90 * 86400, "AUDIT": 400 * 86400}
     assert not any("expires_at" in i for i in items)
+
+
+def test_graph_unlink_of_a_vanished_end_and_a_busy_graph(cypher: Any, clock: FixedClock) -> None:
+    good = GraphRepository(cypher, clock)
+    a = good.create(Node(id="", type=NodeType.SIGNAL, title="s"), "u")
+    b = good.create(Node(id="", type=NodeType.FACT, title="f", evidence_url=URL), "u")
+    good.link(a.id, EdgeType.SUPPORTS, b.id, "u")
+    drop_node(cypher, b.id)  # the edge went with it: degrees are counted, so nothing drifts
+    assert not good.unlink(a.id, EdgeType.SUPPORTS, b.id)
+    assert good.get(a.id).out_degree == 0
+    c = good.create(Node(id="", type=NodeType.FACT, title="g", evidence_url=URL), "u")
+    good.link(a.id, EdgeType.SUPPORTS, c.id, "u")
+    with pytest.raises(ServiceUnavailableError):
+        GraphRepository(Faulty(cypher, "DELETE r"), clock).unlink(a.id, EdgeType.SUPPORTS, c.id)
+    assert good.get(a.id).out_degree == 1
+
+
+class _Bumped:
+    """Writes another version of the node just before the update's own write: a lost race."""
+
+    def __init__(self, inner: Any, node_id: str) -> None:
+        self.inner, self.node_id = inner, node_id
+
+    def run(self, query: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        if "WHERE n.version = $v" in query:
+            self.inner.run("MATCH (n:V:Node {`~id`: $id}) SET n.version = n.version + 1", {"id": self.node_id})
+        result: list[dict[str, Any]] = self.inner.run(query, params)
+        return result

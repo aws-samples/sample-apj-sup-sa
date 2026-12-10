@@ -26,6 +26,7 @@ from insights_radar_infra.config import (
 from insights_radar_infra.data import Data
 from insights_radar_infra.edge import EDGE_REGION, WebAcl, logs_key_statement
 from insights_radar_infra.frontend import Frontend
+from insights_radar_infra.graph import Graph
 from insights_radar_infra.monitoring import Monitoring, Watched
 from insights_radar_infra.search import Search
 
@@ -60,7 +61,18 @@ class AgenticInsightsRadarStack(Stack):
         data = Data(self, "Data", config)
         if web_acl_arn is None:
             web_acl_arn = WebAcl(self, "Waf", config, self.region, data.key).arn
-        search = Search(self, "Search", prefix, data.key, data.assets)
+        graph = Graph(self, "Graph", config, data.key)
+        search = Search(
+            self,
+            "Search",
+            prefix,
+            data.key,
+            data.assets,
+            graph.vpc,
+            graph.subnets,
+            graph.client_sg,
+            data.removal,
+        )
         auth = Auth(self, "Auth", config, key=data.key)
         agents = Agents(self, "Agents", config, data.key)
         data.key.add_to_resource_policy(logs_key_statement())
@@ -81,7 +93,7 @@ class AgenticInsightsRadarStack(Stack):
             redirect_domains=config.redirect_domains,
         )
         backend = Backend(
-            self, "Backend", config, data, search, auth.user_pool.user_pool_id
+            self, "Backend", config, data, search, auth.user_pool.user_pool_id, graph
         )
         api_domain = (
             f"{backend.http_api.api_id}.execute-api.{Aws.REGION}.{Aws.URL_SUFFIX}"
@@ -113,6 +125,7 @@ class AgenticInsightsRadarStack(Stack):
             zones=frontend.zones,
         )
         agents.grant(backend.state_machine, backend.agent_tools, backend.chat_usage)
+        search.seal()  # every search consumer is granted by now
         data.assets.add_cors_rule(
             allowed_methods=[s3.HttpMethods.POST],
             allowed_origins=[frontend.url],
@@ -158,7 +171,7 @@ class AgenticInsightsRadarStack(Stack):
             )
         )
         if config.backup_plan:
-            Backups(self, "Backups", data)
+            Backups(self, "Backups", data, graph.cluster_arn)
 
         CfnOutput(
             self, "AppUrl", value=frontend.url, description=f"Open {APP_NAME} here"

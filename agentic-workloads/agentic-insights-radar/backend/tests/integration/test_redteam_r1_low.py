@@ -16,6 +16,7 @@ from botocore.exceptions import ClientError
 from insights_radar.api import workers
 from insights_radar.api.app import Application
 from insights_radar.core.clock import FixedClock
+from insights_radar.core.dynamo import INDEX_KEYS, decode_cursor
 from insights_radar.core.errors import (
     ConflictError,
     NotFoundError,
@@ -25,7 +26,6 @@ from insights_radar.core.errors import (
 from insights_radar.core.ids import Slug
 from insights_radar.graph.model import Node, NodeFactory
 from insights_radar.graph.registry import EdgeType, NodeType
-from insights_radar.graph.repository import INDEX_KEYS, decode_cursor
 from insights_radar.identity.principal import Principal, PrincipalKind, Role
 from insights_radar.identity.users import EMAIL_RE, LiveRoles
 from insights_radar.modules.repository import ModuleRun, RunStatus
@@ -33,6 +33,7 @@ from insights_radar.product.crawler import DocsCrawler, _normalise, _resolved_pa
 from insights_radar.product.model import ProductProfile
 from insights_radar.radars.codecs import EntryCodec
 from insights_radar.radars.model import Dimension, RadarEntry, RadarSchema
+from tests.graph_faults import Faulty
 from tests.integration.harness import Client, TestContext
 
 URL = "https://news.example.com/a"
@@ -41,8 +42,8 @@ OTHER = Principal(PrincipalKind.USER, "u-other", Role.EDITOR, "other@example.com
 
 
 @pytest.fixture
-def ctx(graph_table: Any, ops_table: Any, clock: FixedClock) -> TestContext:
-    return TestContext(graph_table, ops_table, clock)
+def ctx(cypher: Any, ops_table: Any, clock: FixedClock) -> TestContext:
+    return TestContext(cypher, ops_table, clock)
 
 
 @pytest.fixture
@@ -607,29 +608,16 @@ def test_b099_sample_load_reports_a_radar_it_could_not_create(
     assert s == 200 and res["radar"] is None and any("at most 0 radars" in x for x in res["skipped"])
 
 
-def test_b103_get_many_backs_off_then_reports_busy(ctx: TestContext, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_b103_get_many_reports_a_busy_graph(ctx: TestContext) -> None:
+    """Neptune's own retries are NeptuneCypher's (tests/unit/test_cypher.py); what is left busy reaches the caller
+    as a 503, never as a node that is silently missing."""
     node = ctx.graph.create(Node(id="", type=NodeType.SIGNAL, title="S", module="signal"), "m")
-    sleeps: list[float] = []
-    monkeypatch.setattr(ctx.graph, "_sleep", sleeps.append)
-    client = ctx.graph._table.meta.client
-    real = client.batch_get_item
-    calls = {"n": 0}
-
-    def flaky(**kw: Any) -> Any:
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return {"Responses": {}, "UnprocessedKeys": kw["RequestItems"]}
-        return real(**kw)
-
-    monkeypatch.setattr(client, "batch_get_item", flaky)
-    assert set(ctx.graph.get_many([node.id])) == {node.id} and len(sleeps) == 1
-
-    def stuck(**kw: Any) -> Any:
-        return {"Responses": {}, "UnprocessedKeys": kw["RequestItems"]}
-
-    monkeypatch.setattr(client, "batch_get_item", stuck)
+    cypher = ctx.graph._cypher
+    ctx.graph._cypher = Faulty(cypher, "MATCH (n:V:Node) WHERE n.id IN $ids")
     with pytest.raises(ServiceUnavailableError):
         ctx.graph.get_many([node.id])
+    ctx.graph._cypher = cypher
+    assert set(ctx.graph.get_many([node.id])) == {node.id}
 
 
 # ---- batch 3: scheduling, progress, pagination, user deletion ------------------------------------

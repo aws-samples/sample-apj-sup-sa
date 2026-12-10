@@ -7,21 +7,23 @@ from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 
+import boto3
 import pytest
-from botocore.exceptions import ClientError
 
 from insights_radar.core.clock import FixedClock
-from insights_radar.core.errors import ConflictError, NotFoundError, ValidationError
-from insights_radar.graph.model import Node, node_type_of
+from insights_radar.core.dynamo import decode_cursor, encode_cursor
+from insights_radar.core.errors import ConflictError, NotFoundError, ServiceUnavailableError, ValidationError
+from insights_radar.graph.model import Edge, Node, node_type_of
 from insights_radar.graph.registry import EDGE_RULES, EdgeType, NodeType, Registry
-from insights_radar.graph.repository import MERGE_LOCK_SECONDS, GraphRepository, decode_cursor, encode_cursor
+from insights_radar.graph.repository import GraphRepository
+from tests.graph_faults import Faulty, drop_node, hold, put_key, set_flags
 
 URL = "https://news.example.com/motors"
 
 
 @pytest.fixture
-def repo(graph_table: Any, clock: FixedClock) -> GraphRepository:
-    return GraphRepository(graph_table, clock)
+def repo(cypher: Any, clock: FixedClock) -> GraphRepository:
+    return GraphRepository(cypher, clock)
 
 
 def entity(t: NodeType, title: str, **kw: Any) -> Node:
@@ -48,6 +50,39 @@ def test_upsert_entity_creates_then_dedupes(repo: GraphRepository) -> None:
     c, created3 = repo.upsert_entity(entity(NodeType.ORGANIZATION, "ACME_MOTORS", summary="ignored"), "x")
     assert not created3 and c.summary == "Motor vendor" and c.version == 2
     assert repo.find_entity(NodeType.ORGANIZATION, "Acme   Motors") == c
+
+
+class _Counting:
+    def __init__(self, inner: Any) -> None:
+        self.inner, self.queries = inner, 0
+
+    def run(self, query: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        self.queries += 1
+        result: list[dict[str, Any]] = self.inner.run(query, params)
+        return result
+
+
+def test_find_first_entities_takes_each_groups_first_named_spelling_in_two_queries(
+    cypher: Any, clock: FixedClock
+) -> None:
+    """Search's exact-name match: one key query and one read however many spellings (code review 6652653 #3)."""
+    repo = GraphRepository(cypher, clock)
+    acme, _ = repo.upsert_entity(entity(NodeType.ORGANIZATION, "Acme Labs"), "u")
+    acme_corp, _ = repo.upsert_entity(entity(NodeType.ORGANIZATION, "Acme Motors"), "u")
+    widget, _ = repo.upsert_entity(entity(NodeType.PRODUCT, "Widget"), "u")
+    put_key(cypher, NodeType.TOPIC, "Ghost", "topic/gone")  # a key that outlived its node
+    counting = _Counting(cypher)
+    found = GraphRepository(counting, clock).find_first_entities(
+        [
+            [(NodeType.ORGANIZATION, "Acme Motors"), (NodeType.ORGANIZATION, "Acme Labs")],
+            [(NodeType.PRODUCT, "Nothing"), (NodeType.PRODUCT, "widget")],
+            [(NodeType.TOPIC, "Ghost"), (NodeType.TOPIC, "Nowhere")],
+        ]
+    )
+    assert [n.id for n in found] == [acme_corp.id, widget.id] and acme.id not in [n.id for n in found]
+    assert counting.queries <= 2
+    assert GraphRepository(counting, clock).find_first_entities([]) == []
+    assert GraphRepository(counting, clock).find_first_entities([[]]) == []
 
 
 def test_same_name_different_type_is_distinct(repo: GraphRepository) -> None:
@@ -371,8 +406,8 @@ def test_public_shapes(repo: GraphRepository) -> None:
     assert "Acme Motors" in org.search_text
 
 
-def test_update_keeps_concurrent_edge_counts_and_clears_removed_fields(graph_table: Any, clock: FixedClock) -> None:
-    repo = GraphRepository(graph_table, clock)
+def test_update_keeps_concurrent_edge_counts_and_clears_removed_fields(cypher: Any, clock: FixedClock) -> None:
+    repo = GraphRepository(cypher, clock)
     a = repo.create(Node(id="", type=NodeType.SIGNAL, title="s", summary="has a summary", confidence=0.8), "u")
     b = repo.create(Node(id="", type=NodeType.FACT, title="f", evidence_url=URL), "u")
     stale = repo.get(a.id)
@@ -382,44 +417,85 @@ def test_update_keeps_concurrent_edge_counts_and_clears_removed_fields(graph_tab
     assert fresh.out_degree == 1 and fresh.summary == "" and fresh.confidence is None
 
 
-def test_delete_removes_every_edge_beyond_one_page(graph_table: Any, clock: FixedClock) -> None:
-    repo = GraphRepository(graph_table, clock)
-    hub, _ = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Hub"), "u")
-    facts = [repo.create(Node(id="", type=NodeType.FACT, title=f"f{i}", evidence_url=URL), "u") for i in range(5)]
-    for f in facts:
-        repo.link(f.id, EdgeType.ABOUT, hub.id, "u")
-    real = repo._table.query
-    pages: list[int] = []
-
-    def small_pages(**kwargs: Any) -> Any:  # force pagination with 2 items per page
-        res = real(**{**kwargs, "Limit": min(2, kwargs.get("Limit", 2))})
-        pages.append(len(res.get("Items", [])))
-        return res
-
-    repo._table.query = small_pages  # type: ignore[method-assign]
-    assert repo.delete(hub.id) == 5 and len(pages) >= 3
-    repo._table.query = real  # type: ignore[method-assign]
-    assert all(repo.get(f.id).out_degree == 0 for f in facts)
-
-
-def test_create_once_reports_a_node_id_collision(graph_table: Any, clock: FixedClock) -> None:
+def test_create_once_reports_a_node_id_collision(cypher: Any, clock: FixedClock, monkeypatch: Any) -> None:
     """r2 B2-077: the dedupe key is free but the node id is taken, so neither write lands; the caller
     gets a retryable 409 rather than a second node."""
-    repo = GraphRepository(graph_table, clock)
+    repo = GraphRepository(cypher, clock)
     draft = Node(id="", type=NodeType.FACT, title="F", evidence_url="https://a.example.com/x", module="scout")
     first, created = repo.create_once(draft, "module:scout", "key-one")
     assert created
     with pytest.raises(ConflictError, match="being created concurrently"):
         repo.create_once(replace(draft, id=first.id), "module:scout", "key-two")
-    # Any other DynamoDB error is raised as it is.
-    from botocore.exceptions import ClientError
-
-    def throttled(**kwargs: Any) -> Any:
-        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "TransactWriteItems")
-
-    repo._client.transact_write_items = throttled
-    with pytest.raises(ClientError):
+    # Any other graph error is raised as it is.
+    monkeypatch.setattr(repo, "_cypher", Faulty(cypher, "CREATE (:V:Dedupe"))
+    with pytest.raises(ServiceUnavailableError):
         repo.create_once(draft, "module:scout", "key-three")
+
+
+def test_create_once_makes_a_new_node_when_the_old_one_is_flagged_for_deletion(cypher: Any, clock: FixedClock) -> None:
+    """Code review 92b0ff4 #1: a create whose links failed was queued and flagged; its retry got the flagged
+    node back, and every link it asked for was refused."""
+    repo = GraphRepository(cypher, clock)
+    draft = Node(id="", type=NodeType.FACT, title="F", evidence_url="https://a.example.com/x", module="scout")
+    first, _ = repo.create_once(draft, "module:scout", "key-one")
+    repo.mark_deleting(first.id)
+    again, created = repo.create_once(draft, "module:scout", "key-one")
+    assert created and again.id != first.id
+    assert repo.create_once(draft, "module:scout", "key-one") == (repo.get(again.id), False)
+
+
+def test_neighborhood_drops_edges_and_nodes_outside_the_filters_even_if_the_read_returns_them(
+    cypher: Any, clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = GraphRepository(cypher, clock)
+    hub, _ = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Filter Hub"), "u")
+    unfiltered = [
+        Edge(hub.id, EdgeType.RELATED_TO, "organization/a"),  # an edge type not asked for
+        Edge(hub.id, EdgeType.COMPETES_WITH, "topic/b"),  # a node type not asked for
+    ]
+    monkeypatch.setattr(repo, "_edges_many", lambda frontier, *a, **k: {hub.id: unfiltered})
+    view = repo.neighborhood(hub.id, edge_types=[EdgeType.COMPETES_WITH], node_types=[NodeType.ORGANIZATION])
+    assert view.edges == [] and [n.id for n in view.nodes] == [hub.id]
+
+
+def test_create_once_without_retry_refuses_a_node_flagged_for_deletion(cypher: Any, clock: FixedClock) -> None:
+    repo = GraphRepository(cypher, clock)
+    draft = Node(id="", type=NodeType.FACT, title="G", evidence_url="https://a.example.com/y", module="scout")
+    first, _ = repo.create_once(draft, "module:scout", "key-two")
+    repo.mark_deleting(first.id)
+    with pytest.raises(ConflictError, match="created concurrently"):
+        repo.create_once(draft, "module:scout", "key-two", retry=False)
+
+
+def test_an_upsert_refuses_an_entity_being_deleted_and_follows_one_being_merged(cypher: Any, clock: FixedClock) -> None:
+    """Code review 4c23187 #2: the doomed entity came back, and every link the agent made to it failed."""
+    repo = GraphRepository(cypher, clock)
+    acme, _ = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Acme"), "u")
+    repo.mark_deleting(acme.id)
+    with pytest.raises(ConflictError, match="being deleted"):
+        repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Acme"), "u")
+    octank, _ = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Octank"), "u")
+    kept, _ = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Octank Group"), "u")
+    assert kept.id != octank.id
+    # Claimed, its names not moved yet: the merge can still roll back, so the upsert waits (code review 8265409 #3).
+    hold(cypher, octank.id, kept.id)
+    with pytest.raises(ConflictError, match="being merged"):
+        repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Octank"), "u")
+    # Past the names: the kept entity is the answer.
+    repo._names_moved = lambda dup, into: True  # type: ignore[method-assign]
+    found, created = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Octank"), "u")
+    assert found.id == kept.id and not created
+
+
+def test_an_upsert_frees_an_entity_whose_merge_lost_its_kept_entity(cypher: Any, clock: FixedClock) -> None:
+    """Code review 8265409 #1: the kept entity was gone, and every upsert of the name was refused for good."""
+    repo = GraphRepository(cypher, clock)
+    octank, _ = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Octank"), "u")
+    kept, _ = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Octank Group"), "u")
+    hold(cypher, octank.id, kept.id)
+    drop_node(cypher, kept.id)
+    found, _ = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Octank"), "u")
+    assert found.id == octank.id and not repo.is_deleting(octank.id)
 
 
 # ---- CR2-02: the list index is keyed on updated_at ---------------------------------------------
@@ -436,68 +512,6 @@ def test_cr2_02_the_list_index_follows_material_updates_only(repo: GraphReposito
     moved = repo.update(a.id, {"summary": "one two three", "confidence": 0.5}, 2, "u")
     assert moved.updated_at > b.updated_at
     assert [n.id for n in repo.recent(NodeType.TREND, after=b.updated_at).items] == [a.id]
-
-
-def test_cr2_02_rekey_moves_nodes_written_under_the_created_at_key(
-    repo: GraphRepository, graph_table: Any, clock: FixedClock
-) -> None:
-    nodes = [repo.create(Node(id="", type=NodeType.TREND, title=f"t{i}"), "u") for i in range(3)]
-    clock.advance(timedelta(seconds=5))
-    for n in nodes:  # as an r2 build wrote them: updated later, keyed on created_at
-        graph_table.update_item(
-            Key={"pk": f"N#{n.id}", "sk": "META"},
-            UpdateExpression="SET updated_at = :u, gsi1sk = :k",
-            ExpressionAttributeValues={":u": "2099-01-01T00:00:00Z", ":k": f"{n.created_at}#{n.id}"},
-        )
-    assert repo.recent(NodeType.TREND, after="2098-01-01T00:00:00Z").items == []
-    assert repo.rekey_list_index(page_size=2) == 3
-    after = repo.recent(NodeType.TREND, after="2098-01-01T00:00:00Z").items
-    assert {n.id for n in after} == {n.id for n in nodes}
-    assert repo.rekey_list_index() == 0  # idempotent
-
-
-def test_p3003_rekey_repairs_what_older_code_wrote_after_a_rollback(repo: GraphRepository, graph_table: Any) -> None:
-    """The re-key keeps no "done" marker: every seed looks at the stored keys. So a node that the
-    previous release wrote under the old key while an upgrade was rolled back (r3 P3-003) is
-    re-keyed by the next successful upgrade, not skipped because an earlier attempt ran."""
-    node = repo.create(Node(id="", type=NodeType.TREND, title="t"), "u")
-    assert repo.rekey_list_index() == 0
-    graph_table.update_item(  # the rolled-back code writes the created_at key again
-        Key={"pk": f"N#{node.id}", "sk": "META"},
-        UpdateExpression="SET updated_at = :u, gsi1sk = :k",
-        ExpressionAttributeValues={":u": "2099-01-01T00:00:00Z", ":k": f"{node.created_at}#{node.id}"},
-    )
-    assert repo.rekey_list_index() == 1
-    assert [n.id for n in repo.recent(NodeType.TREND, after="2098-01-01T00:00:00Z").items] == [node.id]
-
-
-def test_cr2_02_rekey_skips_a_node_written_meanwhile_and_raises_other_errors(
-    repo: GraphRepository, graph_table: Any
-) -> None:
-    from botocore.exceptions import ClientError
-
-    node = repo.create(Node(id="", type=NodeType.TREND, title="t"), "u")
-    graph_table.update_item(
-        Key={"pk": f"N#{node.id}", "sk": "META"},
-        UpdateExpression="SET gsi1sk = :k",
-        ExpressionAttributeValues={":k": "old"},
-    )
-
-    class Racing:
-        def __init__(self, code: str) -> None:
-            self.code = code
-            self.name = graph_table.name
-            self.meta = graph_table.meta
-
-        def scan(self, **kwargs: Any) -> Any:
-            return graph_table.scan(**kwargs)
-
-        def update_item(self, **kwargs: Any) -> Any:
-            raise ClientError({"Error": {"Code": self.code, "Message": "x"}}, "UpdateItem")
-
-    assert GraphRepository(Racing("ConditionalCheckFailedException")).rekey_list_index() == 0  # type: ignore[arg-type]
-    with pytest.raises(ClientError):
-        GraphRepository(Racing("ProvisionedThroughputExceededException")).rekey_list_index()  # type: ignore[arg-type]
 
 
 def test_hc118_another_spelling_reuses_the_entity(repo: GraphRepository) -> None:
@@ -533,8 +547,8 @@ def test_hc118_spellings_match_both_ways(repo: GraphRepository) -> None:
     assert created and created_some and some.id != awsome.id
 
 
-def test_hc118_a_name_key_left_without_its_node_is_skipped(repo: GraphRepository, graph_table: Any) -> None:
-    graph_table.put_item(Item={"pk": "K#product#strandsagents", "sk": "KEY", "node_id": "product/gone", "kind": "key"})
+def test_hc118_a_name_key_left_without_its_node_is_skipped(repo: GraphRepository, cypher: Any) -> None:
+    put_key(cypher, NodeType.PRODUCT, "Strands Agents", "product/gone")
     node, created = repo.upsert_entity(entity(NodeType.PRODUCT, "Strands Agents SDK"), "module:scout")
     assert created and node.title == "Strands Agents SDK"
 
@@ -631,12 +645,12 @@ def test_hc120_entity_hygiene_report(repo: GraphRepository) -> None:
     assert {n["id"] for n in out["orphans"]} == {b.id, lonely.id} and out["orphan_count"] == 2
 
 
-def test_r12_a_name_key_that_outlived_its_node_is_no_match(repo: Any) -> None:
-    from insights_radar.graph.model import Node
-
+def test_r12_a_name_key_that_outlived_its_node_is_no_match(repo: Any, cypher: Any) -> None:
     node, _ = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Ghost Co"), "u")
-    repo._table.delete_item(Key={"pk": f"N#{node.id}", "sk": "META"})
+    drop_node(cypher, node.id)
     assert repo.find_entity(NodeType.ORGANIZATION, "Ghost Co") is None
+    again, created = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Ghost Co"), "u")
+    assert created and again.id != node.id  # the stale key is taken back (code review r56)
 
 
 def test_r57_a_chained_merge_keeps_every_name_on_the_kept_entity(repo: GraphRepository) -> None:
@@ -662,21 +676,18 @@ def test_r57_a_merge_never_moves_a_third_entitys_key(repo: GraphRepository) -> N
     assert repo.find_entity(NodeType.ORGANIZATION, "Dup Co").id == kept.id  # type: ignore[union-attr]
 
 
-def test_r57_a_merge_surfaces_other_key_errors(repo: GraphRepository, monkeypatch: pytest.MonkeyPatch) -> None:
-    from botocore.exceptions import ClientError
-
+def test_r57_a_merge_surfaces_other_key_errors(
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     other = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Throttled Co"), "u")[0]
     target = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Target Co"), "u")[0]
-    real_put = repo._table.put_item
-
-    def put(**kw: Any) -> Any:
-        if kw.get("ConditionExpression"):
-            raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "x"}}, "PutItem")
-        return real_put(**kw)
-
-    monkeypatch.setattr(repo._table, "put_item", put)
-    with pytest.raises(ClientError):
+    monkeypatch.setattr(repo, "_cypher", Faulty(cypher, "SET k.node_id"))
+    with pytest.raises(ServiceUnavailableError):
         repo.merge_entity(other.id, target.id, "u", apply=True)
+    monkeypatch.undo()
+    assert not repo.is_deleting(other.id)  # its name had not moved: released
+    assert repo.merge_entity(other.id, target.id, "u", apply=True)["applied"]
+    assert repo.find_entity(NodeType.ORGANIZATION, "Throttled Co").id == target.id  # type: ignore[union-attr]
 
 
 def test_r58_an_alias_with_no_name_key_is_not_stored(repo: GraphRepository) -> None:
@@ -727,29 +738,6 @@ def test_r58_rekey_leaves_a_merge_redirect_alone(repo: GraphRepository) -> None:
     assert repo.find_entity(NodeType.ORGANIZATION, "Alpha Ltd").id == c.id  # type: ignore[union-attr]
 
 
-def test_r58_a_key_repointed_during_a_merge_is_left_alone(
-    repo: GraphRepository, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Between the batch read and the write another merge can repoint a key: the conditional write fails and the
-    # merge goes on.
-    from botocore.exceptions import ClientError
-
-    dup = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Racy Co"), "u")[0]
-    kept = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Calm Co"), "u")[0]
-    real_put = repo._table.put_item
-
-    def put(**kw: Any) -> Any:
-        if kw.get("ConditionExpression"):
-            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException", "Message": "x"}}, "PutItem")
-        return real_put(**kw)
-
-    monkeypatch.setattr(repo._table, "put_item", put)
-    repo.merge_entity(dup.id, kept.id, "u", apply=True)
-    monkeypatch.undo()
-    with pytest.raises(NotFoundError):
-        repo.get(dup.id)
-
-
 def test_r59_a_same_title_cross_type_merge_keeps_the_name_through_a_chain(
     repo: GraphRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -779,48 +767,122 @@ def test_r59_prune_can_keep_one_edge_type(repo: GraphRepository) -> None:
     assert {e.type for e in repo.edges(a.id)} == {EdgeType.PARTNERS_WITH}
 
 
-def test_r60_put_while_exists_writes_only_while_the_node_is_there(repo: GraphRepository) -> None:
+def test_r60_put_while_exists_writes_only_while_the_node_is_there(
+    cypher: Any, ops_table: Any, clock: FixedClock
+) -> None:
+    repo = _with_ddb(cypher, clock)
     node = repo.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Here Topic"), "u")[0]
     item = {"pk": "MARK#x", "sk": "Y", "v": 1}
-    repo.put_while_exists(node.id, repo._table.name, item)
-    assert repo._table.get_item(Key={"pk": "MARK#x", "sk": "Y"})["Item"]["v"] == 1
+    repo.put_while_exists(node.id, ops_table.name, item)
+    assert ops_table.get_item(Key={"pk": "MARK#x", "sk": "Y"})["Item"]["v"] == 1
     repo.delete(node.id)
     with pytest.raises(NotFoundError):
-        repo.put_while_exists(node.id, repo._table.name, {**item, "v": 2})
-    assert repo._table.get_item(Key={"pk": "MARK#x", "sk": "Y"})["Item"]["v"] == 1
+        repo.put_while_exists(node.id, ops_table.name, {**item, "v": 2})
+    assert ops_table.get_item(Key={"pk": "MARK#x", "sk": "Y"})["Item"]["v"] == 1
+    with pytest.raises(RuntimeError):
+        GraphRepository(cypher, clock).put_while_exists(node.id, ops_table.name, item)
 
 
-def test_r60_put_while_exists_surfaces_other_errors(repo: GraphRepository, monkeypatch: pytest.MonkeyPatch) -> None:
-    from botocore.exceptions import ClientError
-
-    def boom(**_: Any) -> None:
-        raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "x"}}, "TransactWriteItems")
-
-    monkeypatch.setattr(repo, "_transact", boom)
-    with pytest.raises(ClientError):
-        repo.put_while_exists("topic/x", repo._table.name, {"pk": "a", "sk": "b"})
+def test_r60_put_while_exists_surfaces_other_errors(
+    cypher: Any, ops_table: Any, clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _with_ddb(cypher, clock)
+    monkeypatch.setattr(repo, "_cypher", Faulty(cypher, "RETURN n.deleting AS deleting"))
+    with pytest.raises(ServiceUnavailableError):
+        repo.put_while_exists("topic/x", ops_table.name, {"pk": "a", "sk": "b"})
 
 
-def test_r61_a_node_being_deleted_takes_no_new_votes(repo: GraphRepository) -> None:
+def test_a_failed_second_check_removes_the_item_it_wrote(
+    cypher: Any, ops_table: Any, clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review 64c647c #4: if the re-check after the write fails, the vote (an email) must not stay.
+    repo = _with_ddb(cypher, clock)
+    node = repo.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Busy Topic"), "u")[0]
+    real = repo._flags
+    calls: list[str] = []
+
+    def flaky(node_id: str) -> Any:
+        calls.append(node_id)
+        if len(calls) == 2:
+            raise ServiceUnavailableError("graph busy")
+        return real(node_id)
+
+    monkeypatch.setattr(repo, "_flags", flaky)
+    with pytest.raises(ServiceUnavailableError):
+        repo.put_while_exists(node.id, ops_table.name, {"pk": "MARK#z", "sk": "W"})
+    assert "Item" not in ops_table.get_item(Key={"pk": "MARK#z", "sk": "W"})
+
+
+def test_a_failed_second_check_puts_back_the_vote_it_replaced(
+    cypher: Any, ops_table: Any, clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review 436ea04 #4: switching an up-vote to a down-vote while Neptune was busy lost the up-vote.
+    repo = _with_ddb(cypher, clock)
+    node = repo.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Voted Topic"), "u")[0]
+    repo.put_while_exists(node.id, ops_table.name, {"pk": "VOTE#v", "sk": "U", "value": "up"})
+    real = repo._flags
+    calls: list[str] = []
+
+    def flaky(node_id: str) -> Any:
+        calls.append(node_id)
+        if len(calls) == 2:
+            raise ServiceUnavailableError("graph busy")
+        return real(node_id)
+
+    monkeypatch.setattr(repo, "_flags", flaky)
+    with pytest.raises(ServiceUnavailableError):
+        repo.put_while_exists(node.id, ops_table.name, {"pk": "VOTE#v", "sk": "U", "value": "down"})
+    assert ops_table.get_item(Key={"pk": "VOTE#v", "sk": "U"})["Item"]["value"] == "up"
+
+
+@pytest.mark.parametrize("meanwhile", ["purged", "newer"])
+def test_a_failed_second_check_never_undoes_a_purge_or_a_newer_write(
+    cypher: Any, ops_table: Any, clock: FixedClock, monkeypatch: pytest.MonkeyPatch, meanwhile: str
+) -> None:
+    # Code review e91cf5d #1, #6: the restore brought back a vote the delete's purge had removed, and could
+    # overwrite a newer vote of the same user.
+    repo = _with_ddb(cypher, clock)
+    node = repo.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Raced Topic"), "u")[0]
+    key = {"pk": "VOTE#r", "sk": "U"}
+    repo.put_while_exists(node.id, ops_table.name, {**key, "value": "up"})
+    real = repo._flags
+    calls: list[str] = []
+
+    def flaky(node_id: str) -> Any:
+        calls.append(node_id)
+        if len(calls) == 2:
+            if meanwhile == "purged":
+                ops_table.delete_item(Key=key)
+            else:
+                ops_table.put_item(Item={**key, "value": "newest"})
+            raise ServiceUnavailableError("graph busy")
+        return real(node_id)
+
+    monkeypatch.setattr(repo, "_flags", flaky)
+    with pytest.raises(ServiceUnavailableError):
+        repo.put_while_exists(node.id, ops_table.name, {**key, "value": "down"})
+    left = ops_table.get_item(Key=key).get("Item")
+    assert left is None if meanwhile == "purged" else left["value"] == "newest"
+
+
+def test_r61_a_node_being_deleted_takes_no_new_votes(cypher: Any, ops_table: Any, clock: FixedClock) -> None:
     # Code review r61: a vote written between the purge and the delete outlived the node with its email.
+    repo = _with_ddb(cypher, clock)
     node = repo.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Going Topic"), "u")[0]
     repo.mark_deleting(node.id)
     with pytest.raises(NotFoundError):
-        repo.put_while_exists(node.id, repo._table.name, {"pk": "MARK#y", "sk": "Z"})
-    assert "Item" not in repo._table.get_item(Key={"pk": "MARK#y", "sk": "Z"})
+        repo.put_while_exists(node.id, ops_table.name, {"pk": "MARK#y", "sk": "Z"})
+    assert "Item" not in ops_table.get_item(Key={"pk": "MARK#y", "sk": "Z"})
     repo.delete(node.id)
     with pytest.raises(NotFoundError):
         repo.mark_deleting(node.id)
 
 
-def test_r61_mark_deleting_surfaces_other_errors(repo: GraphRepository, monkeypatch: pytest.MonkeyPatch) -> None:
-    from botocore.exceptions import ClientError
-
-    def boom(**_: Any) -> None:
-        raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "x"}}, "UpdateItem")
-
-    monkeypatch.setattr(repo._table, "update_item", boom)
-    with pytest.raises(ClientError):
+def test_r61_mark_deleting_surfaces_other_errors(
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(repo, "_cypher", Faulty(cypher, "SET n.deleting = true"))
+    with pytest.raises(ServiceUnavailableError):
         repo.mark_deleting("topic/x")
 
 
@@ -867,26 +929,6 @@ def test_r64_no_merge_with_an_entity_being_deleted(repo: GraphRepository) -> Non
     assert not repo.is_deleting(dup.id) and not repo.is_deleting("topic/gone")
 
 
-def test_r64_a_kept_entity_flagged_mid_merge_stops_it(repo: GraphRepository, monkeypatch: pytest.MonkeyPatch) -> None:
-    dup = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Dup Three"), "u")[0]
-    into = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Into Three"), "u")[0]
-    other = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Other Three"), "u")[0]
-    repo.link(dup.id, EdgeType.PARTNERS_WITH, other.id, "u")
-    real_link = repo.link
-
-    def link(*args: Any, **kw: Any) -> Any:
-        repo.mark_deleting(into.id)  # flagged between the check and the first move
-        return real_link(*args, **kw)
-
-    monkeypatch.setattr(repo, "link", link)
-    with pytest.raises(ConflictError):
-        repo.merge_entity(dup.id, into.id, "u", apply=True)
-    monkeypatch.undo()
-    assert repo.get(dup.id).id == dup.id  # not deleted
-    assert [e.target for e in repo.edges(dup.id)] == [other.id]
-    assert not repo.is_deleting(dup.id)  # released, so it can be merged elsewhere (code review r65)
-
-
 def _three(repo: GraphRepository, tag: str) -> tuple[Node, Node, Node]:
     dup = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title=f"Dup {tag}"), "u")[0]
     into = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title=f"Into {tag}"), "u")[0]
@@ -895,40 +937,24 @@ def _three(repo: GraphRepository, tag: str) -> tuple[Node, Node, Node]:
     return dup, into, other
 
 
-def test_r65_two_merges_of_one_duplicate_cannot_both_start(repo: GraphRepository) -> None:
+def test_r65_two_merges_of_one_duplicate_cannot_both_start(repo: GraphRepository, cypher: Any) -> None:
     # Code review r65: the check and the flag were separate steps, so two merges of one duplicate both applied.
     dup, into, other = _three(repo, "Race")
-    repo._claim_merge(dup.id, other.id)  # a first merge holds the duplicate
-    with pytest.raises(ConflictError):
-        repo._claim_merge(dup.id, into.id)
+    hold(cypher, dup.id, other.id)  # a first merge holds the duplicate
+    with pytest.raises(ConflictError) as raised:
+        repo.merge_entity(dup.id, into.id, "u", apply=True)
+    assert raised.value.details == {"into": other.id}
     assert [e.target for e in repo.edges(dup.id)] == [other.id]
 
 
-def test_r65_opposite_merges_leave_the_kept_entity_free(repo: GraphRepository) -> None:
+def test_r65_opposite_merges_leave_the_kept_entity_free(repo: GraphRepository, cypher: Any) -> None:
     dup, into, _ = _three(repo, "Swap")
-    repo._claim_merge(dup.id, into.id)  # A into B holds A
+    hold(cypher, dup.id, into.id)  # A into B holds A
     with pytest.raises(ConflictError):
-        repo._claim_merge(into.id, dup.id)  # B into A: A is flagged, so B is never flagged
+        repo.merge_entity(into.id, dup.id, "u", apply=True)  # B into A: B waits for A's merge
     assert not repo.is_deleting(into.id)
-    with pytest.raises(ConflictError):
-        repo._claim_merge(dup.id, "organization/gone")
-
-
-def test_r65_a_stopped_merge_releases_the_duplicate(repo: GraphRepository, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Code review r65: a merge that stopped after the flag could never be run again.
-    dup, into, other = _three(repo, "Retry")
-
-    def boom(*_: Any, **__: Any) -> Any:
-        raise ConflictError("edited meanwhile")
-
-    monkeypatch.setattr(repo, "_merge_into", boom)
-    with pytest.raises(ConflictError):
-        repo.merge_entity(dup.id, into.id, "u", apply=True)
-    monkeypatch.undo()
-    assert not repo.is_deleting(dup.id)
-    report = repo.merge_entity(dup.id, into.id, "u", apply=True)
-    assert report["applied"] and report["moved"] == 1
-    assert [e.target for e in repo.edges(into.id)] == [other.id]
+    with pytest.raises(NotFoundError):
+        repo.merge_entity(dup.id, "organization/gone", "u", apply=True)
 
 
 def test_r66_a_delete_mid_merge_is_refused(repo: GraphRepository, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -957,66 +983,42 @@ def test_r66_a_delete_mid_merge_is_refused(repo: GraphRepository, monkeypatch: p
         repo.mark_deleting("organization/gone")
 
 
-def test_r66_chained_merges_cannot_overlap(repo: GraphRepository) -> None:
+def test_r66_chained_merges_cannot_overlap(repo: GraphRepository, cypher: Any) -> None:
     # Code review r66: X into A while A into B lost X's names.
     x, a, _ = _three(repo, "Chain")
     b = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Chain B"), "u")[0]
-    repo._claim_merge(x.id, a.id)  # X into A holds A as its target
-    with pytest.raises(ConflictError):
-        repo._claim_merge(a.id, b.id)  # A cannot be claimed as a duplicate meanwhile
-    with pytest.raises(ConflictError):
-        repo._claim_merge(b.id, a.id)  # nor be another merge's target
+    hold(cypher, x.id, a.id)  # X into A holds A as its target
+    with pytest.raises(ConflictError) as raised:
+        repo.merge_entity(a.id, b.id, "u", apply=True)  # A cannot be merged away meanwhile
+    assert raised.value.details == {"from": [x.id]}
     assert not repo.is_deleting(a.id) and not repo.is_deleting(b.id)
+    assert repo.merge_entity(x.id, a.id, "u", apply=True)["applied"]  # finished, A is free
+    assert repo.merge_entity(a.id, b.id, "u", apply=True)["applied"]
+    assert repo.find_entity(NodeType.ORGANIZATION, x.title).id == b.id  # type: ignore[union-attr]
 
 
-def test_r66_a_link_to_an_entity_mid_merge_stops_instead_of_dropping(
-    repo: GraphRepository, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_r66_a_link_to_an_entity_mid_merge_stops_instead_of_dropping(repo: GraphRepository, cypher: Any) -> None:
     # Code review r66: an edge to an entity held by another merge was dropped as "being deleted".
     dup, into, other = _three(repo, "Held")
     elsewhere = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Held Elsewhere"), "u")[0]
-    real_claim = repo._claim_merge
-
-    def claim(duplicate_id: str, into_id: str) -> str:
-        token = real_claim(duplicate_id, into_id)
-        real_claim(other.id, elsewhere.id)  # the other end of the edge is claimed by a second merge
-        return token
-
-    monkeypatch.setattr(repo, "_claim_merge", claim)
-    with pytest.raises(ConflictError):
+    hold(cypher, other.id, elsewhere.id)  # the other end of the edge is held by a second merge
+    with pytest.raises(ConflictError) as raised:
         repo.merge_entity(dup.id, into.id, "u", apply=True)
-    monkeypatch.undo()
+    assert raised.value.details == {"entity": other.id, "into": elsewhere.id}  # names the merge to finish (r71)
     assert [e.target for e in repo.edges(dup.id)] == [other.id]  # kept, not dropped
-    assert not repo.is_deleting(dup.id) and repo.mark_deleting(into.id) is None  # both released
-
-
-def test_r66_a_dead_merge_lock_lapses(repo: GraphRepository, clock: FixedClock) -> None:
-    dup, into, other = _three(repo, "Lapse")
-    repo._claim_merge(dup.id, into.id)  # a merge that died: nothing releases it
-    with pytest.raises(ConflictError):
-        repo.merge_entity(dup.id, into.id, "u", apply=True)
-    clock.advance(timedelta(seconds=MERGE_LOCK_SECONDS + 1))
-    report = repo.merge_entity(dup.id, into.id, "u", apply=True)  # run again: it finishes
-    assert report["applied"] and [e.target for e in repo.edges(into.id)] == [other.id]
+    assert not repo.is_deleting(dup.id) and repo.mark_deleting(into.id) is None  # both free
 
 
 def test_r66_a_merge_stopped_after_its_names_moved_keeps_the_duplicate_locked(
-    repo: GraphRepository, monkeypatch: pytest.MonkeyPatch
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Code review r66: released after its name pointed at the kept entity, the duplicate took writes again.
-    dup, into, _ = _three(repo, "Late")
-
-    def throttled(node_id: str) -> int:
-        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "BatchWriteItem")
-
-    monkeypatch.setattr(repo, "delete", throttled)
-    with pytest.raises(ClientError):
-        repo.merge_entity(dup.id, into.id, "u", apply=True)
-    monkeypatch.undo()
+    dup, into, _ = _stuck(repo, cypher, monkeypatch, "Late")
     assert repo.is_deleting(dup.id)  # still locked, for the rerun that finishes it
     with pytest.raises(ConflictError) as raised:  # the kept entity waits for it too (code review r69)
         repo.mark_deleting(into.id)
     assert raised.value.details == {"from": [dup.id]}
+    assert repo.find_entity(NodeType.ORGANIZATION, dup.title).id == into.id  # type: ignore[union-attr]
 
 
 def test_r66_a_hidden_duplicate_makes_the_kept_entity_private(repo: GraphRepository) -> None:
@@ -1026,351 +1028,677 @@ def test_r66_a_hidden_duplicate_makes_the_kept_entity_private(repo: GraphReposit
     assert repo.get(into.id).private
 
 
-def test_r66_only_a_merges_own_locks_are_released(repo: GraphRepository) -> None:
-    dup, into, _ = _three(repo, "Release")
-    token = repo._claim_merge(dup.id, into.id)
-    repo._release_merge(dup.id, into.id, "not-the-token")  # locks that are not this merge's stay
-    assert repo.is_deleting(dup.id)
-    with pytest.raises(ConflictError):
-        repo.mark_deleting(into.id)
-    repo._release_merge(dup.id, into.id, token)
-    assert not repo.is_deleting(dup.id)
-    repo.mark_deleting(into.id)
-
-
-def test_r65_a_throttled_claim_is_not_a_conflict(repo: GraphRepository, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_r65_a_throttled_claim_is_not_a_conflict(
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     dup, into, _ = _three(repo, "Throttled")
-
-    from botocore.exceptions import ClientError
-
-    def throttled(**_: Any) -> None:
-        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "TransactWriteItems")
-
-    monkeypatch.setattr(repo, "_transact", throttled)
-    with pytest.raises(ClientError):
+    monkeypatch.setattr(repo, "_cypher", Faulty(cypher, "SET d.merge_into"))
+    with pytest.raises(ServiceUnavailableError):
         repo.merge_entity(dup.id, into.id, "u", apply=True)
     monkeypatch.undo()
     assert not repo.is_deleting(dup.id)
-
-
-def test_r67_a_dead_merge_does_not_block_merges_of_its_neighbours(repo: GraphRepository, clock: FixedClock) -> None:
-    # Code review r67: a lapsed merge claim on a linked entity made every later merge a 409, for good.
-    x, y, _ = _three(repo, "Neighbour")
-    dead = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Neighbour Dead"), "u")[0]
-    kept = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Neighbour Kept"), "u")[0]
-    repo.link(x.id, EdgeType.PARTNERS_WITH, dead.id, "u")
-    repo._claim_merge(dead.id, kept.id)  # a merge of the neighbour that died
-    with pytest.raises(ConflictError):
-        repo.merge_entity(x.id, y.id, "u", apply=True)  # still live: wait for it
-    clock.advance(timedelta(seconds=MERGE_LOCK_SECONDS + 1))
-    report = repo.merge_entity(x.id, y.id, "u", apply=True)  # lapsed: the edge goes with the dying neighbour
-    assert report["applied"] and [d["to"] for d in report["dropped"]] == [dead.id]
 
 
 def test_r67_a_rerun_never_releases_a_duplicate_whose_names_moved(
-    repo: GraphRepository, clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Code review r67: a rerun that stopped early cleared the lock of a duplicate an earlier run had redirected.
-    dup, into, _ = _three(repo, "Rerun")
-
-    def throttled(node_id: str) -> int:
-        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "BatchWriteItem")
-
-    monkeypatch.setattr(repo, "delete", throttled)
-    with pytest.raises(ClientError):
-        repo.merge_entity(dup.id, into.id, "u", apply=True)
-    monkeypatch.undo()
-    clock.advance(timedelta(seconds=MERGE_LOCK_SECONDS + 1))
+    dup, into, _ = _stuck(repo, cypher, monkeypatch, "Rerun")
 
     def conflict(*_: Any, **__: Any) -> Any:
         raise ConflictError("edited meanwhile")
 
-    monkeypatch.setattr(repo, "_merge_into", conflict)
+    monkeypatch.setattr(repo, "_merge_plan", conflict)  # the rerun stops at its very first step
     with pytest.raises(ConflictError):
         repo.merge_entity(dup.id, into.id, "u", apply=True)
     monkeypatch.undo()
     assert repo.is_deleting(dup.id)  # still locked
-    clock.advance(timedelta(seconds=MERGE_LOCK_SECONDS + 1))
     assert repo.merge_entity(dup.id, into.id, "u", apply=True)["applied"]  # a later rerun finishes it
     with pytest.raises(NotFoundError):
         repo.get(dup.id)
 
 
-def test_r67_a_lapsed_lock_does_not_stop_orphan_cleanup(repo: GraphRepository, clock: FixedClock) -> None:
-    dup = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Orphan Dup"), "u")[0]
-    kept = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Orphan Kept"), "u")[0]
-    repo._claim_merge(dup.id, kept.id)  # a merge into an unlinked entity that died
-    assert not repo.delete_if_unlinked(repo.get(kept.id))
-    clock.advance(timedelta(seconds=MERGE_LOCK_SECONDS + 1))
-    assert repo.delete_if_unlinked(repo.get(kept.id))
-
-
-def _stuck(repo: GraphRepository, monkeypatch: pytest.MonkeyPatch, tag: str) -> tuple[Node, Node, Node]:
+def _stuck(repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch, tag: str) -> tuple[Node, Node, Node]:
     """A merge whose names moved and then died at the final delete."""
     dup, into, other = _three(repo, tag)
-
-    def throttled(node_id: str) -> int:
-        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "BatchWriteItem")
-
-    monkeypatch.setattr(repo, "delete", throttled)
-    with pytest.raises(ClientError):
-        repo.merge_entity(dup.id, into.id, "u", apply=True)
-    monkeypatch.undo()
+    _stop_at_delete(repo, cypher, monkeypatch, dup, into)
     return dup, into, other
 
 
 def test_r68_the_dry_run_plans_the_rerun_of_a_dead_merge(
-    repo: GraphRepository, clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Code review r68: the UI's dry run refused a duplicate left by a dead merge, so it could never be finished.
-    dup, into, _ = _stuck(repo, monkeypatch, "DryRun")
-    # The failed run let go of its time (code review r69): the dry run, and the rerun, work at once.
+    dup, into, _ = _stuck(repo, cypher, monkeypatch, "DryRun")
     assert not repo.merge_entity(dup.id, into.id, "u")["applied"]
     assert repo.merge_entity(dup.id, into.id, "u", apply=True)["applied"]
     repo.mark_deleting(into.id)  # finished: the kept entity no longer waits for anything
 
 
 def test_r68_a_half_merged_duplicate_finishes_only_into_its_own_target(
-    repo: GraphRepository, clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Code review r68: a rerun could merge a duplicate whose names had moved into a different entity.
-    dup, into, _ = _stuck(repo, monkeypatch, "Target")
+    dup, into, _ = _stuck(repo, cypher, monkeypatch, "Target")
     other_kept = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Target Elsewhere"), "u")[0]
-    clock.advance(timedelta(seconds=MERGE_LOCK_SECONDS + 1))
     with pytest.raises(ConflictError):
         repo.merge_entity(dup.id, other_kept.id, "u")
     with pytest.raises(ConflictError):
-        repo._claim_merge(dup.id, other_kept.id)
+        repo.merge_entity(dup.id, other_kept.id, "u", apply=True)
     assert repo.merge_entity(dup.id, into.id, "u", apply=True)["applied"]
 
 
 def test_r68_a_half_merged_duplicate_cannot_be_deleted(
-    repo: GraphRepository, clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Code review r68: a delete after the lapse left its alias keys pointing at a deleted entity.
-    dup, into, _ = _stuck(repo, monkeypatch, "NoDelete")
-    clock.advance(timedelta(seconds=MERGE_LOCK_SECONDS + 1))
+    # Code review r68: a delete left its alias keys pointing at a deleted entity.
+    dup, into, _ = _stuck(repo, cypher, monkeypatch, "NoDelete")
     with pytest.raises(ConflictError) as raised:
         repo.mark_deleting(dup.id)
     assert raised.value.details == {"into": into.id}
     assert not repo.delete_if_unlinked(repo.get(dup.id))
 
 
-def test_r68_a_lost_claim_before_the_names_move_is_a_conflict(
-    repo: GraphRepository, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dup, into, _ = _three(repo, "Lost")
-    repo._claim_merge(dup.id, into.id)
-    with pytest.raises(ConflictError):
-        repo._mark_names_moved(dup.id, into.id, "not-the-token")
-
-    def throttled(**_: Any) -> Any:
-        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "TransactWriteItems")
-
-    monkeypatch.setattr(repo, "_transact", throttled)
-    with pytest.raises(ClientError):  # anything else is raised as it is
-        repo._mark_names_moved(dup.id, into.id, "x")
-
-
 def test_r69_a_kept_entity_waiting_on_a_half_merged_duplicate_stays(
-    repo: GraphRepository, clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Code review r69: deleting or merging away the kept entity stranded the duplicate for good.
-    dup, into, _ = _stuck(repo, monkeypatch, "Waits")
+    dup, into, _ = _stuck(repo, cypher, monkeypatch, "Waits")
     elsewhere = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Waits Elsewhere"), "u")[0]
-    clock.advance(timedelta(seconds=MERGE_LOCK_SECONDS + 1))
     with pytest.raises(ConflictError):
         repo.mark_deleting(into.id)
     assert not repo.delete_if_unlinked(repo.get(into.id))
     with pytest.raises(ConflictError) as planned:
         repo.merge_entity(into.id, elsewhere.id, "u")  # nor be planned
     with pytest.raises(ConflictError) as claimed:
-        repo._claim_merge(into.id, elsewhere.id)  # nor merged away
+        repo.merge_entity(into.id, elsewhere.id, "u", apply=True)  # nor merged away
     # Both name the merge to rerun (code review r72).
     assert planned.value.details == claimed.value.details == {"from": [dup.id]}
     assert repo.merge_entity(dup.id, into.id, "u", apply=True)["applied"]
     repo.mark_deleting(into.id)
 
 
-def test_r69_a_failed_rerun_does_not_relock_the_duplicate(
+def test_r70_a_waiting_duplicate_that_is_gone_does_not_lock_the_kept_entity(
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review r70: a delete that removed the duplicate left it listed on the kept entity for good.
+    dup, into, _ = _stuck(repo, cypher, monkeypatch, "Gone")
+    repo.delete(dup.id)  # the duplicate's own delete got further than it reported
+    elsewhere = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Gone Elsewhere"), "u")[0]
+    assert not repo.merge_entity(into.id, elsewhere.id, "u")["applied"]
+    assert repo.find_entity(NodeType.ORGANIZATION, dup.title).id == into.id  # type: ignore[union-attr]
+    repo.mark_deleting(into.id)
+
+
+def test_r71_the_dry_run_writes_nothing(repo: GraphRepository, cypher: Any) -> None:
+    dup, into, _ = _three(repo, "ReadOnly")
+    hold(cypher, dup.id, into.id)
+    cypher.queries.clear()
+    assert not repo.merge_entity(dup.id, into.id, "u")["applied"]
+    writes = [q for q in cypher.queries if any(w in q for w in ("CREATE", "SET ", "DELETE", "REMOVE", "MERGE"))]
+    assert writes == [] and repo.is_deleting(dup.id)
+
+
+def test_r72_two_half_merged_duplicates_linked_to_each_other_both_finish(
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review r72: each rerun refused the edge to the other, so neither could ever finish.
+    one, kept, _ = _three(repo, "Mutual")
+    two = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Mutual Two"), "u")[0]
+    repo.link(one.id, EdgeType.PARTNERS_WITH, two.id, "u")
+    for node in (one, two):
+        _stop_at_delete(repo, cypher, monkeypatch, node, kept)
+    for node in (one, two):
+        assert repo.merge_entity(node.id, kept.id, "u", apply=True)["applied"]
+    repo.mark_deleting(kept.id)  # nothing waits on it any more
+    assert all(e.source != e.target for e in repo.edges(kept.id))
+
+
+def test_delete_removes_every_edge(cypher: Any, clock: FixedClock) -> None:
+    repo = GraphRepository(cypher, clock)
+    hub, _ = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Hub"), "u")
+    facts = [repo.create(Node(id="", type=NodeType.FACT, title=f"f{i}", evidence_url=URL), "u") for i in range(5)]
+    for f in facts:
+        repo.link(f.id, EdgeType.ABOUT, hub.id, "u")
+    assert repo.delete(hub.id) == 5
+    assert all(repo.get(f.id).out_degree == 0 for f in facts)
+    assert repo.find_entity(NodeType.ORGANIZATION, "Hub") is None
+
+
+def test_dynamodb_era_migrations_are_no_ops(repo: GraphRepository) -> None:
+    """The list index and name keys of the adjacency-list table do not exist on the graph: an older seed's
+    ledger entry finishes at once, and says it is done."""
+    repo.create(Node(id="", type=NodeType.TREND, title="t"), "u")
+    pages: list[Any] = []
+    assert repo.rekey_list_index(on_page=pages.append) == 0
+    assert repo.rekey_names(on_page=pages.append) == (0, 0)
+    assert repo.index_created(on_page=pages.append) == 0
+    assert repo.rekey_list_index() == 0 and pages == [None, None, None]
+
+
+def test_r60_put_while_exists_removes_an_item_written_as_the_delete_began(
+    cypher: Any, ops_table: Any, clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _with_ddb(cypher, clock)
+    node = repo.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Racing Topic"), "u")[0]
+    real = ops_table.put_item
+    table = repo._ddb.Table(ops_table.name)
+
+    def put_then_flag(**kw: Any) -> Any:  # the delete flags the node between the write and the second check
+        out = real(**kw)
+        repo.mark_deleting(node.id)
+        return out
+
+    monkeypatch.setattr(repo._ddb, "Table", lambda name: table)
+    monkeypatch.setattr(table, "put_item", put_then_flag)
+    with pytest.raises(NotFoundError):
+        repo.put_while_exists(node.id, ops_table.name, {"pk": "MARK#r", "sk": "S"})
+    assert "Item" not in ops_table.get_item(Key={"pk": "MARK#r", "sk": "S"})
+
+
+def test_r64_a_kept_entity_deleted_mid_merge_releases_the_duplicate(
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A kept entity cannot be flagged while a merge holds it (r66), but it can vanish under one. The merge
+    # stops, and the duplicate is free again rather than locked for good.
+    dup = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Dup Three"), "u")[0]
+    into = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Into Three"), "u")[0]
+    other = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Other Three"), "u")[0]
+    repo.link(dup.id, EdgeType.PARTNERS_WITH, other.id, "u")
+    real_link = repo.link
+
+    def link(*args: Any, **kw: Any) -> Any:
+        drop_node(cypher, into.id)  # gone between the claim and the first move
+        return real_link(*args, **kw)
+
+    monkeypatch.setattr(repo, "link", link)
+    with pytest.raises(NotFoundError):
+        repo.merge_entity(dup.id, into.id, "u", apply=True)
+    monkeypatch.undo()
+    assert repo.get(dup.id).id == dup.id  # not deleted
+    assert [e.target for e in repo.edges(dup.id)] == [other.id]
+    assert not repo.is_deleting(dup.id)  # released, so it can be merged elsewhere (code review r65)
+
+
+def test_r64_a_claim_whose_kept_entity_is_gone_is_released(repo: GraphRepository, cypher: Any) -> None:
+    dup, into, other = _three(repo, "Orphaned")
+    hold(cypher, dup.id, into.id)
+    drop_node(cypher, into.id)
+    assert repo.merge_entity(dup.id, other.id, "u")["applied"] is False  # planned elsewhere, released
+    assert not repo.is_deleting(dup.id)
+    hold(cypher, dup.id, "organization/gone")
+    repo.mark_deleting(dup.id)  # a delete takes it too
+    assert repo.is_deleting(dup.id)
+
+
+def test_r65_the_claim_is_one_query_that_checks_both_ends(
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Flagged between the checks and the claim: the claim itself refuses.
+    dup, into, _ = _three(repo, "Atomic")
+    real = repo._held_by
+
+    def held_by(node_id: str) -> list[str]:
+        out = real(node_id)
+        set_flags(cypher, into.id, deleting=True)
+        return out
+
+    monkeypatch.setattr(repo, "_held_by", held_by)
+    with pytest.raises(ConflictError):
+        repo.merge_entity(dup.id, into.id, "u", apply=True)
+    monkeypatch.undo()
+    assert not repo.is_deleting(dup.id)
+
+
+def test_r65_a_stopped_merge_is_finished_by_running_it_again(
     repo: GraphRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Code review r65: a merge that stopped after the flag could never be run again.
+    dup, into, other = _three(repo, "Retry")
+
+    def boom(*_: Any, **__: Any) -> Any:
+        # a write that fails part way (a conflict is now read again: code review 204a46b #1)
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(repo, "_merge_into", boom)
+    with pytest.raises(RuntimeError):
+        repo.merge_entity(dup.id, into.id, "u", apply=True)
+    monkeypatch.undo()
+    assert not repo.is_deleting(dup.id)  # its name had not moved: free again
+    report = repo.merge_entity(dup.id, into.id, "u", apply=True)
+    assert report["applied"] and report["moved"] == 1
+    assert [e.target for e in repo.edges(into.id)] == [other.id]
+
+
+def test_r66_a_dead_merge_is_finished_by_running_it_again(repo: GraphRepository, cypher: Any) -> None:
+    dup, into, other = _three(repo, "Lapse")
+    hold(cypher, dup.id, into.id)  # a merge that died: nothing releases it
+    report = repo.merge_entity(dup.id, into.id, "u", apply=True)  # run again: it finishes
+    assert report["applied"] and [e.target for e in repo.edges(into.id)] == [other.id]
+
+
+def _stop_at_delete(repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch, dup: Node, into: Node) -> None:
+    monkeypatch.setattr(repo, "_cypher", Faulty(cypher, "DETACH DELETE n CREATE (:V:GraphChange"))
+    with pytest.raises(ServiceUnavailableError):
+        repo.merge_entity(dup.id, into.id, "u", apply=True)
+    monkeypatch.undo()
+
+
+def test_r67_a_dead_merge_of_a_neighbour_names_itself(repo: GraphRepository, cypher: Any) -> None:
+    # Code review r67: a dead merge claim on a linked entity made every later merge a 409 that named nothing.
+    x, y, _ = _three(repo, "Neighbour")
+    dead = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Neighbour Dead"), "u")[0]
+    kept = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Neighbour Kept"), "u")[0]
+    repo.link(x.id, EdgeType.PARTNERS_WITH, dead.id, "u")
+    hold(cypher, dead.id, kept.id)  # a merge of the neighbour that died
+    with pytest.raises(ConflictError) as raised:
+        repo.merge_entity(x.id, y.id, "u", apply=True)
+    assert raised.value.details == {"entity": dead.id, "into": kept.id}
+    assert repo.merge_entity(dead.id, kept.id, "u", apply=True)["applied"]  # finish it, then the other runs
+    assert repo.merge_entity(x.id, y.id, "u", apply=True)["applied"]
+    assert kept.id in {e.target for e in repo.edges(y.id)}
+
+
+def test_r67_a_dead_merge_holds_back_orphan_cleanup_until_finished(repo: GraphRepository, cypher: Any) -> None:
+    dup = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Orphan Dup"), "u")[0]
+    kept = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Orphan Kept"), "u")[0]
+    hold(cypher, dup.id, kept.id)  # a merge into an unlinked entity that died
+    assert not repo.delete_if_unlinked(repo.get(kept.id))
+    assert not repo.delete_if_unlinked(repo.get(dup.id))
+    repo.merge_entity(dup.id, kept.id, "u", apply=True)
+    assert repo.delete_if_unlinked(repo.get(kept.id))
+
+
+def test_r69_a_failed_rerun_can_be_run_again_at_once(
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Code review r69: each failed rerun locked the duplicate for another 15 minutes.
-    dup, into, _ = _stuck(repo, monkeypatch, "Relock")
+    dup, into, _ = _stuck(repo, cypher, monkeypatch, "Relock")
 
     def conflict(*_: Any, **__: Any) -> Any:
-        raise ConflictError("edited meanwhile")
+        # a write that fails part way (a conflict is now read again: code review 204a46b #1)
+        raise RuntimeError("write failed")
 
     monkeypatch.setattr(repo, "_merge_into", conflict)
-    with pytest.raises(ConflictError):
+    with pytest.raises(RuntimeError):
         repo.merge_entity(dup.id, into.id, "u", apply=True)
     monkeypatch.undo()
     assert repo.is_deleting(dup.id)
     assert repo.merge_entity(dup.id, into.id, "u", apply=True)["applied"]  # straight away
 
 
-def test_r70_a_waiting_duplicate_that_is_gone_does_not_lock_the_kept_entity(
-    repo: GraphRepository, monkeypatch: pytest.MonkeyPatch
+def test_r70_an_edge_to_a_half_merged_entity_names_the_merge_to_finish(
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Code review r70: a delete that failed after removing the duplicate left it listed on the kept entity for good.
-    dup, into, _ = _stuck(repo, monkeypatch, "Gone")
-    repo.delete(dup.id)  # the duplicate's own delete got further than it reported
-    elsewhere = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Gone Elsewhere"), "u")[0]
-    assert not repo.merge_entity(into.id, elsewhere.id, "u")["applied"]  # the dry run prunes it
-    repo._table.update_item(  # listed again, for each of the other steps
-        Key={"pk": f"N#{into.id}", "sk": "META"},
-        UpdateExpression="ADD merge_pending :d",
-        ExpressionAttributeValues={":d": {dup.id}},
-    )
-    repo._claim_merge(into.id, elsewhere.id)  # pruned, then claimed
-    for node in (into, elsewhere):
-        repo._table.update_item(
-            Key={"pk": f"N#{node.id}", "sk": "META"},
-            UpdateExpression="REMOVE deleting, merge_claim, merge_target, merge_at ADD merge_pending :d",
-            ExpressionAttributeValues={":d": {dup.id}},
-        )
-    assert repo.delete_if_unlinked(repo.get(elsewhere.id))  # pruned, then deleted
-    repo.mark_deleting(into.id)  # pruned, then flagged
-
-
-def test_r70_a_finished_merge_forgets_the_duplicate_even_without_its_lock(repo: GraphRepository) -> None:
-    dup, into, _ = _three(repo, "Forget")
-    repo._table.update_item(
-        Key={"pk": f"N#{into.id}", "sk": "META"},
-        UpdateExpression="ADD merge_pending :d",
-        ExpressionAttributeValues={":d": {dup.id}},
-    )
-    repo._finish_merge(dup.id, into.id, "a-lost-token")
-    assert "merge_pending" not in (repo._meta_flags(into.id) or {})
-
-
-def test_r70_an_edge_to_a_half_merged_duplicate_stops_the_merge(
-    repo: GraphRepository, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Code review r70: once its lock time was gone, another merge dropped edges to it as "being deleted".
+    # Code review r70, r71: another merge must neither drop an edge to a half-merged entity as "being deleted" nor
+    # stop with a 409 that names nothing to rerun.
     waiting, waiting_into, _ = _three(repo, "Waiting")
     dup = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Waiting Dup"), "u")[0]
     kept = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Waiting Kept"), "u")[0]
-    repo.link(dup.id, EdgeType.PARTNERS_WITH, waiting.id, "u")
-
-    def throttled(node_id: str) -> int:
-        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "BatchWriteItem")
-
-    monkeypatch.setattr(repo, "delete", throttled)
-    with pytest.raises(ClientError):
-        repo.merge_entity(waiting.id, waiting_into.id, "u", apply=True)  # names moved, then stopped
-    monkeypatch.undo()
-    # Code review r71: the edge goes where the half-merged entity's own merge would take it, rather than a 409.
-    # Its own merge already copied the edge to its kept entity, so the redirect and that copy make one edge between
-    # them, counted once (code review r73, r74).
-    assert repo.merge_entity(dup.id, kept.id, "u")["redirected"] == []  # the dry run has the key too
+    repo.link(waiting.id, EdgeType.PARTNERS_WITH, dup.id, "u")  # an edge into the duplicate
+    _stop_at_delete(repo, cypher, monkeypatch, waiting, waiting_into)
+    with pytest.raises(ConflictError) as raised:
+        repo.merge_entity(dup.id, kept.id, "u", apply=True)
+    assert raised.value.details == {"entity": waiting.id, "into": waiting_into.id}
+    assert not repo.is_deleting(dup.id)
+    assert repo.merge_entity(waiting.id, waiting_into.id, "u", apply=True)["applied"]
     report = repo.merge_entity(dup.id, kept.id, "u", apply=True)
-    assert report["applied"] and not report["dropped"]  # the redirect or the plain move makes the edge, once
+    assert report["applied"] and not report["dropped"]
     assert report["edges"] == report["moved"] + len(report["dropped"]) + len(report["redirected"])  # r74
-    assert waiting_into.id in {e.target for e in repo.edges(kept.id)}
+    assert waiting_into.id in {e.source for e in repo.edges(kept.id)}
 
 
-def test_r73_a_redirect_that_makes_an_edge_is_listed(repo: GraphRepository, monkeypatch: pytest.MonkeyPatch) -> None:
-    waiting, waiting_into, _ = _three(repo, "Listed")
-    dup = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Listed Dup"), "u")[0]
-    kept = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Listed Kept"), "u")[0]
-    repo.link(dup.id, EdgeType.PARTNERS_WITH, waiting.id, "u")
-
-    def throttled(node_id: str) -> int:
-        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "BatchWriteItem")
-
-    monkeypatch.setattr(repo, "delete", throttled)
-    with pytest.raises(ClientError):
-        repo.merge_entity(waiting.id, waiting_into.id, "u", apply=True)
-    monkeypatch.undo()
-    repo.unlink(dup.id, EdgeType.PARTNERS_WITH, waiting_into.id)  # as if the copy never landed
-    report = repo.merge_entity(dup.id, kept.id, "u", apply=True)
-    assert report["redirected"] == [
-        {"from": dup.id, "type": EdgeType.PARTNERS_WITH.value, "to": waiting.id, "via": waiting_into.id}
-    ]
-    assert report["moved"] == 0  # counted once, as a redirect
-    assert report["edges"] == report["moved"] + len(report["dropped"]) + len(report["redirected"])
-
-
-def test_r71_a_link_that_cannot_follow_a_half_merged_entity_names_it(
-    repo: GraphRepository, monkeypatch: pytest.MonkeyPatch
+def test_r71_into_the_same_kept_entity_the_edge_is_dropped_as_a_self_link(
+    repo: GraphRepository, cypher: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Code review r71: the 409 said "try again in a moment" and named nothing to rerun.
+    # Code review r72: into the same kept entity the edge would link it to itself: dropped, not a 409.
     waiting, waiting_into, _ = _three(repo, "Named")
     dup = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Named Dup"), "u")[0]
     repo.link(dup.id, EdgeType.PARTNERS_WITH, waiting.id, "u")
-
-    def throttled(node_id: str) -> int:
-        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "BatchWriteItem")
-
-    monkeypatch.setattr(repo, "delete", throttled)
-    with pytest.raises(ClientError):
-        repo.merge_entity(waiting.id, waiting_into.id, "u", apply=True)
-    monkeypatch.undo()
-    # Into the same kept entity the edge would link it to itself: dropped, as the half-merged entity's own merge
-    # drops it, not a 409 (code review r72).
+    _stop_at_delete(repo, cypher, monkeypatch, waiting, waiting_into)
     report = repo.merge_entity(dup.id, waiting_into.id, "u", apply=True)
     assert report["applied"] and report["moved"] == 0
     assert {d["why"] for d in report["dropped"]} == {"it would link the kept entity to itself"}
     assert repo.merge_entity(waiting.id, waiting_into.id, "u", apply=True)["applied"]  # and the other still finishes
 
 
-def test_r71_the_dry_run_writes_nothing(repo: GraphRepository, monkeypatch: pytest.MonkeyPatch) -> None:
-    dup, into, _ = _three(repo, "ReadOnly")
-    repo._table.update_item(
-        Key={"pk": f"N#{dup.id}", "sk": "META"},
-        UpdateExpression="ADD merge_pending :d",
-        ExpressionAttributeValues={":d": {"organization/gone"}},
-    )
-    assert not repo.merge_entity(dup.id, into.id, "u")["applied"]  # a gone entry does not count
-    assert (repo._meta_flags(dup.id) or {}).get("merge_pending") == {"organization/gone"}  # and stays
-
-    def throttled(**_: Any) -> Any:
-        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "UpdateItem")
-
-    monkeypatch.setattr(repo._table, "update_item", throttled)
-    assert not repo._prune_pending(dup.id)  # a failed prune drops nothing, so no retry is spent
+def _with_ddb(cypher: Any, clock: FixedClock) -> GraphRepository:
+    return GraphRepository(cypher, clock, ddb=boto3.resource("dynamodb", region_name="us-east-1"))
 
 
-def test_r71_a_refused_redirect_stops_the_merge(repo: GraphRepository, monkeypatch: pytest.MonkeyPatch) -> None:
-    waiting, waiting_into, _ = _three(repo, "Refused")
-    dup = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Refused Dup"), "u")[0]
-    kept = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Refused Kept"), "u")[0]
-    repo.link(waiting.id, EdgeType.PARTNERS_WITH, dup.id, "u")  # an edge into the duplicate this time
-
-    def throttled(node_id: str) -> int:
-        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "BatchWriteItem")
-
-    monkeypatch.setattr(repo, "delete", throttled)
-    with pytest.raises(ClientError):
-        repo.merge_entity(waiting.id, waiting_into.id, "u", apply=True)
-    monkeypatch.undo()
-    repo._table.update_item(  # its kept entity refuses links too
-        Key={"pk": f"N#{waiting_into.id}", "sk": "META"},
-        UpdateExpression="SET deleting = :t",
-        ExpressionAttributeValues={":t": True},
-    )
-    with pytest.raises(ConflictError) as raised:
-        repo.merge_entity(dup.id, kept.id, "u", apply=True)
-    assert raised.value.details == {"entity": waiting.id, "into": waiting_into.id}
-
-
-def test_r72_two_half_merged_duplicates_linked_to_each_other_both_finish(
-    repo: GraphRepository, monkeypatch: pytest.MonkeyPatch
+def test_a_merge_reads_an_edited_description_again_and_skips_a_deleted_one(
+    repo: GraphRepository, monkeypatch: Any
 ) -> None:
-    # Code review r72: each rerun refused the edge to the other, so neither could ever finish.
-    one, kept, _ = _three(repo, "Mutual")
-    two = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Mutual Two"), "u")[0]
-    repo.link(one.id, EdgeType.PARTNERS_WITH, two.id, "u")
+    # Code review 5648b3a #2: an edit or a delete since the plan failed the merge after every edge moved.
+    from insights_radar.core.errors import ConflictError
 
-    def throttled(node_id: str) -> int:
-        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "BatchWriteItem")
+    keep = repo.upsert_entity(entity(NodeType.PRODUCT, "Kept Agents"), "u")[0]
+    dup = repo.upsert_entity(entity(NodeType.PRODUCT, "Kept SDK"), "u")[0]
+    edited, gone = (
+        repo.create(
+            Node(id="", type=NodeType.TREND, title=t, description=f'<a href="/insights/nodes/{dup.id}">x</a>'),
+            "module:trend",
+        )
+        for t in ("Edited", "Gone")
+    )
+    for n in (edited, gone):
+        repo.link(n.id, EdgeType.ABOUT, dup.id, "module:trend")
+    real_update, real_get, seen = repo.update, repo.get, []
 
-    monkeypatch.setattr(repo, "delete", throttled)
-    for node in (one, two):
-        with pytest.raises(ClientError):
-            repo.merge_entity(node.id, kept.id, "u", apply=True)
-    monkeypatch.undo()
-    for node in (one, two):
-        assert repo.merge_entity(node.id, kept.id, "u", apply=True)["applied"]
-    repo.mark_deleting(kept.id)  # nothing waits on it any more
+    def flaky_update(node_id: str, *args: Any, **kwargs: Any) -> Any:
+        if node_id == edited.id and not seen:
+            seen.append(node_id)
+            raise ConflictError("edited meanwhile")
+        return real_update(node_id, *args, **kwargs)
+
+    def get_or_gone(node_id: str) -> Any:
+        if node_id == gone.id:
+            raise NotFoundError("gone")
+        return real_get(node_id)
+
+    monkeypatch.setattr(repo, "update", flaky_update)
+    monkeypatch.setattr(repo, "get", get_or_gone)
+    assert repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)["applied"] is True
+    monkeypatch.setattr(repo, "get", real_get)
+    assert keep.id in repo.get(edited.id).description and seen == [edited.id]
+    with pytest.raises(NotFoundError):
+        repo.get(dup.id)
+
+
+def test_a_merge_skips_a_description_deleted_between_its_read_and_update(
+    repo: GraphRepository, monkeypatch: Any
+) -> None:
+    # Code review 4d45f0b #1: the update's own read raised NotFoundError out of the merge.
+    keep = repo.upsert_entity(entity(NodeType.PRODUCT, "Late Agents"), "u")[0]
+    dup = repo.upsert_entity(entity(NodeType.PRODUCT, "Late SDK"), "u")[0]
+    trend = repo.create(
+        Node(id="", type=NodeType.TREND, title="Late", description=f'<a href="/insights/nodes/{dup.id}">x</a>'),
+        "module:trend",
+    )
+    repo.link(trend.id, EdgeType.ABOUT, dup.id, "module:trend")
+    real_update = repo.update
+
+    def gone_on_update(node_id: str, *args: Any, **kwargs: Any) -> Any:
+        if node_id == trend.id:
+            raise NotFoundError("gone")
+        return real_update(node_id, *args, **kwargs)
+
+    monkeypatch.setattr(repo, "update", gone_on_update)
+    assert repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)["applied"] is True
+
+
+def _linked_trend(repo: GraphRepository, name: str) -> tuple[Node, Node, Node]:
+    keep = repo.upsert_entity(entity(NodeType.PRODUCT, f"{name} Agents"), "u")[0]
+    dup = repo.upsert_entity(entity(NodeType.PRODUCT, f"{name} SDK"), "u")[0]
+    trend = repo.create(
+        Node(id="", type=NodeType.TREND, title=name, description=f'<a href="/insights/nodes/{dup.id}">x</a>'),
+        "module:trend",
+    )
+    repo.link(trend.id, EdgeType.ABOUT, dup.id, "module:trend")
+    return keep, dup, trend
+
+
+def test_a_merge_keeps_the_old_link_in_a_description_the_new_one_would_overflow(
+    repo: GraphRepository, monkeypatch: Any
+) -> None:
+    # Code review a7aa2f8 #1, #6: the ValidationError failed every run of the merge, and the report named rewrites
+    # that were not made.
+    from insights_radar.core.errors import ValidationError
+
+    keep, dup, trend = _linked_trend(repo, "Long")
+    real_update = repo.update
+
+    def too_long(node_id: str, *args: Any, **kwargs: Any) -> Any:
+        if node_id == trend.id:
+            raise ValidationError("description is too long")
+        return real_update(node_id, *args, **kwargs)
+
+    monkeypatch.setattr(repo, "update", too_long)
+    report = repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)
+    assert report["applied"] is True and report["descriptions_rewritten"] == []
+    assert report["descriptions_kept"] == [trend.id] and report["resumed"] is False  # code review 13fe7df #1, #4
+
+
+def test_a_merge_skips_a_description_deleted_between_update_read_and_write(
+    repo: GraphRepository, cypher: Any, monkeypatch: Any
+) -> None:
+    # Code review a7aa2f8 #2: update's version-guarded write found no row and raised ConflictError twice.
+    from insights_radar.core.errors import ConflictError
+
+    keep, dup, trend = _linked_trend(repo, "Racing")
+    real_update = repo.update
+
+    def deleted_on_write(node_id: str, *args: Any, **kwargs: Any) -> Any:
+        if node_id == trend.id:
+            cypher.run("MATCH (n:V:Node {`~id`: $id}) DETACH DELETE n", {"id": node_id})
+            raise ConflictError("no row")
+        return real_update(node_id, *args, **kwargs)
+
+    monkeypatch.setattr(repo, "update", deleted_on_write)
+    report = repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)
+    assert report["applied"] is True and report["descriptions_rewritten"] == []
+
+
+def test_a_merge_leaves_a_description_whose_link_was_edited_out(repo: GraphRepository, monkeypatch: Any) -> None:
+    # Code review a7aa2f8 #7: the rewrite bumped the version of a node that no longer linked the duplicate.
+    keep, dup, trend = _linked_trend(repo, "Unlinked")
+    real_get, real_update, calls = repo.get, repo.update, []
+
+    def edited(node_id: str) -> Any:
+        node = real_get(node_id)
+        return replace(node, description="no link now") if node_id == trend.id else node
+
+    monkeypatch.setattr(repo, "get", edited)
+
+    def update(node_id: str, *args: Any, **kwargs: Any) -> Any:
+        calls.extend([node_id] if node_id == trend.id else [])
+        return real_update(node_id, *args, **kwargs)
+
+    monkeypatch.setattr(repo, "update", update)
+    report = repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)
+    assert report["applied"] is True and report["descriptions_rewritten"] == [] and calls == []
+
+
+def test_a_merge_checks_the_rewritten_length_before_the_update(repo: GraphRepository, monkeypatch: Any) -> None:
+    # Code review 02686e3 #2: any ValidationError was reported as "too long"; the length is now checked first.
+    from insights_radar.graph import repository
+
+    keep, dup, trend = _linked_trend(repo, "Sized")
+    monkeypatch.setattr(repository, "DESCRIPTION_MAX", len(repo.get(trend.id).description) - 1)
+    real_update, calls = repo.update, []
+
+    def update(node_id: str, *args: Any, **kwargs: Any) -> Any:
+        calls.extend([node_id] if node_id == trend.id else [])
+        return real_update(node_id, *args, **kwargs)
+
+    monkeypatch.setattr(repo, "update", update)
+    report = repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)
+    assert report["descriptions_kept"] == [trend.id] and calls == []
+
+
+def test_a_description_that_keeps_changing_keeps_its_old_link(repo: GraphRepository, monkeypatch: Any) -> None:
+    # Code review 078d908 #3: the second conflict failed the merge after its edges moved, and released its claim.
+    from insights_radar.core.errors import ConflictError
+
+    keep, dup, trend = _linked_trend(repo, "Busy")
+    real_update = repo.update
+
+    def always_edited(node_id: str, *args: Any, **kwargs: Any) -> Any:
+        if node_id == trend.id:
+            raise ConflictError("edited meanwhile")
+        return real_update(node_id, *args, **kwargs)
+
+    monkeypatch.setattr(repo, "update", always_edited)
+    report = repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)
+    assert report["applied"] is True and report["descriptions_kept"] == [trend.id]
+    with pytest.raises(NotFoundError):
+        repo.get(dup.id)
+
+
+def test_a_merge_leaves_links_to_a_longer_id_that_begins_with_the_duplicates(
+    repo: GraphRepository,
+) -> None:
+    # Code review 6de11ef #5: a plain substring rewrite turned a link to <dup id>9 into <kept id>9.
+    keep, dup, trend = _linked_trend(repo, "Prefix")
+    longer = f"/insights/nodes/{dup.id}9"
+    repo.update(trend.id, {"description": f"{repo.get(trend.id).description} and {longer}"}, 1, "u")
+    report = repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)
+    text = repo.get(trend.id).description
+    assert report["descriptions_rewritten"] == [trend.id]
+    assert f"/insights/nodes/{keep.id}" in text and longer in text
+
+
+def test_a_merge_rewrites_the_kept_entitys_own_link_to_the_duplicate(repo: GraphRepository) -> None:
+    # Code review 90bfd66 #1: the self-link edge was dropped and the kept entity's description never checked.
+    keep, dup, _ = _linked_trend(repo, "Self")
+    repo.update(keep.id, {"description": f"Was /insights/nodes/{dup.id}"}, repo.get(keep.id).version, "u")
+    repo.link(dup.id, EdgeType.COMPETES_WITH, keep.id, "u")
+    report = repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)
+    assert keep.id in report["descriptions_rewritten"]
+    assert repo.get(keep.id).description == f"Was /insights/nodes/{keep.id}"
+
+
+def test_a_merge_copies_the_duplicates_text_with_its_self_link_rewritten(repo: GraphRepository) -> None:
+    # Code review b6bd14f #1: the text copied onto a kept entity without one still linked to the duplicate.
+    keep, dup, _ = _linked_trend(repo, "Copied")
+    repo.update(dup.id, {"description": f"See /insights/nodes/{dup.id}"}, repo.get(dup.id).version, "u")
+    repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)
+    assert repo.get(keep.id).description == f"See /insights/nodes/{keep.id}"
+
+
+def test_a_merge_keeps_copied_text_the_longer_id_would_take_over_the_limit(
+    repo: GraphRepository, monkeypatch: Any
+) -> None:
+    # Code review 73d990a #1: the over-long copy failed every run of the merge.
+    from insights_radar.graph import repository
+
+    keep, dup, _ = _linked_trend(repo, "Over")
+    text = f"See /insights/nodes/{dup.id}"
+    repo.update(dup.id, {"description": text}, repo.get(dup.id).version, "u")
+    monkeypatch.setattr(repository, "DESCRIPTION_MAX", len(text) - 1)  # ids are the same length here
+    report = repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)
+    assert report["applied"] is True
+    assert repo.get(keep.id).description == text
+    assert keep.id in report["descriptions_kept"]  # code review 83f5b97 #1
+
+
+def test_a_merge_whose_kept_entity_was_filled_meanwhile_lists_no_kept_link(
+    repo: GraphRepository, monkeypatch: Any
+) -> None:
+    # Code review 3f5f402 #3: the kept list was decided on the first read, before the retry found it filled.
+    from insights_radar.core.errors import ConflictError
+    from insights_radar.graph import repository
+
+    keep, dup, _ = _linked_trend(repo, "Filled")
+    text = f"See /insights/nodes/{dup.id}"
+    repo.update(dup.id, {"description": text}, repo.get(dup.id).version, "u")
+    monkeypatch.setattr(repository, "DESCRIPTION_MAX", len(text) - 1)
+    real = repo._merge_into
+    calls: list[int] = []
+
+    def once(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            repo.update(keep.id, {"description": "Its own"}, repo.get(keep.id).version, "u")
+            raise ConflictError("node was changed by someone else; reload and retry")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "_merge_into", once)
+    report = repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)
+    assert len(calls) == 2 and report["into_not_filled"] is None
+    assert keep.id not in report["descriptions_kept"]
+    assert repo.get(keep.id).description == "Its own"
+
+
+def test_a_merge_into_an_entity_that_fails_validation_still_finishes(repo: GraphRepository, monkeypatch: Any) -> None:
+    # Code review 5f2c465 #1: the copy failed after every edge moved, and every rerun failed the same way.
+    from insights_radar.core.errors import NotFoundError, ValidationError
+
+    keep, dup, _ = _linked_trend(repo, "Legacy")
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise ValidationError("title must be at most 200 characters")
+
+    monkeypatch.setattr(repo, "_merge_into", refuse)
+    report = repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)
+    assert report["applied"] is True
+    assert report["into_not_filled"] == "title must be at most 200 characters"
+    assert report["aliases_added"] == [] and dup.title in report["aliases_dropped"]  # code review d8c3a68 #2
+    # Code review 3f5f402 #1: the text that was not copied comes back, as the duplicate is gone.
+    assert report["into_not_filled_text"] == {
+        "summary": dup.summary,
+        "description": dup.description,
+        "attributes": dict(dup.attributes),  # code review 025579c #3
+    }
+    with pytest.raises(NotFoundError):
+        repo.get(dup.id)
+
+
+def test_a_merge_whose_kept_entity_keeps_changing_stops_with_nothing_lost(
+    repo: GraphRepository, monkeypatch: Any
+) -> None:
+    # Code review 204a46b #1 retries once; 025579c #2: a second conflict is a 409 with the duplicate kept, so a
+    # rerun finishes the merge and the duplicate's text is not lost.
+    from insights_radar.core.errors import ConflictError
+
+    keep, dup, _ = _linked_trend(repo, "Busy")
+    real = repo._merge_into
+    calls: list[int] = []
+
+    def conflict(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        raise ConflictError("node was changed by someone else; reload and retry")
+
+    monkeypatch.setattr(repo, "_merge_into", conflict)
+    with pytest.raises(ConflictError):
+        repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)
+    assert len(calls) == 2
+    assert repo.get(dup.id).id == dup.id  # still there, with its text
+    monkeypatch.setattr(repo, "_merge_into", real)
+    report = repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)
+    assert report["applied"] is True and report["into_not_filled"] is None
+
+
+def test_a_merge_rewrites_a_link_that_ends_a_sentence(repo: GraphRepository) -> None:
+    # Code review 0eb1ee0 #1: the end-of-id check took the sentence's full stop for more of the id.
+    keep, dup, trend = _linked_trend(repo, "Sentence")
+    repo.update(trend.id, {"description": f"See /insights/nodes/{dup.id}."}, 1, "u")
+    report = repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)
+    assert report["descriptions_rewritten"] == [trend.id]
+    assert repo.get(trend.id).description == f"See /insights/nodes/{keep.id}."
+
+
+def test_a_conflict_on_a_node_being_deleted_is_not_reported_as_a_dead_link(
+    repo: GraphRepository, monkeypatch: Any
+) -> None:
+    # Code review 6de11ef #4: a node flagged deleting was reported as one that "kept changing".
+    from insights_radar.core.errors import ConflictError
+
+    keep, dup, trend = _linked_trend(repo, "Leaving")
+    real_update, real_flags = repo.update, repo._flags
+
+    def update(node_id: str, *args: Any, **kwargs: Any) -> Any:
+        if node_id == trend.id:
+            raise ConflictError("being deleted")
+        return real_update(node_id, *args, **kwargs)
+
+    monkeypatch.setattr(repo, "update", update)
+    monkeypatch.setattr(repo, "_flags", lambda i: {"deleting": True} if i == trend.id else real_flags(i))
+    report = repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)
+    assert report["applied"] is True and report["descriptions_kept"] == []
+
+
+def test_a_failing_merge_clean_up_keeps_the_merges_own_error(repo: GraphRepository, monkeypatch: Any) -> None:
+    # Code review 97d55b4 #7: a failing read in the clean-up took the place of the merge's own error.
+    keep, dup, _ = _linked_trend(repo, "Cleanup")
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the merge's own error")
+
+    def also_fail(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the clean-up's error")
+
+    monkeypatch.setattr(repo, "_apply_merge", fail)
+    monkeypatch.setattr(repo, "_names_moved", also_fail)
+    with pytest.raises(RuntimeError, match="the merge's own error"):
+        repo.merge_entity(dup.id, keep.id, "admin@example.com", apply=True)

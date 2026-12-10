@@ -5,13 +5,86 @@
 
 from __future__ import annotations
 
+import base64
+import json
 from collections.abc import Callable
+from decimal import Decimal
 from typing import Any, TypeVar
+
+from insights_radar.core.errors import ValidationError
 
 T = TypeVar("T")
 # What a migration is told after each page: the key to resume from (None when it has finished). It
 # answers whether to go on.
 PageHook = Callable[[dict[str, Any] | None], bool]
+
+
+# ---- item values and client cursors (the ops table) ------------------------------------
+
+
+def _to_ddb(value: Any) -> Any:
+    if isinstance(value, float):
+        return Decimal(str(value))
+    if isinstance(value, dict):
+        return {k: _to_ddb(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_to_ddb(v) for v in value]
+    return value
+
+
+def _from_ddb(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, dict):
+        return {k: _from_ddb(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_from_ddb(v) for v in value]
+    return value
+
+
+from_ddb = _from_ddb  # plain Python values from a DynamoDB item, Decimals as int or float
+
+
+def encode_cursor(key: dict[str, Any] | None) -> str | None:
+    if not key:
+        return None
+    return base64.urlsafe_b64encode(json.dumps(_from_ddb(key), sort_keys=True).encode()).decode()
+
+
+TABLE_KEYS = frozenset({"pk", "sk"})
+INDEX_KEYS = frozenset({"pk", "sk", "gsi1pk", "gsi1sk"})
+
+
+def decode_cursor(
+    cursor: str | None,
+    keys: frozenset[str] | None = None,
+    partition: tuple[str, str] | None = None,
+    sort_prefix: tuple[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """A client cursor back into ``ExclusiveStartKey``.
+
+    With ``keys`` it must hold exactly those key attributes, with ``partition`` (attribute, value) it
+    must stay in the queried partition, and with ``sort_prefix`` (attribute, prefix) its sort key must
+    stay inside the query's ``begins_with``, so a crafted cursor can neither start a page elsewhere
+    nor reach DynamoDB malformed (an int where the key is a string, or a key outside the query's
+    boundaries: both a 500).
+    """
+    if not cursor:
+        return None
+    try:
+        data = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+    except (ValueError, json.JSONDecodeError, RecursionError) as err:
+        raise ValidationError("cursor is invalid") from err
+    # Every key attribute in both tables is a string: an int reached DynamoDB as a type mismatch.
+    if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+        raise ValidationError("cursor is invalid")
+    if keys is not None and set(data) != keys:
+        raise ValidationError("cursor is invalid")
+    if partition is not None and data.get(partition[0]) != partition[1]:
+        raise ValidationError("cursor is invalid")
+    if sort_prefix is not None and not str(data.get(sort_prefix[0], "")).startswith(sort_prefix[1]):
+        raise ValidationError("cursor is invalid")
+    return data
 
 
 class Query:

@@ -105,7 +105,9 @@ not a command line with flags. The server checks the token's issuer, audience, e
 exchanges it with AWS STS (`AssumeRoleWithWebIdentity`) for 15-minute credentials of the
 deployment's MCP role, and signs each request with SigV4 for the API Gateway URL in
 `AIR_MCP_API_URL` (the stack output `McpApiUrl`; the deployment's public configuration does not
-name it). Set `AIR_MCP_ROLE_ARN` to pin that role.
+name it). Set `AIR_MCP_ROLE_ARN` to pin that role. The token's subject (`sub`) becomes the STS
+session name, so it must be 2-64 of letters, digits and `_+=,.@-`; a provider whose subjects hold
+other characters (Auth0's `auth0|...`) cannot use this sign-in.
 `login` then needs no browser, and nothing is saved to disk. Your account must exist: sign in to the
 web app once first. Without the command, or with it set to an empty value, the server uses the
 browser sign-in below.

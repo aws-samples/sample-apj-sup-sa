@@ -51,9 +51,11 @@ plan, operate, extend and remove a deployment.
 
 ### Cost
 
-A deployment costs about USD 16 per month while idle and about USD 300 per month for a typical team
-of 10 with the six scheduled modules on, in US East (N. Virginia), as of October 2026. Amazon
-Bedrock model tokens are most of the bill, and every model call goes through a budget; web search,
+A deployment costs about USD 352 per month while idle and about USD 670 per month for a typical team
+of 10 with the six scheduled modules on, in US East (N. Virginia), as of December 2026. The idle cost
+is mostly the floors of Neptune Serverless (1 NCU) and OpenSearch Serverless (1 OCU), with the NAT
+gateway and the search VPC endpoint. Amazon Bedrock model tokens are most of the rest, and every model
+call goes through a budget; web search,
 Browser and Code Interpreter are billed outside the budgets and capped per run instead. The
 [cost estimate](cost-estimate.md) has the per-service breakdown, four usage scenarios and how to cap
 spend.
@@ -86,11 +88,13 @@ database or search cluster: every service is serverless and billed on use.
 | API | Amazon API Gateway HTTP API, `$default` stage throttled at 50 requests/s (burst 100); `POST /api/graph/search`, `POST /api/graph/ask` and `POST /api/products/{id}/ask`, which call a model on every request, at 10 requests/s (burst 20); relevance listing (`GET /api/insights/{kind}?q=`) embeds too and is limited per user (60 a minute) and per workspace (600 a minute) by the function, because a stage route setting cannot tell it from a plain list page | `infra/insights_radar_infra/backend.py` |
 | Agent routes | Two Lambda function URLs with `AWS_IAM` auth and no resource policy: `AgentTools` (`/agent/tools/*`, called only by the module runtime role) and `ChatUsage` (`/agent/chat/usage`, only the chat runtime role) | `infra/insights_radar_infra/backend.py` |
 | Functions | AWS Lambda, Python 3.14 on arm64, X-Ray tracing, one IAM role per function | `infra/insights_radar_infra/backend.py` |
-| Graph and operational data | Two Amazon DynamoDB tables (on-demand, KMS, point-in-time recovery, TTL attribute `ttl`, one GSI each); the graph table has a stream | `infra/insights_radar_infra/data.py` |
+| Knowledge graph | Amazon Neptune Serverless (engine 1.4.5.1, 1 to 16 NCU, one writer instance, KMS, IAM database authentication, 7-day continuous backups, deletion protection with `retainData=true`), queried with openCypher through the `neptunedata` API. Every vertex has the label `V` plus its kind: `Node`, `NameKey` (one per normalised entity name), `Dedupe` (idempotency keys) and `GraphChange` (the search outbox); relationships are typed by edge type | `infra/insights_radar_infra/graph.py`, `backend/src/insights_radar/graph/repository.py` |
+| Network | A VPC in 2 Availability Zones with private subnets, one NAT gateway, gateway endpoints for DynamoDB and S3, VPC flow logs, and a client security group that the Lambda functions which read the graph or search share; Neptune and the search collection accept connections only from it | `infra/insights_radar_infra/graph.py` |
+| Operational data | One Amazon DynamoDB table (on-demand, KMS, point-in-time recovery, TTL attribute `ttl`, one GSI): modules, sources, runs, budgets, radars, users' settings and the audit log | `infra/insights_radar_infra/data.py` |
 | Files | S3 assets bucket (SSE-KMS, versioned, access-logged) and an access-log bucket | `infra/insights_radar_infra/data.py` |
-| Vector search | Amazon S3 Vectors bucket with two 1,024-dimension cosine indexes: `nodes` (graph) and `knowledge` (knowledge base) | `infra/insights_radar_infra/search.py` |
-| Product knowledge | Amazon Bedrock knowledge base (Titan Text Embeddings V2, S3 Vectors storage) with one S3 data source on the `docs/` prefix, fixed-size chunks of 512 tokens with 15% overlap | `infra/insights_radar_infra/search.py` |
-| Run workflow | AWS Step Functions state machine `<prefix>-runs` and an Amazon EventBridge rule `<prefix>-sweep` every 5 minutes | `infra/insights_radar_infra/backend.py` |
+| Search | Amazon OpenSearch Serverless `VECTORSEARCH` collection (standby replicas off, KMS with the data key, reached only through its VPC endpoint, a data access policy naming each function's role) with two indexes: `nodes` (graph search: BM25 text fields with the `english` analyzer and a 1,024-dimension HNSW `faiss` cosine vector) and `knowledge` (knowledge base); a deploy-time function creates both | `infra/insights_radar_infra/search.py` |
+| Product knowledge | Amazon Bedrock knowledge base (Titan Text Embeddings V2, OpenSearch Serverless storage in the `knowledge` index) with one S3 data source on the `docs/` prefix, fixed-size chunks of 512 tokens with 15% overlap | `infra/insights_radar_infra/search.py` |
+| Run workflow | AWS Step Functions state machine `<prefix>-runs` and an Amazon EventBridge rule `<prefix>-sweep` every 5 minutes; the rule `<prefix>-index` starts the search indexer every minute | `infra/insights_radar_infra/backend.py` |
 | Source watcher | AWS Lambda `Watch` (15-minute timeout, one concurrent run, failed events kept in the DLQ) started by the EventBridge rule `<prefix>-watch` every 2 hours and by **Check now**; checkpoints in the operational table | `infra/insights_radar_infra/backend.py`, `backend/src/insights_radar/modules/watch.py` |
 | Agents | Amazon Bedrock AgentCore Runtime: `<prefix>_modules` (IAM inbound auth) and `<prefix>_chat` (Cognito JWT inbound auth), deployed as direct code (no container) | `infra/insights_radar_infra/agents.py` |
 | Chat history | Amazon Bedrock AgentCore Memory, short-term events, 30-day expiry | `infra/insights_radar_infra/agents.py` |
@@ -98,9 +102,10 @@ database or search cluster: every service is serverless and billed on use.
 | Model safety | Amazon Bedrock Guardrail on every model call: prompt-attack and content filters on the newest user message (a user's chat message, or a run's start message; tool results are never screened), content filters on model output, and AWS access keys, secret keys and card numbers masked in model output. Its published version names a hash of its filters, so a changed filter always publishes a new version | `infra/insights_radar_infra/agents.py` |
 | Encryption | AWS KMS: a symmetric data key (rotation on) and an HMAC_256 key that signs run tokens | `infra/insights_radar_infra/data.py` |
 | Alarms | Amazon CloudWatch alarms and a dashboard (`<prefix>-insights-radar`) to a KMS-encrypted Amazon SNS topic; an optional AWS Budget | `infra/insights_radar_infra/monitoring.py` |
-| Backups (optional) | AWS Backup plan: daily recovery points of both tables and the assets bucket, kept 120 days, in a vault encrypted with the data key | `infra/insights_radar_infra/backups.py` |
+| Backups (optional) | AWS Backup plan: daily recovery points of the Neptune cluster, the operations table and the assets bucket, kept 120 days, in a vault encrypted with the data key | `infra/insights_radar_infra/backups.py` |
 
-The Lambda functions (the three that run the API code each hold only the permissions their routes
+Every function that reads or writes the graph or search runs in the VPC's private subnets with the
+client security group. The Lambda functions (the three that run the API code each hold only the permissions their routes
 use: `AgentTools` and `ChatUsage` cannot administer users, sign run tokens or start runs):
 
 | Function | Handler | Trigger | Timeout | Memory |
@@ -111,7 +116,7 @@ use: `AgentTools` and `ChatUsage` cannot administer users, sign run tokens or st
 | `Sweep` | `insights_radar.api.workers.sweep` | EventBridge, every 5 minutes (failures go to the `FailedEvents` queue) | 120 s | 1,024 MB |
 | `Invoke` | `insights_radar.api.workers.invoke` | Step Functions task (wait for task token) | 60 s | 1,024 MB |
 | `Finalize` | `insights_radar.api.workers.finalize` | Step Functions task | 30 s | 1,024 MB |
-| `Indexer` | `insights_radar.api.workers.index` | DynamoDB stream of the graph table (failures go to `IndexerDlq` and are listed for re-indexing); invoked by hand to re-index | 900 s | 1,024 MB |
+| `Indexer` | `insights_radar.api.workers.index` | EventBridge, every minute: drains the graph's outbox (failed runs go to `IndexerDlq`, nodes that fail are listed for re-indexing); invoked by hand to re-index | 900 s | 1,024 MB |
 | `Crawler` | `insights_radar.api.workers.crawl` | Asynchronous invoke from the API or the sweep (failures go to `FailedEvents`) | 900 s | 1,024 MB |
 | `Seed` | `insights_radar.api.workers.seed` | CDK trigger, re-run when the function's code or configuration changes (so on every release, not on an infrastructure-only redeploy) | 300 s | 1,024 MB |
 
@@ -229,19 +234,28 @@ script or change cookies. Every result from them is fenced as untrusted (see
 
 ### Indexing and search
 
-1. Graph writes go to the DynamoDB graph table. Its stream (new and old images) triggers the
-   `Indexer` function in batches of up to 50 records (5-second window, 5 retries, batch bisection
-   on error, failed records to `IndexerDlq`).
-2. The indexer embeds each changed node with Amazon Titan Text Embeddings V2 and writes it to the
-   `nodes` S3 Vectors index, or deletes it when the node is deleted.
-3. Search combines semantic results from S3 Vectors with keyword matching. Keyword candidates are
-   also read straight from the graph: entity names (with their other spellings, such as a trailing
-   "SDK" or a leading "AWS"), and, for a search filtered to up to 4 types, the 50 newest nodes of each
-   type, so a node is found by its words before the index has caught up. Title words also match by
-   stem ("tariff" finds "tariffs"). New nodes appear in semantic search within about a minute; reads
-   of a node you just wrote go to DynamoDB directly.
-4. When the embedding model or the vector index fails, search answers with keyword matches alone
-   (the 100 newest nodes of each searched type, plus entity names) instead of failing. The API
+1. Every graph write that changes a node also creates a `GraphChange` vertex (the node's id and
+   `upsert` or `delete`) in the same openCypher query, so a change is never lost between the graph
+   and search (the internal radar's outbox).
+2. The `Indexer` drains the outbox every minute, up to 10 rounds of 200 changes. The newest change
+   per node wins. An upsert reads the node as it is now, embeds it with Amazon Titan Text Embeddings
+   V2 and replaces its document in the `nodes` index; a delete removes it. Changes are acknowledged
+   once applied. A node that fails is recorded in the operations table and its change acknowledged,
+   so it never blocks the queue; each run then retries up to 50 recorded nodes, so a passing error
+   (throttling, a busy graph or collection) heals within minutes. Each drain
+   publishes the age of the oldest change left (`OutboxAgeSeconds`), which the `IndexerBacklog`
+   alarm watches.
+3. Search runs a BM25 `multi_match` query (title and aliases boosted 3, summary 2, fuzzy, plus a
+   title phrase boost) and a k-NN query separately, and fuses them with reciprocal rank fusion, as the
+   internal radar does. An entity named exactly by the query (with its other spellings, such as a
+   trailing "SDK" or a leading "AWS") is read straight from the graph and leads the keyword list, so
+   it is found before the index has caught up. The `english` analyzer matches words by stem
+   ("tariff" finds "tariffs"). Every hit is read back from the graph, so a deleted or hidden node
+   never appears. New nodes appear in search within about a minute; reads of a node you just wrote
+   go to Neptune directly.
+4. When the embedding model or the vector half fails, search answers with keyword results alone;
+   when the keyword half fails too, it scores the 100 newest nodes of each searched type from the
+   graph, plus entity names, instead of failing. The API
    response says `"degraded": true`, the graph page says so above the results, and `kg_search`
    tells the agent to search with the words a record would use.
 5. Embedding calls are not stopped by the kill switch, so search keeps working while AI features
@@ -272,7 +286,7 @@ says when you change one.
 | `adminEmail` | first argument (or `AIR_ADMIN_EMAIL`) | required | Email of the first administrator. Cognito creates the user in the `admin` group and emails a temporary password. |
 | `alarmEmail` | second argument (or `AIR_ALARM_EMAIL`) | the first administrator's email | Subscribes this address to the alarm topic. Confirm the subscription email; `deploy.sh` warns while no subscription is confirmed. It is kept by later deploys until you give another; `AIR_ALARM_EMAIL=admin` goes back to the first administrator (the new subscription must be confirmed). |
 | `prefix` | `AIR_PREFIX` | `air` | Resource name prefix; 2-21 lower-case letters, digits or hyphens, starting with a letter. A non-default prefix changes the stack name to `AgenticInsightsRadar-<prefix>`. |
-| `retainData` | `AIR_RETAIN_DATA` | `true` | `true`: DynamoDB tables and the user pool get deletion protection, and the tables, buckets, user pool, data key and digest delivery secrets are retained when the stack is deleted (removal policy retain-on-update-or-delete, so a failed first deployment still cleans up). `false`: everything is deleted, including bucket contents. Changing `true` to `false` on an existing deployment needs `deploy.sh --allow-data-loss`. |
+| `retainData` | `AIR_RETAIN_DATA` | `true` | `true`: the DynamoDB table, the Neptune cluster and the user pool get deletion protection, and the table, buckets, user pool, data key and digest delivery secrets are retained (the Neptune cluster keeps a final snapshot) when the stack is deleted (removal policy retain-on-update-or-delete, so a failed first deployment still cleans up). `false`: everything is deleted, including bucket contents. Changing `true` to `false` on an existing deployment needs `deploy.sh --allow-data-loss`. |
 | `webSearch` | `AIR_WEB_SEARCH` | `true` | `true` creates the AgentCore Gateway with the web-search connector. `false` deploys without it. |
 | `logRetentionDays` | `AIR_LOG_RETENTION_DAYS` | `365` | Retention of the stack's log groups (functions, API access, workflow, WAF) and expiry of the access-log bucket's objects. Must be a value CloudWatch Logs accepts: 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288 or 3653. |
 | `agentLogRetentionDays` | `AIR_AGENT_LOG_RETENTION_DAYS` | `30` | Retention of the two AgentCore runtime log groups, which hold chat questions and text from fetched pages. Same allowed values. |
@@ -287,7 +301,7 @@ says when you change one.
 | `workspaceRatePerMinute` | `AIR_WORKSPACE_RATE_PER_MINUTE` | `600` | Calls a minute, across every non-admin user, to each model-backed API bucket (search, relevance listing, product ask; graph traversal), 60 to 100,000. Each user also has their own limit of 60 a minute. Administrators count only against their own limit, so viewers at the ceiling cannot lock them out. The `WorkspaceRateLimited` alarm fires when the ceiling refuses calls. |
 | `monthlyBudgetUsd` | `AIR_MONTHLY_BUDGET_USD` | `0` | A whole number of US dollars (up to 1,000,000). Above 0, creates two AWS Budgets with this monthly limit, each alerting the alarm topic at 80% of actual and 100% of forecast spend: `<prefix>-insights-radar-<region>-account` sees the whole account's spend, model invocations included, and `<prefix>-insights-radar-<region>` only spend tagged `deployment=<prefix>`, which leaves out model invocations (the `global.` inference profiles carry no tag) and reports 0 until **deployment** is activated as a cost allocation tag. |
 | `backupPlan` | `AIR_BACKUP` | `false` | `true` adds the AWS Backup plan (see [Backups and data retention](#backups-and-data-retention)). |
-| `reservedConcurrency` | `AIR_RESERVED_CONCURRENCY` | `false` | `true` reserves Lambda concurrency: 2 each for `Invoke` and `Finalize`, 1 for `Sweep`, so a flood of other functions cannot throttle run bookkeeping. Needs a Regional concurrency quota above the new-account default of 10. |
+| `reservedConcurrency` | `AIR_RESERVED_CONCURRENCY` | `false` | `true` reserves Lambda concurrency: 2 each for `Invoke`, `Finalize` and `Indexer`, 1 for `Sweep`, so a flood of other functions cannot throttle run bookkeeping. Needs a Regional concurrency quota above the new-account default of 10. |
 | `suppressInvitation` | `AIR_SUPPRESS_INVITATION` | `false` | `true` creates the first administrator without sending the invitation email (validation stacks). |
 | `e2eSignIn` | `AIR_E2E_SIGN_IN` | `false` | `true` lets the e2e suite sign test users in with SRP on the MCP app client. Leave it off on production stacks. Unlike the other options it is never kept from the previous deploy: a deploy without `AIR_E2E_SIGN_IN=true` turns it off. It is still recorded in `DeployOptions`, so `deploy.sh` can say that it is turning SRP sign-in off again and an operator can read from the outputs whether a stack has it on. |
 | `seed` | `AIR_SEED` | none | Name of a seed bundle folder, `deployment/seeds/<seed>/bundle.json`, applied on every deploy: the deployment profile, built-in module settings, custom modules and public sources. See [Seed bundles](#seed-bundles). |
@@ -301,8 +315,9 @@ says when you change one.
 | `oidcClientSecretArn` | `AIR_OIDC_CLIENT_SECRET_ARN` | none | Federated: a Secrets Manager secret whose value is the client secret. The template holds a `{{resolve:secretsmanager:...}}` reference, never the value. |
 | `oidcProviderName` | `AIR_OIDC_PROVIDER_NAME` | `SSO` | Federated: the provider's name in the user pool (2-32 letters, digits or hyphens). Usernames become `<name>_<provider subject>`. |
 | `oidcTrustEmail` | `AIR_OIDC_TRUST_EMAIL` | `false` | Federated: `false` makes an `adminEmails` address an administrator, and lets an email match a radar's editor list, only when the provider marks it verified (`email_verified`). Set `true` only for a provider whose addresses come from a company directory and cannot be chosen by the user, and which sends no `email_verified` claim. |
-| `mcpIssuer` | `AIR_MCP_ISSUER` | none | Federated only: the OpenID Connect issuer (`https://` URL, no port or trailing slash) whose id tokens the MCP server may exchange for AWS credentials, so it signs in without a browser ([MCP server](#mcp-server)). Set with `mcpAudience`. It must be `oidcIssuer` (without a trailing slash): the token's `sub` is the user's id at the web app's provider, so it names the same Cognito user (`<oidcProviderName>_<sub>`), and the deploy refuses any other issuer, and STS must accept it as a session name (2-64 of letters, digits and `_+=,.@-`). |
+| `mcpIssuer` | `AIR_MCP_ISSUER` | none | Federated only: the OpenID Connect issuer (`https://` URL, no port or trailing slash) whose id tokens the MCP server may exchange for AWS credentials, so it signs in without a browser ([MCP server](#mcp-server)). Set with `mcpAudience`. It must be `oidcIssuer` (without a trailing slash), unless `mcpIssuerSharesUsers` is `true`: the token's `sub` is taken as the user's id at the web app's provider, so it names the same Cognito user (`<oidcProviderName>_<sub>`), and the deploy refuses any other issuer. STS must accept it as a session name (2-64 of letters, digits and `_+=,.@-`). |
 | `mcpAudience` | `AIR_MCP_AUDIENCE` | none | Federated only: the `aud` those id tokens must carry. |
+| `mcpIssuerSharesUsers` | `AIR_MCP_ISSUER_SHARES_USERS` | `false` | With `mcpIssuer`: `true` allows an `mcpIssuer` other than `oidcIssuer`. Set it only when that issuer gives every person the same user id (`sub`) as the web app's provider, for example two sign-in services backed by one company directory: the MCP session acts as the account `<oidcProviderName>_<sub>`, so a `sub` that names someone else at the web app's provider would act as that person. |
 | `mcpProviderArn` | `AIR_MCP_PROVIDER_ARN` | none | With `mcpIssuer`: an IAM OIDC provider for that issuer that already exists in the account. An account holds one IAM OIDC provider per issuer URL, so a second stack using the same issuer must name an existing provider here, or its deploy fails with `EntityAlreadyExists`. The provider's client ID list must hold this stack's `mcpAudience`. A provider another stack created lists only that stack's audience and is deleted with it, so share one only between stacks with the same `mcpAudience`, or create the provider outside every stack (with each audience in its client ID list) and name it in all of them. |
 | `oidcClientSecretVersion` | `AIR_OIDC_CLIENT_SECRET_VERSION` | (none) | Federated: the Secrets Manager version id of the client secret to use. To rotate the secret, put the new value and deploy with its version id: an unversioned reference is read only when the identity provider itself changes. |
 | `oidcSignOutPrincipal` | `AIR_OIDC_SIGN_OUT_PRINCIPAL` | (none) | Federated: the service principal of the provider's user-lifecycle service (an `amazonaws.com` principal is refused: it would let a service in this account use the role). Creates a role it may assume to list this pool's users and sign them out, on this pool only; the stack outputs `SignOutRoleArn`, `UserPoolId` and `IdentityProviderName` for the provider's logout configuration. Some providers accept only one such role per account, listing every user pool they serve: with such a provider, leave this unset and add the pool's ARN to the provider's own role instead. |
@@ -867,7 +882,9 @@ match their common variants when they are written (a trailing "SDK", "framework"
   kept entity, points links in other records' descriptions at it, adds the duplicate's name and
   other names to it, fills any summary or description it lacked, and deletes the duplicate. The
   duplicate's name then resolves to the kept entity, so the next mention lands there. An entity
-  with more than 500 links is refused: merge the other way round.
+  with more than 500 links is refused: merge the other way round. A merge needs about two graph
+  round trips per link, and one that would not finish within one request (about 140 links) is
+  refused before it starts; the preview says so with `fits`.
 - **Unlinked entities** lists entities nothing links to, with **Delete**. A module run's own
   unlinked entities are deleted when the run is finalized, so this list holds what people, imports
   and earlier releases left, and entities whose links were removed later.
@@ -954,7 +971,9 @@ exist stops the server. Without the file the server is `insights-radar-mcp`, kee
 **Sign-in without a browser (`mcpIssuer`, `mcpAudience`).** A federated deployment can let the MCP
 server use an id token the user's machine already has from the same identity provider. The stack
 then adds an IAM OIDC provider for `mcpIssuer` and a role whose trust policy requires the token's
-`aud` to be `mcpAudience` and the STS session name to be the token's `sub`; the role may call only
+`aud` to be `mcpAudience` and the STS session name to be the token's `sub` (so the issuer's `sub`
+must be 2-64 of letters, digits and `_+=,.@-`: a subject with `|`, as Auth0 issues (`auth0|5f1c...`),
+cannot sign in this way and keeps the browser sign-in); the role may call only
 the API's `/iam/api/*` routes, which use the IAM authorizer. `/api/config` advertises the role,
 issuer and audience. It does not name the API Gateway URL the signed requests go to (SigV4 signs that
 host, so they cannot go through CloudFront): calls straight to that origin skip CloudFront's web
@@ -970,7 +989,7 @@ empty value in the environment, the server keeps the browser sign-in.
 
 ## Monitoring and alarms
 
-`infra/insights_radar_infra/monitoring.py` creates 46 alarms in a us-east-1 deployment (42
+`infra/insights_radar_infra/monitoring.py` creates 47 alarms in a us-east-1 deployment (43
 elsewhere, one fewer of each with `webSearch=false`) and a dashboard,
 `<prefix>-insights-radar-<region>` (dashboard names are global per account, so the name carries the
 Region like every other fixed name in the stack).
@@ -984,8 +1003,9 @@ email, or the first administrator's.
 | `<Function>Throttles` for each of the 10 functions | Lambda `Throttles`, sum over 5 minutes | 1 or more for `Invoke`, `Finalize` and `Indexer`, 5 or more for the others |
 | `RunsFailed` | Step Functions `ExecutionsFailed`, sum over 15 minutes | 1 or more |
 | `RunsTimedOut` | `AgenticInsightsRadar/<prefix>` `RunTimeouts`, a metric filter counting `TaskTimedOut` and `ExecutionTimedOut` events in the workflow log, sum over 15 minutes | 1 or more |
-| `IndexerDlq` | Visible messages in the indexer dead-letter queue, maximum over 5 minutes | 1 or more |
-| `IndexerIteratorAge` | The indexer's `IteratorAge`, maximum over 5 minutes | 1 hour or more (the stream keeps changes 24 hours) |
+| `IndexerDlq` | Visible messages in the indexer dead-letter queue (indexer runs that failed after Lambda's retries), maximum over 5 minutes | 1 or more |
+| `IndexerBacklog` | `AgenticInsightsRadar/<prefix>` `OutboxAgeSeconds`: the age of the oldest graph change not yet indexed, published by each drain, maximum over 5 minutes | 900 seconds (15 minutes) or more |
+| `IndexFailures` | `AgenticInsightsRadar/<prefix>` `IndexFailures`, a metric filter counting `index failure for` lines in the indexer's log, sum over 15 minutes | 1 or more |
 | `FailedEvents` | Visible messages in the `FailedEvents` queue (crawler and sweep failures), maximum over 5 minutes | 1 or more |
 | `Api5xx` | API Gateway `5xx` on the `$default` stage, sum over 5 minutes | 5 or more |
 | `Api4xxRate` | API Gateway `4xx` as a percentage of `Count` over 5 minutes, reported as 0 below 50 requests | 50% or more |
@@ -1041,8 +1061,22 @@ their status, tokens and errors. Each module page shows its runs and backlog.
 
 ## Backups and data retention
 
-- Both DynamoDB tables have point-in-time recovery (35 days). DynamoDB restores only to a new
-  table, and the stack keeps using its own tables, so a restore is a copy back:
+- The Neptune cluster keeps continuous backups for 7 days. Neptune restores only to a new cluster,
+  and the stack keeps using its own, so a restore is a copy back:
+  1. Turn on the AI kill switch, so no run writes while you repair.
+  2. Restore to a new cluster in the same subnet group and security group:
+     `aws neptune restore-db-cluster-to-point-in-time --source-db-cluster-identifier <cluster>
+     --db-cluster-identifier <cluster>-restored --restore-to-time <time>
+     --db-subnet-group-name <subnet group> --vpc-security-group-ids <graph security group>
+     --enable-iam-database-authentication`, then add an instance to it
+     (`aws neptune create-db-instance --db-instance-class db.serverless --engine neptune
+     --db-cluster-identifier <cluster>-restored --db-instance-identifier <cluster>-restored-1`).
+  3. Read what you need from the restored cluster with openCypher (from a function or host in the
+     VPC) and write it back through the API or the stack's own cluster. Every node you write is
+     re-indexed into search by the outbox.
+  4. Delete the restored cluster, and turn AI features back on.
+- The DynamoDB operations table has point-in-time recovery (35 days). DynamoDB restores only to a new
+  table, and the stack keeps using its own table, so a restore is a copy back:
   1. Turn on the AI kill switch, so no run writes while you repair.
   2. Restore to a new table: `aws dynamodb restore-table-to-point-in-time --source-table-name <table>
      --target-table-name <table>-restored --restore-date-time <time> --sse-specification-override
@@ -1050,47 +1084,60 @@ their status, tokens and errors. Each module page shows its runs and backlog.
      resources (`aws cloudformation list-stack-resources --stack-name <stack>`).
   3. Copy the items you need from `<table>-restored` back into `<table>` (`aws dynamodb get-item`
      and `put-item` for a few items; an AWS Glue job or a short scan-and-write script for many).
-     Items you write to the graph table are re-indexed into search by the stream.
   4. Delete `<table>-restored`, and turn AI features back on.
 - The assets bucket is versioned; non-current versions expire after 30 days, and incomplete
   multipart uploads after 1 day.
-- With `retainData=true` (the default), the tables and user pool have deletion protection, and
-  the tables, buckets, user pool and data key survive stack deletion. See
+- With `retainData=true` (the default), the table, the Neptune cluster and the user pool have
+  deletion protection, and the table, buckets, user pool and data key survive stack deletion; the
+  Neptune cluster is deleted with a final snapshot (`destroy.sh` turns its deletion protection off
+  after you confirm; a stopped cluster is started first, since a stopped cluster cannot be deleted, and
+  if the delete then fails the script says so, so you can stop it again). `--purge` deletes that final snapshot only: a snapshot you took yourself before
+  running it is kept and listed. See
   [Cleanup](../README.md#cleanup).
-- With `backupPlan=true`, AWS Backup keeps a daily recovery point of both tables and the assets
-  bucket for 120 days in the vault the stack creates (always retained when the stack is deleted). A table restores to a new table like PITR above; S3 restores to the same or
-  a new bucket. To keep copies in another Region or account, add a copy rule to the plan in AWS
+- With `backupPlan=true`, AWS Backup keeps a daily recovery point of the Neptune cluster, the
+  operations table and the assets bucket for 120 days in the vault the stack creates (always retained
+  when the stack is deleted). The cluster and the table restore to a new cluster or table like the
+  point-in-time restores above; S3 restores to the same or a new bucket. To keep copies in another Region or account, add a copy rule to the plan in AWS
   Backup (cross-account copies need AWS Organizations). Recovery points: once a day (RPO 24 hours,
   or minutes with PITR within 35 days); restore time depends on the data size, typically under an
   hour for this sample's data.
 - The vault and every recovery point in it are encrypted with the deployment's KMS data key (the
-  same key that encrypts the tables and the assets bucket). Scheduling that key for deletion makes
+  same key that encrypts the graph, the table and the assets bucket). Scheduling that key for deletion makes
   every recovery point unreadable once the 7-day window ends, so `destroy.sh --purge` and
   `purge.py apply` keep both the vault and the keys its recovery points need, including a vault that
   turning `backupPlan` off left behind, and the on-demand table backups taken before an upgrade
   (also encrypted with that key); `--delete-backups` deletes the vaults, their recovery points, the
   table backups and then the key. Export what you need before using it.
-- The web app and the agent bundles can be rebuilt by redeploying. The S3 Vectors graph index is
-  written only from the table stream, which keeps changes for 24 hours: nodes that were not indexed
-  in time (an indexer outage past 24 hours, a restored table, a stack deleted and deployed again)
-  are missing from search until they are re-indexed. The `IndexerIteratorAge` and `IndexerDlq`
-  alarms say when indexing falls behind. The dead-letter queue records stream positions only, so the
-  indexer also lists each node it failed on in the ops table. To re-index, invoke the `Indexer`
-  function by hand (the function name is in the stack's resources):
+- The web app and the agent bundles can be rebuilt by redeploying. The search index is written
+  only from the graph's outbox, which keeps every change until a drain applies it, so an indexer
+  outage only delays search. Nodes written to a graph the outbox did not see (a restored cluster, a
+  stack deleted and deployed again from a snapshot) are missing from search until they are
+  re-indexed. The `IndexerBacklog`, `IndexFailures` and `IndexerDlq` alarms say when indexing falls
+  behind or a node fails; the indexer lists each node it failed on in the ops table. To re-index,
+  invoke the `Indexer` function by hand (the function name is in the stack's resources):
 
   ```bash
-  # The nodes the stream failed on (cleared as each is indexed):
-  aws lambda invoke --function-name <Indexer function> --payload '{"reindex": "failed"}' \
+  # A call runs for up to 9 minutes: --cli-read-timeout 0 keeps the CLI waiting for it, rather than timing
+  # out at 60 seconds and calling again (each retry is a new run, which finds the first one busy).
+  # The nodes the indexer failed on, 200 a call (each run also retries 50 on its own; cleared as each is
+  # indexed): repeat with the returned cursor, as for "all" below, until it is null and "busy" is not true
+  aws lambda invoke --cli-read-timeout 0 --function-name <Indexer function> --payload '{"reindex": "failed"}' \
     --cli-binary-format raw-in-base64-out out.json && cat out.json
-  # Every node, 500 a call: repeat with the returned cursor until it is null
-  aws lambda invoke --function-name <Indexer function> --payload '{"reindex": "all"}' \
+  # Every node, 500 a call: repeat with the returned cursor until it is null and "busy" is not true
+  aws lambda invoke --cli-read-timeout 0 --function-name <Indexer function> --payload '{"reindex": "all"}' \
     --cli-binary-format raw-in-base64-out out.json && cat out.json
-  aws lambda invoke --function-name <Indexer function> \
+  aws lambda invoke --cli-read-timeout 0 --function-name <Indexer function> \
     --payload "{\"reindex\": \"all\", \"cursor\": $(jq -c .cursor out.json)}" \
     --cli-binary-format raw-in-base64-out out.json
   ```
 
-  Re-indexing is idempotent; each node costs one embedding call.
+  Re-indexing is idempotent; each node costs one embedding call. A call made while an index run is
+  working returns `"busy": true` and does nothing (it returns the cursor it was given, which is null on the
+  first call): make the same call again a minute later. A loop must check `busy` before it treats a null
+  cursor as the end. One pass over the failed nodes goes through them once; a node that fails again keeps
+  its record for the next pass. Search ranks keyword matches by the indexed text, so an edit shows in
+  keyword ranking once the indexer has drained it (about a minute); every result is still read from the
+  graph, so its text and visibility are current.
 
 ## Security controls
 
@@ -1104,7 +1151,7 @@ their status, tokens and errors. Each module page shows its runs and backlog.
 | Prompt injection | Every untrusted tool result is fenced and its markers neutralised (`UntrustedOutputGuard`, `Defang`), and images are dropped (text in pixels cannot be screened); administrator text and user briefs are inserted as data; a prompt rule forbids putting private material into queries or addresses; Bedrock Guardrail prompt-attack filter on users' messages and run start messages (not on tool results) | `agents/src/insights_radar_agents/guard.py`, `backend/src/insights_radar/core/defang.py`, `agents/src/insights_radar_agents/prompt_templates/_untrusted.md` |
 | Stored content | Descriptions sanitised to `p, br, strong, em, a, code` with safe link schemes on the server, rendered without `innerHTML` in the browser | `backend/src/insights_radar/core/html.py`, `frontend/src/components/SafeHtml.tsx` |
 | Cost | Per-module and chat budgets, chat turn guard, per-run caps on web search, browser, code interpreter, MCP and `http_fetch` calls, kill switch (re-read before a model call at most once a minute), modules off by default, API and WAF throttles, optional AWS Budget | see [Budgets](#budgets-and-the-ai-kill-switch) |
-| Encryption | KMS customer managed key for tables, the assets bucket, S3 Vectors, the knowledge base data source, queues, the SNS topic, logs and Lambda environment variables; TLS for all traffic | `infra/insights_radar_infra/` |
+| Encryption | KMS customer managed key for the Neptune cluster, the table, the OpenSearch Serverless collection, the assets bucket, the knowledge base data source, queues, the SNS topic, logs and Lambda environment variables; TLS for all traffic | `infra/insights_radar_infra/` |
 | Least privilege | One IAM role per function and runtime, scoped to named resources; cdk-nag AwsSolutions checks on every synthesis | `infra/insights_radar_infra/backend.py`, `nag.py` |
 
 The full threat model is in [security/threat-model.md](security/threat-model.md), and a per-service
@@ -1123,8 +1170,10 @@ add a CloudFront geographic restriction to the distribution.
 
 1. Read [CHANGELOG.md](../CHANGELOG.md) for this release's **changed permissions** and
    **replaced resources** sections; the README's Revisions table carries the date and summary.
-2. Take an on-demand backup of both tables (`aws dynamodb create-backup --table-name <table>
-   --backup-name before-upgrade`), or rely on point-in-time recovery.
+2. Take an on-demand backup of the table (`aws dynamodb create-backup --table-name <table>
+   --backup-name before-upgrade`) and a snapshot of the Neptune cluster (`aws neptune
+   create-db-cluster-snapshot --db-cluster-identifier <cluster> --db-cluster-snapshot-identifier
+   before-upgrade`), or rely on point-in-time recovery.
 3. Turn on the AI kill switch, or wait until no run is `running`: an update that replaces an
    AgentCore runtime ends its sessions, so runs in progress fail and open chats stop.
 4. Pull the new version and run `./deployment/deploy.sh --diff` with the same Region and prefix.
@@ -1155,6 +1204,37 @@ add a CloudFront geographic restriction to the distribution.
    CHANGELOG has the table.
    `suppressInvitation` cannot be changed at all on a live deployment: it is create-only on the
    first administrator's user, so every deploy would fail at `FirstAdmin`.
+
+   **Upgrading from 1.0 moves the graph into Neptune.** Release 1.0 kept the knowledge graph in a
+   DynamoDB table (`GraphTable`). `deploy.sh` finds that table among the stack's resources and keeps it,
+   unchanged, by passing `-c legacyGraphTable=true` (a direct `cdk deploy` of a 1.0 stack must pass it
+   too, or the table leaves the template, and with `retainData=false` is deleted). The update creates
+   the Neptune cluster and the search collection, and the deploy's Seed step then reads the table into
+   Neptune: nodes and entity name keys first, then edges, every write a `MERGE` on the id, so nothing
+   is written twice and nothing already in Neptune is overwritten. Each imported node also goes into
+   the search outbox, so search fills as the Indexer drains it. One index run works at a time, takes
+   up to 2,000 nodes and starts no new batch after 5 minutes, and each node costs an embedding call,
+   so a graph of more than a few thousand nodes keeps the oldest change waiting past 15 minutes and the
+   `IndexerBacklog` alarm fires during a normal upgrade; it clears by itself once the outbox is
+   drained (about 30 minutes for 60,000 nodes, at up to 2,000 a minute). The Seed log line
+   `"event": "seed"` reports `graph_imported` (`nodes`, `keys`, `edges`, `skipped`, `finished`).
+   An import that ran out of the Seed's 900 seconds records where it stopped; run the Seed again to
+   continue (`aws lambda invoke --cli-read-timeout 0 --function-name <the BackendSeed function> out.json`, until
+   `graph_imported.finished` is `true` in `out.json`; a done import returns no `graph_imported`).
+   Not imported: create idempotency keys (they expire within 7 days), output listing items (replaced
+   by each node's `created_at`), and merge claims (rerun a merge that stopped). An edge to a node 1.0
+   had already deleted is skipped and counted. Keep the AI kill switch on until the import has
+   finished, so no agent writes an entity a second time while its name key is not yet in Neptune.
+   A name someone gives an entity in the web app before the import reaches 1.0's entity of that name
+   stays with the new entity; the 1.0 one is imported without that name, and `skipped` lists the pair
+   (`K#<type>#<name> names <new id>, not 1.0 node <old id>: merge them`) for you to merge.
+   Merges are refused (409, "the 1.0 graph import is still bringing in relationships") until
+   `finished` is `true`: a duplicate merged away before the edge pass would lose its 1.0 edges.
+   The import's place and done marks are kept in the ops table and trusted only while the graph holds
+   the import's own marker, so a cluster an update rolled back and created again is imported from the
+   start. A node 1.0 was still deleting is queued again for the sweep when it is imported.
+   The table stays in the stack, read by nothing but the Seed, until a later release removes it; its
+   storage and backups cost what they did in 1.0.
 5. Check the stack status, sign in, and turn AI features back on.
 
 To roll back, check out the previous version and run `deploy.sh` again; data in the tables and
@@ -1290,10 +1370,10 @@ set to its version id.
 | A product shows few or no crawled pages | The site's `robots.txt` disallows the crawler, the pages are outside the URL's path, they need JavaScript to render, or they have under 200 characters of text. Check the site's `robots.txt`, use a URL whose path covers the pages, or upload the documents instead. |
 | Module run already in progress (409) | The module is at its `max_concurrency`. Wait for the run to finish or raise the concurrency. |
 | Alarm emails never arrive | The SNS subscription was never confirmed, and the confirmation link expires after 3 days. Redeploying with the same address changes nothing and sends nothing, so resubscribe: `aws sns subscribe --topic-arn <AlarmTopicArn> --protocol email --notification-endpoint <address>` sends a new confirmation. Check who is subscribed with `aws sns list-subscriptions-by-topic --topic-arn <AlarmTopicArn>`; a `SubscriptionArn` of `PendingConfirmation` means nobody is told when an alarm fires, which is what `deploy.sh` warns about. |
-| Search misses a node written a moment ago | Indexing runs from the table stream and takes up to about a minute. If it never appears, check the `IndexerDlq` and `IndexerIteratorAge` alarms; a node not indexed within 24 hours stays missing until it is re-indexed (see [Backups and data retention](#backups-and-data-retention)). |
+| Search misses a node written a moment ago | The indexer drains the graph's outbox every minute, so a new node reaches search within about a minute (an entity searched by its exact name is found at once). If it never appears, check the `IndexerBacklog`, `IndexFailures` and `IndexerDlq` alarms and the indexer's log; a node it failed on is re-indexed with `{"reindex": "failed"}` (see [Backups and data retention](#backups-and-data-retention)). |
 | A blank page, or `AccessDenied` (403) from CloudFront | The web app was not uploaded. `deploy.sh` stops when `build/site/index.html` is missing; for a stack deployed another way, run `./deployment/publish-site.sh`. |
 | A run stays `running` | Find its execution: `aws stepfunctions list-executions --state-machine-arn <arn of <prefix>-runs> --status-filter RUNNING`. An execution that ended while the run still says `running` was not finalized; the run is released when its record expires (8 hours). An execution still running past its 5-minute heartbeat ends as timed out (`RunsTimedOut`). |
-| `FailedEvents` or `IndexerDlq` alarm | Read a message (`aws sqs receive-message --queue-url <url>`) and fix the cause (for example a crawl of a removed site, or a model access error). `FailedEvents` holds failed crawl requests and sweeps: once fixed, choose re-sync on the product page (the next sweep runs by itself), then empty the queue with `aws sqs purge-queue --queue-url <url>`. `IndexerDlq` messages name stream positions only, not the changes: purge it once handled, and note that changes older than 24 hours are gone from the stream. |
+| `FailedEvents` or `IndexerDlq` alarm | Read a message (`aws sqs receive-message --queue-url <url>`) and fix the cause (for example a crawl of a removed site, or a model access error). `FailedEvents` holds failed crawl requests and sweeps: once fixed, choose re-sync on the product page (the next sweep runs by itself), then empty the queue with `aws sqs purge-queue --queue-url <url>`. `IndexerDlq` messages are failed indexer runs: the outbox still holds their changes, so the next drain applies them once the cause is fixed; purge the queue once handled. |
 | An invited user receives no email | The Cognito default sender sends at most 50 emails a day and is often filtered as spam: ask the user to check spam, resend the invitation (**Administration > Users**), or configure Amazon SES for the user pool. |
 | The **first** administrator missed the invitation, so nobody can sign in | Nobody can resend it from the app (that needs a signed-in administrator), and re-running `deploy.sh` does not resend it. Resend it from the CLI: `aws cognito-idp admin-create-user --user-pool-id <UserPoolId> --username <email> --message-action RESEND`. The temporary password is valid for 3 days from the resend. |
 | `insights-radar-mcp login` says the port is in use | Another program listens on 127.0.0.1:8765, which the MCP app client's redirect needs. Close it and run `login` again. |
@@ -1434,12 +1514,15 @@ model). Run it against a test deployment, not production.
     the list to `build/purge-<stack>-<region>.json`, and deletes nothing until you type the stack
     name. Without `--stack` it uses the stack `AIR_PREFIX` names. `--yes` skips the question and
     is accepted only with `--stack`. It deletes the main stack and, outside `us-east-1`, the edge
-    stack after it. Even with `retainData=true` the stack deletes the S3 Vectors indexes, the
+    stack after it. Even with `retainData=true` the stack deletes the Neptune cluster (keeping a final
+    snapshot), the OpenSearch Serverless collection, the
     knowledge base, the chat history (AgentCore Memory), the runtimes and the run-token key.
 
 2. If you deployed with `AIR_RETAIN_DATA=true` (the default), these resources are kept so you do not
    lose data, and you delete them yourself after exporting what you need:
-    - the two DynamoDB tables (deletion protection is on: turn it off first);
+    - the DynamoDB operations table (deletion protection is on: turn it off first);
+    - the final snapshot CloudFormation takes of the Neptune cluster (`aws neptune
+      describe-db-cluster-snapshots --snapshot-type manual` lists it);
     - the assets bucket `<prefix>-assets-<account>-<region>`, the site bucket and the access-log
       bucket (empty them, including object versions, before deleting);
     - the Cognito user pool `<prefix>-users` (deletion protection is on: turn it off first);
@@ -1463,7 +1546,7 @@ model). Run it against a test deployment, not production.
     vault, every recovery point in it, and then the key.
 
 3. To delete them in the same step, run `./deployment/destroy.sh --stack <stack> --purge`. Before anything is
-   deleted it lists the stack's tables, buckets, user pool, keys, vector bucket, log groups and secrets,
+   deleted it lists the stack's table, Neptune cluster and its snapshots, buckets, user pool, keys, log groups and secrets,
    including the log groups that AWS Lambda and AgentCore Runtime create for the stack's functions
    and agents, and asks you to type the stack name; afterwards it turns off deletion protection,
    empties every bucket version and deletes them, and schedules the KMS keys for deletion after 7

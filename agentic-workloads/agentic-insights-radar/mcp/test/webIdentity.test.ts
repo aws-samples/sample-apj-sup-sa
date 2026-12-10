@@ -171,6 +171,8 @@ describe('WebIdentitySigner', () => {
   it.each([
     ['not-a-jwt', 'did not print an id token'],
     [token({ iss: 'https://other.example.com' }), 'is from https://other.example.com'],
+    [token({ iss: 'https://id.example.com/' }), null], // Auth0 style: a trailing slash (code review 436ea04 #5)
+    [token({ iss: 'https://id.example.com.evil/' }), 'is from https://id.example.com.evil/'],
     [token({ aud: 'other' }), 'is not for'],
     [token({ aud: ['x', CONFIG.audience] }), null],
     [jwt(NOW / 1000 - 1, { iss: CONFIG.issuer, aud: CONFIG.audience, sub: 'alice' }), 'has expired'],

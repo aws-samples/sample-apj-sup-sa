@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 
-"""Lambda functions, the HTTP API, the run workflow, the schedule and the stream indexer.
+"""Lambda functions, the HTTP API, the run workflow, the schedules and the search indexer.
 
 Each function has its own role with only what it uses. The HTTP API has two kinds of routes:
 
@@ -35,13 +35,13 @@ from aws_cdk import aws_events as events
 from aws_cdk import aws_events_targets as targets
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
-from aws_cdk import aws_lambda_event_sources as sources
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_route53 as route53
 from aws_cdk import aws_s3_assets as s3_assets
 from aws_cdk import aws_sqs as sqs
 from aws_cdk import aws_stepfunctions as sfn
 from aws_cdk import aws_stepfunctions_tasks as tasks
+from cdk_nag import NagPackSuppression, NagSuppressions, RegexAppliesTo
 from constructs import Construct
 
 from insights_radar_infra.config import RETENTION_DAYS, SOLUTION_VERSION, DeployConfig
@@ -52,6 +52,8 @@ from insights_radar_infra.digest import (
     UNSUBSCRIBE_RATE,
     Digest,
 )
+from insights_radar_infra.graph import Graph, vpc_function_role
+from insights_radar_infra.monitoring import NAMESPACE
 from insights_radar_infra.search import DOCS_PREFIX, GRAPH_INDEX, Search
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -167,6 +169,7 @@ class Backend(Construct):
         data: Data,
         search: Search,
         user_pool_id: str,
+        graph: Graph,
     ) -> None:
         super().__init__(scope, cid)
         if not LAMBDA_BUNDLE.exists():
@@ -177,6 +180,7 @@ class Backend(Construct):
         self._retention = logs.RetentionDays[RETENTION_DAYS[config.log_retention_days]]
         self._data = data
         self._search = search
+        self._graph = graph
         self._code = lambda_.Code.from_asset(str(LAMBDA_BUNDLE))
         self.functions: list[lambda_.Function] = []
 
@@ -191,11 +195,12 @@ class Backend(Construct):
             f"https://{self.http_api.api_id}.execute-api.{Aws.REGION}.{Aws.URL_SUFFIX}"
         )
         self.base_env = {
-            "AIR_GRAPH_TABLE": data.graph_table.table_name,
+            "AIR_NEPTUNE_ENDPOINT": graph.endpoint,
+            "AIR_NEPTUNE_PORT": graph.port,
+            "AIR_SEARCH_ENDPOINT": search.endpoint,
             "AIR_OPS_TABLE": data.ops_table.table_name,
             "AIR_ASSETS_BUCKET": data.assets.bucket_name,
-            "AIR_VECTOR_BUCKET": search.vector_bucket_name,
-            "AIR_VECTOR_INDEX": GRAPH_INDEX,
+            "AIR_SEARCH_INDEX": GRAPH_INDEX,
             "AIR_KB_ID": search.kb_id,
             "AIR_KB_S3_SOURCE_ID": search.documents_source_id,
             "AIR_RUN_KEY_ID": data.run_key.key_arn,
@@ -235,7 +240,10 @@ class Backend(Construct):
         env: dict[str, str] | None = None,
         dlq: sqs.IQueue | None = None,
         reserved: int | None = None,
+        vpc: bool = False,
     ) -> lambda_.Function:
+        """``vpc`` places the function in the graph's private subnets and client security group: every function
+        that reads or writes Neptune or OpenSearch (both are reachable only from inside the VPC)."""
         log_group = logs.LogGroup(
             self,
             f"{name}Logs",
@@ -244,11 +252,17 @@ class Backend(Construct):
             removal_policy=self._data.removal,
         )
         # Own role with log access to its own log group only (instead of AWSLambdaBasicExecutionRole).
-        role = iam.Role(
-            self,
-            f"{name}Role",
-            assumed_by=iam.ServicePrincipal("lambda.amazonaws.com"),
-            description=f"Agentic Insights Radar {name} function",
+        role = (
+            vpc_function_role(
+                self, f"{name}Role", f"Agentic Insights Radar {name} function"
+            )
+            if vpc
+            else iam.Role(
+                self,
+                f"{name}Role",
+                assumed_by=iam.ServicePrincipal("lambda.amazonaws.com"),
+                description=f"Agentic Insights Radar {name} function",
+            )
         )
         role.add_to_policy(
             iam.PolicyStatement(
@@ -272,6 +286,9 @@ class Backend(Construct):
             log_group=log_group,
             tracing=lambda_.Tracing.ACTIVE,
             dead_letter_queue=dlq,
+            vpc=self._graph.vpc if vpc else None,
+            vpc_subnets=self._graph.subnets if vpc else None,
+            security_groups=[self._graph.client_sg] if vpc else None,
             # Only with reservedConcurrency=true: new accounts have too small a quota to reserve any.
             reserved_concurrent_executions=reserved
             if self._config.reserved_concurrency
@@ -285,9 +302,46 @@ class Backend(Construct):
     ) -> None:
         fn.add_to_role_policy(iam.PolicyStatement(actions=actions, resources=resources))
 
-    def _vectors(self, fn: lambda_.Function, actions: list[str]) -> None:
-        self._allow(fn, actions, [self._search.graph_index_arn])
-        self._data.key.grant_encrypt_decrypt(fn)
+    def grant_graph(self, fn: lambda_.Function, write: bool) -> None:
+        """Neptune access for a function another construct made through ``function(..., vpc=True)``."""
+        self._neptune(fn, write)
+
+    def _neptune(self, fn: lambda_.Function, write: bool) -> None:
+        """IAM-authenticated openCypher on this cluster only. The function must have been made with ``vpc=True``."""
+        actions = [
+            "neptune-db:connect",
+            "neptune-db:ReadDataViaQuery",
+            "neptune-db:GetQueryStatus",
+        ]
+        if write:
+            actions += ["neptune-db:WriteDataViaQuery", "neptune-db:DeleteDataViaQuery"]
+        self._allow(fn, actions, [self._graph.data_arn])
+        # Neptune's IAM resource is the cluster's resource id followed by "/*": its only form, and it names
+        # this cluster alone (https://docs.aws.amazon.com/neptune/latest/userguide/iam-data-resources.html).
+        NagSuppressions.add_resource_suppressions(
+            cast(iam.Role, fn.role),
+            [
+                NagPackSuppression(
+                    id="AwsSolutions-IAM5",
+                    reason="Neptune data-plane actions take the cluster resource id plus /*, the only resource form "
+                    "IAM database authentication accepts; it covers this cluster only.",
+                    applies_to=[
+                        RegexAppliesTo(
+                            regex="/^Resource::arn:<AWS::Partition>:neptune-db:.*ClusterResourceId>\\/\\*$/g"
+                        )
+                    ],
+                )
+            ],
+            apply_to_children=True,
+        )
+
+    def _search_access(self, fn: lambda_.Function, write: bool) -> None:
+        """Query (and with ``write``, index) the OpenSearch Serverless collection."""
+        if write:
+            self._search.grant_write(fn)
+        else:
+            self._search.grant_read(fn)
+        self._data.key.grant_decrypt(fn)
 
     def only_partitions(
         self, fn: lambda_.Function, keys: list[str], read_only: list[str] | None = None
@@ -408,13 +462,14 @@ class Backend(Construct):
             # cfn_nag skip's "load is bounded by WAF rate limits and API throttling" never held for
             # it (P2-086). Reserved only with reservedConcurrency=true, like the other reservations.
             reserved=10,
+            vpc=True,
         )
-        data.graph_table.grant_read_write_data(tools)
+        self._neptune(tools, write=True)
         data.ops_table.grant_read_write_data(tools)
         data.assets.grant_read(tools, "radars/*")  # radar_get reads radar versions
         data.assets.grant_put(tools, "drafts/*")  # draft_save writes the Markdown
         self._list_only_prefixes(tools, ["radars", "drafts"])
-        self._vectors(tools, ["s3vectors:QueryVectors", "s3vectors:GetVectors"])
+        self._search_access(tools, write=False)
         self._allow(tools, ["bedrock:InvokeModel"], [search.embed_model_arn])
         self._allow(tools, ["bedrock:Retrieve"], [search.kb_arn])
         self._allow(tools, ["kms:VerifyMac"], [data.run_key.key_arn])
@@ -499,11 +554,12 @@ class Backend(Construct):
             "insights_radar.api.workers.finalize",
             "Records a run's outcome and charges its budget",
             reserved=2,
+            vpc=True,
         )
         data.ops_table.grant_read_write_data(finalize)
         # Finalize removes the entities a run that ended early created and left unlinked (code review r50:
-        # without the graph table, every removal failed with AccessDenied and was only logged).
-        data.graph_table.grant_read_write_data(finalize)
+        # without graph write access, every removal failed with AccessDenied and was only logged).
+        self._neptune(finalize, write=True)
 
         start = tasks.LambdaInvoke(
             self,
@@ -703,6 +759,7 @@ class Backend(Construct):
             "Agentic Insights Radar HTTP API",
             timeout=29,
             memory=1536,
+            vpc=True,  # the graph and search are reachable only from the VPC
             # No runtime role ARNs: the agent tool and chat usage gates live on their own function URLs,
             # and without the ARNs this function refuses /agent/* even if a route to it is re-added.
             env={
@@ -740,13 +797,13 @@ class Backend(Construct):
         self._allow(
             api, ["lambda:InvokeFunction"], [crawler.function_arn, watch.function_arn]
         )  # unqualified only
-        data.graph_table.grant_read_write_data(api)
+        self._neptune(api, write=True)
         data.ops_table.grant_read_write_data(api)
         data.assets.grant_read_write(api)
         data.assets.grant_delete(api)
         self._no_version_deletes(api)
         self.api_function = api
-        self._vectors(api, ["s3vectors:QueryVectors", "s3vectors:GetVectors"])
+        self._search_access(api, write=False)
         self._allow(api, ["bedrock:InvokeModel"], [search.embed_model_arn])
         self._allow(api, KB_ACTIONS, [kb_arn])
         self._allow(api, ["kms:GenerateMac", "kms:VerifyMac"], [data.run_key.key_arn])
@@ -885,12 +942,13 @@ class Backend(Construct):
             },
             dlq=self.failed_events,
             reserved=1,
+            vpc=True,
         )
         self._allow(sweep, ["lambda:InvokeFunction"], [crawler.function_arn])
         data.ops_table.grant_read_write_data(sweep)
         # Read and write: the sweep deletes the nodes an administrator queued for deletion (a node with more
         # links than one request removes), which a read-only grant refused, so a queued delete never finished.
-        data.graph_table.grant_read_write_data(sweep)
+        self._neptune(sweep, write=True)
         # Radar autopilot only adds new radar versions: read and put, never delete, so a bug in the
         # sweep cannot remove a radar's version history (P2-031).
         data.assets.grant_read(sweep, "radars/*")
@@ -936,7 +994,10 @@ class Backend(Construct):
             ],
         )
         # The queue is KMS-encrypted: its writers need the data key, EventBridge only for these rules.
-        rule_names = [rule_name, watch_rule_name]
+        index_rule_name = (
+            f"{self._config.prefix}-index"  # the indexer's schedule, below
+        )
+        rule_names = [rule_name, watch_rule_name, index_rule_name]
         writers = [crawler, sweep, watch]
         if self.digest is not None:
             rule_names.append(self.digest.rule_name)
@@ -961,19 +1022,8 @@ class Backend(Construct):
             )
         )
 
-        # Graph -> vector index, from the table stream.
-        index = self.function(
-            "Indexer",
-            "insights_radar.api.workers.index",
-            "Keeps the graph vector index in step with the graph table; invoked by hand, re-indexes",
-            # A stream batch takes seconds; a hand-invoked reindex page of 500 nodes takes minutes.
-            timeout=900,
-        )
-        self._vectors(index, ["s3vectors:PutVectors", "s3vectors:DeleteVectors"])
-        # The reindex reads the nodes (and records the stream's failures) itself (CTR HC-074, HC-106).
-        data.graph_table.grant_read_data(index)
-        data.ops_table.grant_read_write_data(index)
-        self._allow(index, ["bedrock:InvokeModel"], [search.embed_model_arn])
+        # Graph -> search index (the internal radar's sync-os): every minute, drain the GraphChange outbox
+        # the graph writes in the same query as each change, embed, and upsert or delete in OpenSearch.
         dlq = sqs.Queue(
             self,
             "IndexerDlq",
@@ -982,17 +1032,38 @@ class Backend(Construct):
             enforce_ssl=True,
             retention_period=Duration.days(14),
         )
-        index.add_event_source(
-            sources.DynamoEventSource(
-                data.graph_table,
-                starting_position=lambda_.StartingPosition.TRIM_HORIZON,
-                batch_size=50,
-                max_batching_window=Duration.seconds(5),
-                bisect_batch_on_error=True,
-                report_batch_item_failures=True,
-                retry_attempts=5,
-                on_failure=sources.SqsDlq(dlq),
-            )
+        index = self.function(
+            "Indexer",
+            "insights_radar.api.workers.index",
+            "Every minute: drains the graph change outbox into the search index; invoked by hand, re-indexes",
+            # A minute's outbox takes seconds; a hand-invoked reindex page of 500 nodes takes minutes.
+            timeout=900,
+            # Its backlog, for the IndexerBacklog alarm; the namespace carries the prefix, as the log metrics do.
+            env={"AIR_METRICS_NAMESPACE": f"{NAMESPACE}/{self._config.prefix}"},
+            dlq=dlq,
+            # One drain at a time is the IndexLease's job (code review 6652653 #2), so a reindex by hand during
+            # a scheduled drain gets its "busy" answer rather than a Lambda throttle: with
+            # reservedConcurrency=true, two (code review d8b02af #2).
+            reserved=2,
+            vpc=True,
+        )
+        self._neptune(index, write=True)  # deletes the outbox entries it drained
+        self._search_access(index, write=True)
+        data.ops_table.grant_read_write_data(index)
+        self._allow(index, ["bedrock:InvokeModel"], [search.embed_model_arn])
+        events.Rule(
+            self,
+            "IndexEveryMinute",
+            rule_name=index_rule_name,
+            schedule=events.Schedule.rate(Duration.minutes(1)),
+            description="Drain the graph change outbox into the search index",
+            # The outbox keeps every change until a drain applies it, so a missed minute loses nothing;
+            # the dead letter only makes a run of missed deliveries visible.
+            targets=[
+                targets.LambdaFunction(
+                    index, retry_attempts=0, dead_letter_queue=self.failed_events
+                )
+            ],
         )
         self.indexer_dlq = dlq
         self.indexer = index
@@ -1017,12 +1088,15 @@ class Backend(Construct):
                 "AIR_SEED_BUNDLE_BUCKET": bundle.s3_bucket_name,
                 "AIR_SEED_BUNDLE_KEY": bundle.s3_object_key,
             }
+        if data.legacy_graph_table is not None:
+            seed_env["AIR_LEGACY_GRAPH_TABLE"] = data.legacy_graph_table.table_name
         seed = self.function(
             "Seed",
             "insights_radar.api.workers.seed",
             "Creates missing built-in modules, applies the seed bundle and migrates stored data for a release",
             timeout=SEED_TIMEOUT_SECONDS,
             env=seed_env,
+            vpc=True,
         )
         if bundle is not None:
             # The bundle object only: the asset bucket is the account's shared CDK bootstrap bucket, which
@@ -1034,7 +1108,13 @@ class Backend(Construct):
                 )
             )
         data.ops_table.grant_read_write_data(seed)
-        data.graph_table.grant_read_write_data(seed)
+        self._neptune(seed, write=True)
+        if data.legacy_graph_table is not None:
+            # Reads release 1.0's graph table into Neptune, once; it never writes or deletes it.
+            data.legacy_graph_table.grant(
+                seed, "dynamodb:Scan", "dynamodb:DescribeTable"
+            )
+            data.key.grant_decrypt(seed)
         trigger = triggers.Trigger(
             self,
             "SeedOnDeploy",
@@ -1042,7 +1122,7 @@ class Backend(Construct):
             execute_on_handler_change=True,
             timeout=Duration.seconds(SEED_TIMEOUT_SECONDS),
         )
-        trigger.execute_after(data.ops_table, data.graph_table)
+        trigger.execute_after(data.ops_table, self._graph.writer, self._search.indexes)
         self._seed = trigger
 
     def seed_last(self, *others: Construct) -> None:

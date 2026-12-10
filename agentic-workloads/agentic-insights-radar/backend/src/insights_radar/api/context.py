@@ -20,9 +20,12 @@ from botocore.config import Config
 from insights_radar.audit.log import AuditLog
 from insights_radar.chat.budget import ChatBudget
 from insights_radar.core.clock import Clock, SystemClock
+from insights_radar.graph.cypher import NeptuneCypher
+from insights_radar.graph.legacy import LegacyGraphImport
 from insights_radar.graph.moderation import RunOrphans
+from insights_radar.graph.opensearch import OpenSearchIndex
 from insights_radar.graph.repository import GraphRepository
-from insights_radar.graph.search import HybridSearch, S3VectorsIndex, TitanEmbedder
+from insights_radar.graph.search import HybridSearch, TitanEmbedder
 from insights_radar.identity.run_token import KmsHmac, RunTokenService
 from insights_radar.identity.users import LiveRoles, UserAdmin
 from insights_radar.insights.delivery import DeliveryConfig, DeliveryService
@@ -49,11 +52,10 @@ _BOTO_API = Config(retries={"max_attempts": 2, "mode": "standard"}, connect_time
 @dataclass(frozen=True, slots=True)
 class Settings:
     region: str
-    graph_table: str
+    neptune_endpoint: str
     ops_table: str
     assets_bucket: str
-    vector_bucket: str
-    vector_index: str
+    search_endpoint: str
     kb_id: str
     kb_s3_source_id: str
     run_key_id: str
@@ -68,6 +70,11 @@ class Settings:
     user_pool_client_id: str
     cognito_domain: str
     solution_version: str
+    neptune_port: str = "8182"
+    search_index: str = "nodes"
+    # The namespace the indexer publishes its backlog metric to (empty: it publishes none).
+    metrics_namespace: str = ""
+    legacy_graph_table: str = ""  # a 1.0 deployment's retained graph table, for the seed's import
     # The whole deployment's per-minute ceiling for each model-backed bucket (SR2-11).
     workspace_rate_per_minute: int = 600
     # The chat runtime's model (the deploy option chatModel): chat usage is weighted at its tier (B3-029).
@@ -95,11 +102,14 @@ class Settings:
 
         return cls(
             region=get("AWS_REGION", "us-east-1"),
-            graph_table=get("AIR_GRAPH_TABLE"),
+            neptune_endpoint=get("AIR_NEPTUNE_ENDPOINT"),
+            neptune_port=get("AIR_NEPTUNE_PORT", "8182"),
             ops_table=get("AIR_OPS_TABLE"),
             assets_bucket=get("AIR_ASSETS_BUCKET"),
-            vector_bucket=get("AIR_VECTOR_BUCKET"),
-            vector_index=get("AIR_VECTOR_INDEX", "nodes"),
+            search_endpoint=get("AIR_SEARCH_ENDPOINT"),
+            search_index=get("AIR_SEARCH_INDEX", "nodes"),
+            metrics_namespace=get("AIR_METRICS_NAMESPACE", ""),
+            legacy_graph_table=get("AIR_LEGACY_GRAPH_TABLE", ""),
             kb_id=get("AIR_KB_ID"),
             kb_s3_source_id=get("AIR_KB_S3_SOURCE_ID"),
             run_key_id=get("AIR_RUN_KEY_ID"),
@@ -148,10 +158,6 @@ class AppContext:
         return self._session.resource("dynamodb", config=self._boto)
 
     @cached_property
-    def graph_table(self) -> Any:
-        return self._ddb.Table(self.settings.graph_table)
-
-    @cached_property
     def ops_table(self) -> Any:
         return self._ddb.Table(self.settings.ops_table)
 
@@ -169,12 +175,46 @@ class AppContext:
 
     @cached_property
     def graph(self) -> GraphRepository:
-        return GraphRepository(self.graph_table, self.clock)
+        # One query is one transaction on Neptune; the client retries only what is safe to retry
+        # (NeptuneCypher), so botocore's own retries are off and the read timeout fits the caller's budget.
+        client = self._session.client(
+            "neptunedata",
+            endpoint_url=f"https://{self.settings.neptune_endpoint}:{self.settings.neptune_port}",
+            config=Config(
+                retries={"max_attempts": 1, "mode": "standard"},
+                connect_timeout=2 if self.request_scoped else 5,
+                read_timeout=10 if self.request_scoped else 30,
+            ),
+        )
+        return GraphRepository(NeptuneCypher(self.settings.neptune_endpoint, client=client), self.clock, ddb=self._ddb)
+
+    @cached_property
+    def legacy_import(self) -> LegacyGraphImport | None:
+        """The import of a 1.0 deployment's graph table, when the deploy named one."""
+        name = self.settings.legacy_graph_table
+        return (
+            LegacyGraphImport(self._ddb.Table(name), self.graph.cypher, self.clock, ops_table=self.ops_table)
+            if name
+            else None
+        )
+
+    @cached_property
+    def search_index(self) -> OpenSearchIndex:
+        # On a request's path (29 s at API Gateway, two searches and an embedding in a row) a slow collection
+        # must fail fast, so the degraded keyword answer still goes out (code review 6652653 #1), as the graph
+        # client does above.
+        return OpenSearchIndex(
+            self.settings.search_endpoint,
+            self.settings.search_index,
+            self.settings.region,
+            self._session,
+            timeout=4 if self.request_scoped else 20,
+            attempts=2 if self.request_scoped else 4,
+        )
 
     @cached_property
     def search(self) -> HybridSearch:
-        index = S3VectorsIndex(self.client("s3vectors"), self.settings.vector_bucket, self.settings.vector_index)
-        return HybridSearch(self.graph, index, TitanEmbedder(self.client("bedrock-runtime")))
+        return HybridSearch(self.graph, self.search_index, TitanEmbedder(self.client("bedrock-runtime")))
 
     @cached_property
     def modules(self) -> ModuleRepository:

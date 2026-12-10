@@ -40,6 +40,7 @@ from insights_radar.core.names import NameNormalizer
 from insights_radar.core.tokens import BudgetSnapshot
 from insights_radar.core.urls import UrlGuard
 from insights_radar.graph.model import Node, NodeFactory, node_type_of
+from insights_radar.graph.moderation import QUEUE_PK, NodeRemoval
 from insights_radar.graph.registry import (
     ENTITIES,
     EVIDENCE,
@@ -809,6 +810,11 @@ class AgentTools:
             hashlib.sha256(f"{module.slug}|{node_type.value}|{url}|{title}".encode()).hexdigest()[:32],
         )
         if not created:
+            if self._queued_for_removal(node.id):
+                # An earlier try whose links failed, queued for the sweep but not flagged (the graph refused that
+                # too): links made now would go with it (code review 4c23187 #1). Once the sweep (every 5
+                # minutes) removes it, the retry creates the node afresh.
+                raise ConflictError("an earlier try of this call is being cleaned up; retry in a few minutes")
             # The retry of a call whose answer was lost, or the same claim about another entity: either
             # way the links this call asked for are made (idempotent) and reported, so the agent is not
             # told nothing while believing it linked the evidence (B3-055).
@@ -920,8 +926,31 @@ class AgentTools:
         try:
             return [self._link(node.id, edge, target, module, claims) for edge, target in plan]
         except Exception:
-            self._ctx.graph.delete(node.id)
+            self._discard(node, module)
             raise
+
+    def _discard(self, node: Node, module: ModuleDefinition) -> None:
+        """Delete a node whose links failed. A delete that fails too (a busy or slow graph) must not hide the
+        link error the agent acts on: the node is queued for the sweep instead (code review d8b02af #4)."""
+        try:
+            self._ctx.graph.delete(node.id)
+        except NotFoundError:
+            return
+        except Exception:
+            log.warning("could not delete %s after its links failed; queueing it for removal", node.id, exc_info=True)
+            try:
+                # The queue item first: the graph just refused a write, so the flag may fail too (code review
+                # bf98684 #5).
+                NodeRemoval.of(self._ctx).enqueue(node, self._actor(module))
+            except Exception:
+                log.exception("could not queue %s for removal; it is left without its links", node.id)
+                return
+            try:
+                self._ctx.graph.mark_deleting(node.id)
+            except NotFoundError:
+                pass  # the delete committed after all; the sweep finds nothing to do
+            except Exception:
+                log.warning("could not flag %s; the sweep flags it", node.id, exc_info=True)
 
     def _output_node(self, claims: RunClaims, module: ModuleDefinition, b: Body, base: Node | None = None) -> Node:
         if module.output_kind is None:
@@ -981,9 +1010,22 @@ class AgentTools:
         key = NameNormalizer.title_key(draft.title)
         actor = self._actor(module)
         recent = self._ctx.graph.recent(draft.type, insight_kind=draft.insight_kind, limit=TWIN_SCAN)
+        # A twin on its way out takes no links, so it is no twin (code review 92b0ff4 #1).
         return next(
-            (n for n in recent.items if n.created_by == actor and NameNormalizer.title_key(n.title) == key), None
+            (
+                n
+                for n in recent.items
+                if n.created_by == actor
+                and NameNormalizer.title_key(n.title) == key
+                and not self._ctx.graph.is_deleting(n.id)
+                and not self._queued_for_removal(n.id)
+            ),
+            None,
         )
+
+    def _queued_for_removal(self, node_id: str) -> bool:
+        """Whether the node waits in the removal sweep's queue (flagged or not)."""
+        return "Item" in self._ctx.ops_table.get_item(Key={"pk": QUEUE_PK, "sk": node_id}, ConsistentRead=True)
 
     def _fold_into(
         self, twin: Node, plan: list[tuple[EdgeType, str]], module: ModuleDefinition, claims: RunClaims

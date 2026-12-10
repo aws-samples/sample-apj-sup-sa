@@ -24,8 +24,8 @@ from typing import Any
 from botocore.exceptions import ClientError
 
 from insights_radar.core.clock import Clock, SystemClock, iso
+from insights_radar.core.dynamo import _from_ddb, _to_ddb
 from insights_radar.core.errors import ConflictError, NotFoundError, ValidationError
-from insights_radar.graph.repository import _from_ddb, _to_ddb
 
 MAX_SKILL_BYTES = 64 * 1024
 MAX_SKILLS = 50  # in the library

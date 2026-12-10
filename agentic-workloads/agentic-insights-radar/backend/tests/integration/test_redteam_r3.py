@@ -8,18 +8,20 @@ Each test names the finding it closes; the scenario is the one the review reprod
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 from typing import Any
 
 import pytest
 
 from insights_radar.core.clock import FixedClock
+from tests.graph_faults import Faulty, drop_node
 from tests.integration.harness import CALLER_ARN, Client, TestContext, ensure_running
 
 
 @pytest.fixture
-def ctx(graph_table: Any, ops_table: Any, clock: FixedClock) -> TestContext:
-    return TestContext(graph_table, ops_table, clock)
+def ctx(cypher: Any, ops_table: Any, clock: FixedClock) -> TestContext:
+    return TestContext(cypher, ops_table, clock)
 
 
 @pytest.fixture
@@ -92,7 +94,7 @@ def test_b3_001_private_is_never_lowered_by_a_later_public_update(api: Client, c
     assert ctx.graph.get(nid).private is True
 
 
-def test_b3_001_the_repository_keeps_private_sticky_and_stamps_unstamped_nodes(ctx: TestContext) -> None:
+def test_b3_001_the_repository_keeps_private_sticky_and_stamps_unstamped_nodes(ctx: TestContext, cypher: Any) -> None:
     from insights_radar.graph.model import Node
     from insights_radar.graph.registry import NodeType
 
@@ -100,10 +102,8 @@ def test_b3_001_the_repository_keeps_private_sticky_and_stamps_unstamped_nodes(c
     ctx.unstamp(node.id)
     # An update that does not raise the stamp keeps an unstamped node unstamped (never declared public).
     kept = ctx.graph.update(node.id, {"summary": "x", "private": False}, 1, "module:signal")
-    assert (
-        kept.stamped is False
-        and "private" not in ctx.graph._table.get_item(Key={"pk": f"N#{node.id}", "sk": "META"})["Item"]
-    )
+    stored = cypher.run("MATCH (n:V:Node {`~id`: $id}) RETURN n.private AS p", {"id": node.id})
+    assert kept.stamped is False and stored == [{"p": None}]
     raised = ctx.graph.update(node.id, {"summary": "y", "private": True}, 2, "module:signal")
     assert raised.private is True and raised.stamped is True
     lowered = ctx.graph.update(node.id, {"summary": "z", "private": False}, 3, "module:signal")
@@ -636,9 +636,9 @@ def test_b3_017_viewers_get_names_summaries_and_documentation_hosts_only(api: Cl
 def test_cr3_01_the_seed_repairs_what_the_previous_release_wrote_after_a_rollback(
     api: Client, ctx: TestContext
 ) -> None:
-    """Through the ledger, as a deploy runs it: upgrade, rollback writes, upgrade. The re-keys keep no
-    done mark, so the second seed checks the stored keys again (CR3-01, P3-003), and a deleted private
-    writer the rolled-back release recorded only in the legacy tombstone item is split (SR3-01)."""
+    """Through the ledger, as a deploy runs it: upgrade, rollback writes, upgrade. The migrations keep no
+    done mark, so the second seed checks again (CR3-01, P3-003), and a deleted private writer the
+    rolled-back release recorded only in the legacy tombstone item is split (SR3-01)."""
     from insights_radar.api import workers
     from insights_radar.graph.model import Node
     from insights_radar.graph.registry import NodeType
@@ -646,45 +646,35 @@ def test_cr3_01_the_seed_repairs_what_the_previous_release_wrote_after_a_rollbac
     node = ctx.graph.create(Node(id="", type=NodeType.TREND, title="t"), "user:u-admin")
     first = workers.seed({}, None, ctx)
     assert not first["failed"]
-    assert ctx.ops_table.get_item(Key={"pk": "MIGRATION#rekey_list_index:v1", "sk": "STATE"}).get("Item") is None
+    for name in ("split_tombstone:v1", "rekey_list_index:v1", "rekey_names:v1", "index_created:v1"):
+        assert ctx.ops_table.get_item(Key={"pk": f"MIGRATION#{name}", "sk": "STATE"}).get("Item") is None
     # An older build's permanent done mark is ignored, not trusted.
-    ctx.ops_table.put_item(Item={"pk": "MIGRATION#rekey_list_index:v1", "sk": "STATE", "done": True})
-    # The rolled-back release writes the old list key and records a deleted private writer its own way.
-    ctx.graph._table.update_item(
-        Key={"pk": f"N#{node.id}", "sk": "META"},
-        UpdateExpression="SET updated_at = :u, gsi1sk = :k",
-        ExpressionAttributeValues={":u": "2099-01-01T00:00:00Z", ":k": f"{node.created_at}#{node.id}"},
-    )
+    ctx.ops_table.put_item(Item={"pk": "MIGRATION#split_tombstone:v1", "sk": "STATE", "done": True})
+    # The rolled-back release records a deleted private writer its own way.
     ctx.ops_table.put_item(Item={"pk": "MODULES", "sk": "TOMBSTONE", "private_writers": {"old-pw"}})
     assert not workers.seed({}, None, ctx)["failed"]
-    assert [n.id for n in ctx.graph.recent(NodeType.TREND, after="2098-01-01T00:00:00Z").items] == [node.id]
+    assert [n.id for n in ctx.graph.recent(NodeType.TREND).items] == [node.id]
     assert ctx.ops_table.get_item(Key={"pk": "MODULES", "sk": "TOMBSTONE#PRIVATE#old-pw"}).get("Item")
     assert "old-pw" in ctx.modules.private_writer_slugs()
 
 
 def test_b3_019_a_migration_short_of_time_resumes_where_it_stopped(ctx: TestContext) -> None:
     from insights_radar.core.dynamo import MigrationLedger
-    from insights_radar.graph.model import Node
-    from insights_radar.graph.registry import NodeType
 
+    # Working-on marks written before their by-user index key (CR2-12): a paged migration of the ops table.
     for i in range(5):
-        node = ctx.graph.create(Node(id="", type=NodeType.SIGNAL, title=f"S{i}"), "user:u-admin")
-        ctx.graph._table.update_item(
-            Key={"pk": f"N#{node.id}", "sk": "META"},
-            UpdateExpression="SET gsi1sk = :k",
-            ExpressionAttributeValues={":k": f"old#{node.id}"},
-        )
+        ctx.ops_table.put_item(Item={"pk": f"WORKING#signal/{i}", "sk": "USER#u-1"})
     ledger = MigrationLedger(ctx.ops_table)
 
     def migrate(start: Any, hook: Any) -> int:
-        return ctx.graph.rekey_list_index(page_size=2, start=start, on_page=hook)
+        return ctx.insights.index_working_marks(page_size=2, start=start, on_page=hook)
 
     first = ledger.run("m:v1", migrate, lambda: False)  # one page, then out of time
     assert first is not None and first <= 2
     assert ledger.cursor("m:v1")
     assert ledger.run("m:v1", migrate, lambda: True) == 5 - first  # the rest, from where it stopped
     assert ledger.cursor("m:v1") is None  # finished: no state left, and no done mark (CR3-01)
-    assert ledger.run("m:v1", migrate, lambda: True) == 0  # the next deploy checks again from the start
+    assert ledger.run("m:v1", migrate, lambda: True) == 0
 
 
 def test_b3_019_the_seed_stops_a_migration_when_the_lambda_runs_short() -> None:
@@ -864,36 +854,70 @@ def test_b3_057_the_retry_after_a_link_failure_records_the_evidence(
     assert status == 200 and r2["result"]["created"] is True and len(r2["result"]["links"]) == 1
 
 
-def test_b3_056_a_dangling_key_raced_by_another_writer_is_left_to_it(ctx: TestContext, monkeypatch: Any) -> None:
+def test_a_retry_does_not_link_a_node_queued_for_removal(api: Client, ctx: TestContext, monkeypatch: Any) -> None:
+    """Code review 4c23187 #1: the graph refused the link, the cleanup delete and the flag; the retry got the
+    queued node back and linked it, and the sweep then deleted it with those links."""
+    from insights_radar.core.errors import ConflictError, ServiceUnavailableError
+    from insights_radar.graph.moderation import NodeRemoval
+
+    tok = _tok(ctx, "scout")
+    _, e1 = api.tool("kg_upsert_entity", tok, {"type": "organization", "name": "Octank"})
+    a = {
+        "type": "fact",
+        "title": "Price cut",
+        "evidence_url": "https://news.example.com/x",
+        "about": [e1["result"]["id"]],
+    }
+    real_link, real_delete, real_mark = ctx.graph.link, ctx.graph.delete, ctx.graph.mark_deleting
+
+    def refused(*args: Any, **kwargs: Any) -> Any:
+        raise ServiceUnavailableError("the graph is busy; retry")
+
+    monkeypatch.setattr(ctx.graph, "link", refused)
+    monkeypatch.setattr(ctx.graph, "delete", refused)
+    monkeypatch.setattr(ctx.graph, "mark_deleting", refused)
+    assert api.tool("kg_add_evidence", tok, a)[0] == 503
+    monkeypatch.setattr(ctx.graph, "link", real_link)
+    monkeypatch.setattr(ctx.graph, "delete", real_delete)
+    monkeypatch.setattr(ctx.graph, "mark_deleting", real_mark)
+    status, body = api.tool("kg_add_evidence", tok, a)
+    assert status == ConflictError.status and "being cleaned up" in json.dumps(body)
+    assert NodeRemoval.of(ctx).sweep() == 1
+    status, r2 = api.tool("kg_add_evidence", tok, a)
+    assert status == 200 and r2["result"]["created"] is True and len(r2["result"]["links"]) == 1
+
+
+def test_b3_056_a_dangling_key_raced_by_another_writer_is_left_to_it(ctx: TestContext, cypher: Any) -> None:
     from botocore.exceptions import ClientError
 
+    from insights_radar.core.errors import NotFoundError
     from insights_radar.graph.model import Node
     from insights_radar.graph.registry import NodeType
 
     draft = Node(id="", type=NodeType.FACT, title="F", evidence_url="https://news.example.com/x", module="scout")
     node, _ = ctx.graph.create_once(draft, "module:scout", "k1")
-    ctx.graph._table.delete_item(Key={"pk": f"N#{node.id}", "sk": "META"})
-    real = ctx.graph._table.delete_item
+    drop_node(cypher, node.id)  # the node went, its idempotency key did not
+    stale = "MATCH (d:V:Dedupe {`~id`: $key}) WHERE d.node_id = $id DELETE d"
 
-    def raced(**kwargs: Any) -> Any:
-        if kwargs.get("ConditionExpression") == "node_id = :n":
-            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException", "Message": "x"}}, "DeleteItem")
-        return real(**kwargs)
+    class _Raced:
+        """Another writer took the stale key first: the conditional delete removes nothing."""
 
-    monkeypatch.setattr(ctx.graph._table, "delete_item", raced)
-    from insights_radar.core.errors import NotFoundError
+        def run(self, query: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            if query == stale:
+                return []
+            result: list[dict[str, Any]] = cypher.run(query, params)
+            return result
 
+    ctx.graph._cypher = _Raced()
     with pytest.raises(NotFoundError):  # the key is still there, pointing at nothing: no second loop
         ctx.graph.create_once(draft, "module:scout", "k1")
-    monkeypatch.setattr(
-        ctx.graph._table,
-        "delete_item",
-        lambda **kw: (_ for _ in ()).throw(
-            ClientError({"Error": {"Code": "Throttling", "Message": "x"}}, "DeleteItem")
-        ),
-    )
+    throttled = ClientError({"Error": {"Code": "ThrottlingException", "Message": "x"}}, "ExecuteOpenCypherQuery")
+    ctx.graph._cypher = Faulty(cypher, stale, error=throttled)
     with pytest.raises(ClientError):
         ctx.graph.create_once(draft, "module:scout", "k1")
+    ctx.graph._cypher = cypher
+    again, created = ctx.graph.create_once(draft, "module:scout", "k1")  # with nothing in the way, a fresh node
+    assert created and again.id != node.id
 
 
 # ---- B3-058 / B3-059 / B3-060: kg_recent cursors and hidden items -------------------------------
@@ -1784,18 +1808,23 @@ def test_b3_052_a_one_character_edit_does_not_refloat_an_old_output(api: Client,
     assert [i["title"] for i in page["items"]] == ["New signal"]
 
 
-def test_b3_052_outputs_written_before_the_listing_are_backfilled_by_the_seed(api: Client, ctx: TestContext) -> None:
-    from insights_radar.api import workers
+def test_the_dynamodb_era_migrations_finish_at_once_on_the_graph(ctx: TestContext) -> None:
+    """The list index, name keys and listing items belonged to the adjacency-list table. Neptune needs none of
+    them, so the seed's ledger entries for them end on the first page with nothing to do."""
+    from insights_radar.core.dynamo import MigrationLedger
 
-    _, out = api.tool("kg_save_output", _tok(ctx, "signal"), {"title": "Legacy", "summary": "x"})
-    node = ctx.graph.get(out["result"]["id"])
-    ctx.graph._table.delete_item(Key=ctx.graph._listing_key(node))
-    api.tool(
-        "kg_add_evidence", _tok(ctx, "scout"), {"type": "fact", "title": "F", "evidence_url": "https://n.example.com/x"}
+    ledger = MigrationLedger(ctx.ops_table)
+    pages: list[Any] = []
+    assert ctx.graph.rekey_list_index(start={"pk": "x"}, on_page=pages.append) == 0
+    assert ctx.graph.rekey_names(start={"pk": "x"}, on_page=pages.append) == (0, 0)
+    assert ctx.graph.index_created(start={"pk": "x"}, on_page=pages.append) == 0
+    assert pages == [None, None, None]
+    assert ctx.graph.rekey_list_index() == 0 and ctx.graph.index_created() == 0
+    ctx.ops_table.put_item(
+        Item={"pk": "MIGRATION#index_created:v1", "sk": "STATE", "kind": "migration", "cursor": {"pk": "x"}}
     )
-    assert api.call("GET", "/api/insights/signals", role="viewer")[1]["items"] == []
-    workers.seed({}, None, ctx)
-    assert [i["title"] for i in api.call("GET", "/api/insights/signals", role="viewer")[1]["items"]] == ["Legacy"]
+    assert ledger.run("index_created:v1", lambda s, h: ctx.graph.index_created(start=s, on_page=h), lambda: True) == 0
+    assert ledger.cursor("index_created:v1") is None
 
 
 def test_b3_052_newest_pages_and_custom_kinds(api: Client, ctx: TestContext) -> None:
@@ -1979,6 +2008,323 @@ def test_b3_069_a_queued_node_deleted_meanwhile_leaves_the_queue(api: Client, ct
     assert ctx.ops_table.get_item(Key={"pk": "GRAPHDELETE", "sk": hub.id}).get("Item") is None
 
 
+def test_a_queue_write_that_fails_leaves_the_node_unflagged(ctx: TestContext) -> None:
+    # Code review a30a66e #5: the flag came first, so a failed queue write left a node no sweep would remove.
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Unqueued"), "user:u-admin")[0]
+    removal = NodeRemoval.of(ctx)
+    real = removal._ops
+
+    class _Throttled:
+        def put_item(self, **kw: Any) -> Any:
+            raise RuntimeError("throttled")
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    removal._ops = _Throttled()
+    with pytest.raises(RuntimeError):
+        removal.queue(hub, "user:u-admin")
+    assert not ctx.graph.is_deleting(hub.id)
+
+
+def test_a_flag_the_graph_refuses_takes_the_queue_item_back(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review a30a66e #5: queued first, so a refused flag must not leave a delete queued.
+    from insights_radar.core.errors import ConflictError
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Held"), "user:u-admin")[0]
+
+    def refuse(node_id: str) -> None:
+        raise ConflictError("held by a merge")
+
+    monkeypatch.setattr(ctx.graph, "mark_deleting", refuse)
+    with pytest.raises(ConflictError):
+        NodeRemoval.of(ctx).queue(hub, "user:u-admin")
+    assert ctx.ops_table.get_item(Key={"pk": "GRAPHDELETE", "sk": hub.id}).get("Item") is None
+
+
+def test_a_flag_write_that_timed_out_keeps_the_queue_item(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 9129496 #1: the flag may have committed, so the sweep must still find the node.
+    from insights_radar.core.errors import ServiceUnavailableError
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Timed"), "user:u-admin")[0]
+
+    def timed_out(node_id: str) -> None:
+        raise ServiceUnavailableError("the graph is busy; retry")
+
+    monkeypatch.setattr(ctx.graph, "mark_deleting", timed_out)
+    with pytest.raises(ServiceUnavailableError):
+        NodeRemoval.of(ctx).queue(hub, "user:u-admin")
+    assert ctx.ops_table.get_item(Key={"pk": "GRAPHDELETE", "sk": hub.id}).get("Item") is not None
+
+
+def test_a_refused_flag_keeps_an_item_queued_before(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 9129496 #1: a module's discard had queued it already; the refused DELETE must not unqueue it.
+    from insights_radar.core.errors import ConflictError
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Discarded"), "user:u-admin")[0]
+    removal = NodeRemoval.of(ctx)
+    removal.enqueue(hub, "module:x")
+
+    def refuse(node_id: str) -> None:
+        raise ConflictError("held by a merge")
+
+    monkeypatch.setattr(ctx.graph, "mark_deleting", refuse)
+    with pytest.raises(ConflictError):
+        removal.queue(hub, "user:u-admin")
+    assert ctx.ops_table.get_item(Key={"pk": "GRAPHDELETE", "sk": hub.id}).get("Item") is not None
+
+
+def test_an_enqueue_landing_before_the_rollback_keeps_its_item(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 2e69df0 #1: a module's discard queued the node between this call's write and its rollback.
+    from insights_radar.core.errors import ConflictError
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Raced"), "user:u-admin")[0]
+    removal = NodeRemoval.of(ctx)
+
+    def discard_then_refuse(node_id: str) -> None:
+        removal.enqueue(ctx.graph.get(node_id), "module:x")
+        raise ConflictError("held by a merge")
+
+    monkeypatch.setattr(ctx.graph, "mark_deleting", discard_then_refuse)
+    with pytest.raises(ConflictError):
+        removal.queue(hub, "user:u-admin")
+    item = ctx.ops_table.get_item(Key={"pk": "GRAPHDELETE", "sk": hub.id}, ConsistentRead=True).get("Item")
+    assert item is not None and item["requested_by"] == "module:x"
+
+
+def test_a_delete_of_a_node_queued_already_names_its_requester(ctx: TestContext) -> None:
+    # Code review a5b165c #5: the conditional write kept the first requester, so the sweep's audit named it.
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Requeued"), "user:u-admin")[0]
+    removal = NodeRemoval.of(ctx)
+    removal.enqueue(hub, "system:import")
+    removal.queue(hub, "user:u-admin")
+    item = ctx.ops_table.get_item(Key={"pk": "GRAPHDELETE", "sk": hub.id}, ConsistentRead=True)["Item"]
+    assert item["requested_by"] == "user:u-admin" and ctx.graph.is_deleting(hub.id)
+
+
+def test_a_delete_that_took_over_an_item_keeps_it_from_the_first_callers_rollback(ctx: TestContext) -> None:
+    # Code review 8912fa0 #1: the first caller's claim stayed on the item, so its rollback took the item out
+    # from under the second caller's flag, and no sweep ever removed the node.
+    from botocore.exceptions import ClientError
+
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Twice asked"), "user:u-a")[0]
+    removal = NodeRemoval.of(ctx)
+    removal.enqueue(hub, "user:u-a", claim="first")
+    removal.queue(hub, "user:u-b")
+    key = {"pk": "GRAPHDELETE", "sk": hub.id}
+    with pytest.raises(ClientError):
+        ctx.ops_table.delete_item(
+            Key=key,
+            ConditionExpression="#t = :t",
+            ExpressionAttributeNames={"#t": "claim"},
+            ExpressionAttributeValues={":t": "first"},
+        )
+    item = ctx.ops_table.get_item(Key=key, ConsistentRead=True)["Item"]
+    assert item["requested_by"] == "user:u-b" and "claim" not in item and ctx.graph.is_deleting(hub.id)
+
+
+def test_an_enqueue_keeps_an_item_queued_already(ctx: TestContext) -> None:
+    # Code review 35f3d97 #2: a plain put replaced the item, dropping the sweep's record and the requester.
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Kept item"), "user:u-a")[0]
+    removal = NodeRemoval.of(ctx)
+    key = {"pk": "GRAPHDELETE", "sk": hub.id}
+    removal.enqueue(hub, "user:u-admin")
+    ctx.ops_table.update_item(
+        Key=key, UpdateExpression="SET removed = :r", ExpressionAttributeValues={":r": {"edges_removed": 3}}
+    )
+    removal.enqueue(hub, "module:x")
+    item = ctx.ops_table.get_item(Key=key, ConsistentRead=True)["Item"]
+    assert item["requested_by"] == "user:u-admin" and item["removed"] == {"edges_removed": 3}
+
+
+def test_a_delete_whose_node_went_with_its_item_queues_nothing(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 35f3d97 #3: the sweep removed the node and its item between the flag and the take-over.
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Swept away"), "module:x")[0]
+    removal = NodeRemoval.of(ctx)
+    removal.enqueue(hub, "module:x")
+    key = {"pk": "GRAPHDELETE", "sk": hub.id}
+    real_flag = ctx.graph.mark_deleting
+
+    def flag_then_sweep(node_id: str) -> None:
+        real_flag(node_id)
+        ctx.graph.delete(node_id)
+        ctx.ops_table.delete_item(Key=key)
+
+    monkeypatch.setattr(ctx.graph, "mark_deleting", flag_then_sweep)
+    removal.queue(hub, "user:u-admin")
+    assert "Item" not in ctx.ops_table.get_item(Key=key, ConsistentRead=True)
+
+
+def test_a_sweep_out_of_time_leaves_the_queue_for_the_next_run(ctx: TestContext) -> None:
+    # Code review 9ea1209 #1: the sweep had no time budget and could run the Sweep function out of time.
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Later"), "user:u-a")[0]
+    removal = NodeRemoval.of(ctx)
+    removal.enqueue(hub, "user:u-a")
+    assert removal.sweep(None, seconds=0) == 0
+    assert ctx.graph.get(hub.id).id == hub.id
+    assert "Item" in ctx.ops_table.get_item(Key={"pk": "GRAPHDELETE", "sk": hub.id}, ConsistentRead=True)
+    assert removal.sweep(None) == 1
+
+
+def test_a_prune_out_of_time_stops(ctx: TestContext) -> None:
+    import time as _time
+
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.registry import EdgeType, NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Pruned later"), "u")[0]
+    fact = ctx.graph.create(Node(id="", type=NodeType.FACT, title="f", evidence_url="https://example.com/a"), "u")
+    ctx.graph.link(fact.id, EdgeType.ABOUT, hub.id, "u")
+    assert ctx.graph.prune(hub.id, 10, stop=_time.monotonic() - 1) == 0
+    assert ctx.graph.prune(hub.id, 10) == 1
+
+
+def test_an_enqueue_whose_found_item_went_writes_it_again(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 9ea1209 #3: the item went between the put and the take-over update, and nothing was queued.
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Vanishing"), "user:u-a")[0]
+    removal = NodeRemoval.of(ctx)
+    removal.enqueue(hub, "user:u-a", claim="other")
+    key = {"pk": "GRAPHDELETE", "sk": hub.id}
+    real_update = ctx.ops_table.update_item
+    calls = {"n": 0}
+
+    def rollback_first(**kw: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            ctx.ops_table.delete_item(Key=key)  # the other call's rollback lands first
+        return real_update(**kw)
+
+    monkeypatch.setattr(removal._ops, "update_item", rollback_first)
+    removal.enqueue(hub, "module:x")
+    item = ctx.ops_table.get_item(Key=key, ConsistentRead=True)["Item"]
+    assert item["requested_by"] == "module:x" and "claim" not in item
+
+
+def test_a_busy_graph_is_not_logged_as_a_merge_waiting(caplog: Any) -> None:
+    # Code review 35f3d97 #4.
+    import logging
+
+    from insights_radar.core.errors import ConflictError
+    from insights_radar.graph.moderation import _log_held
+
+    with caplog.at_level(logging.WARNING):
+        _log_held("n1", ConflictError("the graph is busy with concurrent writes; retry"))
+        _log_held("n2", ConflictError("a merge of this entity stopped part way", {"into": "n9"}))
+    lines = [r.getMessage() for r in caplog.records]
+    assert "merge" not in lines[0] and "waits for a merge to finish" in lines[1]
+
+
+def test_a_refused_delete_leaves_an_item_queued_already_as_it_was(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 8912fa0 #3: the requester was rewritten before the flag, which could then be refused.
+    from insights_radar.core.errors import ConflictError
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Held"), "module:x")[0]
+    removal = NodeRemoval.of(ctx)
+    removal.enqueue(hub, "module:x")
+
+    def refuse(node_id: str) -> None:
+        raise ConflictError("held by a merge")
+
+    monkeypatch.setattr(ctx.graph, "mark_deleting", refuse)
+    with pytest.raises(ConflictError):
+        removal.queue(hub, "user:u-admin")
+    item = ctx.ops_table.get_item(Key={"pk": "GRAPHDELETE", "sk": hub.id}, ConsistentRead=True)["Item"]
+    assert item["requested_by"] == "module:x"
+
+
+def test_a_delete_whose_item_went_meanwhile_queues_it_again_in_full(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 8912fa0 #3: the unconditional update made a bare item when the item was gone.
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Gone item"), "module:x")[0]
+    removal = NodeRemoval.of(ctx)
+    removal.enqueue(hub, "module:x")
+    key = {"pk": "GRAPHDELETE", "sk": hub.id}
+    real_flag = ctx.graph.mark_deleting
+
+    def flag_after_the_item_went(node_id: str) -> None:
+        ctx.ops_table.delete_item(Key=key)
+        real_flag(node_id)
+
+    monkeypatch.setattr(ctx.graph, "mark_deleting", flag_after_the_item_went)
+    removal.queue(hub, "user:u-admin")
+    item = ctx.ops_table.get_item(Key=key, ConsistentRead=True)["Item"]
+    assert item["requested_by"] == "user:u-admin" and item["title"] == "Gone item" and item["kind"] == "graph_delete"
+
+
+def test_a_rollback_that_fails_still_answers_the_refusal(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 9129496 #3: a throttled rollback replaced the 409 with its own error.
+    from insights_radar.core.errors import ConflictError
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Throttled"), "user:u-admin")[0]
+    removal = NodeRemoval.of(ctx)
+    real = removal._ops
+
+    class _NoDeletes:
+        def delete_item(self, **kw: Any) -> Any:
+            raise RuntimeError("throttled")
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    removal._ops = _NoDeletes()
+
+    def refuse(node_id: str) -> None:
+        raise ConflictError("held by a merge")
+
+    monkeypatch.setattr(ctx.graph, "mark_deleting", refuse)
+    with pytest.raises(ConflictError):
+        removal.queue(hub, "user:u-admin")
+
+
 def test_b3_069_a_queued_idea_takes_its_drafts_with_it(ctx: TestContext, monkeypatch: Any) -> None:
     from insights_radar.graph import moderation
     from insights_radar.graph.model import Node
@@ -2000,7 +2346,7 @@ def test_b3_069_a_queued_idea_takes_its_drafts_with_it(ctx: TestContext, monkeyp
         ctx.graph.link(idea.id, EdgeType.HAS_DRAFT, d.id, "module:draft")
     removal = moderation.NodeRemoval.of(ctx)
     removal.queue(ctx.graph.get(idea.id), "user:u-admin")
-    for _ in range(3):
+    for _ in range(4):  # one draft batch a sweep (code review 6de11ef #3)
         removal.sweep()
     assert (
         list(ctx.graph.iterate(NodeType.CONTENT_DRAFT)) == [] and list(ctx.graph.iterate(NodeType.CONTENT_IDEA)) == []
@@ -2115,13 +2461,6 @@ def test_b3_069_a_queued_node_already_small_enough_is_deleted_at_once(ctx: TestC
     removal = NodeRemoval.of(ctx)
     removal.queue(hub, "user:u-admin")
     assert removal.sweep() == 1
-
-
-def test_b3_052_the_listing_backfill_pages(api: Client, ctx: TestContext) -> None:
-    tok = _tok(ctx, "signal")
-    for i in range(3):
-        api.tool("kg_save_output", tok, {"title": f"S{i}", "summary": "x"})
-    assert ctx.graph.index_created(page_size=1) == 3
 
 
 def test_sr3_01_the_split_raises_a_write_error_that_is_not_a_name_already_copied(
@@ -2314,7 +2653,22 @@ def test_r54_kg_link_never_makes_a_has_draft_link(api: Client, ctx: TestContext)
     assert ctx.graph.get(draft.id).in_degree == 0
 
 
-def test_a_dangling_draft_link_does_not_stop_the_sweep(ctx: TestContext, monkeypatch: Any) -> None:
+def _vanish_after_listing(ctx: TestContext, cypher: Any, monkeypatch: Any, node_id: str) -> None:
+    """Another writer deletes ``node_id`` just after the sweep listed the link to it: the sweep holds a link to a
+    node that is gone. (A Neptune relationship cannot outlive its node, so this race is the only way a draft
+    link can point at nothing.)"""
+    real = ctx.graph.edges
+
+    def edges(*a: Any, **kw: Any) -> Any:
+        listed = list(real(*a, **kw))
+        if any(e.target == node_id for e in listed):
+            drop_node(cypher, node_id)
+        return iter(listed)
+
+    monkeypatch.setattr(ctx.graph, "edges", edges)
+
+
+def test_a_dangling_draft_link_does_not_stop_the_sweep(ctx: TestContext, cypher: Any, monkeypatch: Any) -> None:
     # Code review r54: one HAS_DRAFT edge to a missing draft raised and aborted the whole sweep; and every draft
     # removed ahead of its idea is audited.
     from insights_radar.graph import moderation
@@ -2337,9 +2691,9 @@ def test_a_dangling_draft_link_does_not_stop_the_sweep(ctx: TestContext, monkeyp
         d = ctx.graph.create(Node(id="", type=NodeType.CONTENT_DRAFT, title=f"D{i}", module="draft"), "module:draft")
         ctx.graph.link(idea.id, EdgeType.HAS_DRAFT, d.id, "module:draft")
         drafts.append(d)
-    ctx.graph._table.delete_item(Key={"pk": f"N#{drafts[0].id}", "sk": "META"})  # the draft vanished, its link did not
     removal = moderation.NodeRemoval.of(ctx)
     removal.queue(ctx.graph.get(idea.id), "user:u-admin")
+    _vanish_after_listing(ctx, cypher, monkeypatch, drafts[0].id)
     for _ in range(5):
         removal.sweep(ctx.audit)
     assert (
@@ -2353,7 +2707,7 @@ def test_a_dangling_draft_link_does_not_stop_the_sweep(ctx: TestContext, monkeyp
     assert by_id and len(by_id) + idea_row["details"]["drafts_removed"] == 2
 
 
-def test_removing_an_idea_skips_a_draft_that_is_already_gone(ctx: TestContext) -> None:
+def test_removing_an_idea_skips_a_draft_that_is_already_gone(ctx: TestContext, cypher: Any, monkeypatch: Any) -> None:
     from insights_radar.graph import moderation
     from insights_radar.graph.model import Node
     from insights_radar.graph.registry import EdgeType, NodeType
@@ -2372,7 +2726,7 @@ def test_removing_an_idea_skips_a_draft_that_is_already_gone(ctx: TestContext) -
     real = ctx.graph.create(Node(id="", type=NodeType.CONTENT_DRAFT, title="Here", module="draft"), "module:draft")
     for d in (ghost, real):
         ctx.graph.link(idea.id, EdgeType.HAS_DRAFT, d.id, "module:draft")
-    ctx.graph._table.delete_item(Key={"pk": f"N#{ghost.id}", "sk": "META"})
+    _vanish_after_listing(ctx, cypher, monkeypatch, ghost.id)
     removal = moderation.NodeRemoval.of(ctx)
     purged: list[str] = []
     monkeypatch_purge = removal._insights.purge
@@ -2389,7 +2743,7 @@ def test_r55_kg_schema_does_not_offer_has_draft(api: Client, ctx: TestContext) -
 
 
 def test_a_failed_cleanup_of_a_gone_draft_does_not_stop_the_sweep(
-    ctx: TestContext, monkeypatch: Any, caplog: Any
+    ctx: TestContext, cypher: Any, monkeypatch: Any, caplog: Any
 ) -> None:
     from insights_radar.graph import moderation
     from insights_radar.graph.model import Node
@@ -2410,20 +2764,18 @@ def test_a_failed_cleanup_of_a_gone_draft_does_not_stop_the_sweep(
     ctx.graph.link(idea.id, EdgeType.HAS_DRAFT, ghost.id, "module:draft")
     other = ctx.graph.upsert_entity(Node(id="", type=NodeType.TOPIC, title="T"), "u")[0]
     ctx.graph.link(idea.id, EdgeType.ABOUT, other.id, "module:content")  # two links: over the cap of 1
-    ctx.graph._table.delete_item(Key={"pk": f"N#{ghost.id}", "sk": "META"})
     removal = moderation.NodeRemoval.of(ctx)
     monkeypatch.setattr(removal, "_forget_draft", lambda draft_id: (_ for _ in ()).throw(RuntimeError("s3 down")))
     removal.queue(ctx.graph.get(idea.id), "user:u-admin")
+    _vanish_after_listing(ctx, cypher, monkeypatch, ghost.id)
     removal.sweep()
     assert "could not forget gone draft" in caplog.text
-    # The link stays, so the next sweep tries the cleanup again (code review r57).
-    assert [e.target for e in ctx.graph.edges(idea.id, direction="out", edge=EdgeType.HAS_DRAFT)] == [ghost.id]
-    # Once the cleanup works, the next sweep forgets the draft and drops the dangling link.
-    forgotten: list[str] = []
-    monkeypatch.setattr(removal, "_forget_draft", forgotten.append)
-    removal.sweep()
-    assert forgotten == [ghost.id]
+    # The draft's link went with it, so the next sweep finds no draft and takes the idea down as any node.
     assert list(ctx.graph.edges(idea.id, direction="out", edge=EdgeType.HAS_DRAFT)) == []
+    monkeypatch.setattr(removal, "_forget_draft", lambda draft_id: None)
+    for _ in range(3):
+        removal.sweep()
+    assert list(ctx.graph.iterate(NodeType.CONTENT_IDEA)) == []
 
 
 def test_r57_drafts_go_before_their_idea(ctx: TestContext, monkeypatch: Any) -> None:
@@ -2470,7 +2822,7 @@ def _big_idea(ctx: TestContext, monkeypatch: Any) -> Any:
 
 
 def test_r58_a_gone_draft_that_cannot_be_cleaned_does_not_keep_its_idea_large(
-    ctx: TestContext, monkeypatch: Any
+    ctx: TestContext, cypher: Any, monkeypatch: Any
 ) -> None:
     # Code review r58: the kept link meant prune never ran, so the idea stayed over the cap and was never deleted.
     from insights_radar.graph import moderation
@@ -2483,17 +2835,18 @@ def test_r58_a_gone_draft_that_cannot_be_cleaned_does_not_keep_its_idea_large(
     for t in ("T1", "T2"):
         other = ctx.graph.upsert_entity(Node(id="", type=NodeType.TOPIC, title=t), "u")[0]
         ctx.graph.link(idea.id, EdgeType.ABOUT, other.id, "module:content")
-    ctx.graph._table.delete_item(Key={"pk": f"N#{ghost.id}", "sk": "META"})
     removal = moderation.NodeRemoval.of(ctx)
     monkeypatch.setattr(removal, "_forget_draft", lambda draft_id: (_ for _ in ()).throw(RuntimeError("s3 down")))
     monkeypatch.setattr(moderation, "MAX_DELETE_EDGES", 2)  # room for the draft link and a batch of others
     removal.queue(ctx.graph.get(idea.id), "user:u-admin")
-    removal.sweep()  # both ABOUT links go, the draft link stays
-    edges = list(ctx.graph.edges(idea.id))
-    assert [(e.type, e.target) for e in edges] == [(EdgeType.HAS_DRAFT, ghost.id)]
+    _vanish_after_listing(ctx, cypher, monkeypatch, ghost.id)
+    removal.sweep()  # both ABOUT links go; the draft's went with the draft
+    assert list(ctx.graph.edges(idea.id)) == []
 
 
-def test_r60_a_full_page_of_stuck_drafts_prunes_nothing(ctx: TestContext, monkeypatch: Any, caplog: Any) -> None:
+def test_r60_a_full_page_of_stuck_drafts_prunes_nothing(
+    ctx: TestContext, cypher: Any, monkeypatch: Any, caplog: Any
+) -> None:
     # Code review r60: past a full page of draft links, the next ones may be live drafts, which a prune would orphan.
     from insights_radar.graph import moderation
     from insights_radar.graph.model import Node
@@ -2504,13 +2857,15 @@ def test_r60_a_full_page_of_stuck_drafts_prunes_nothing(ctx: TestContext, monkey
     ctx.graph.link(idea.id, EdgeType.HAS_DRAFT, ghost.id, "module:draft")
     other = ctx.graph.upsert_entity(Node(id="", type=NodeType.TOPIC, title="T1"), "u")[0]
     ctx.graph.link(idea.id, EdgeType.ABOUT, other.id, "module:content")
-    ctx.graph._table.delete_item(Key={"pk": f"N#{ghost.id}", "sk": "META"})
     removal = moderation.NodeRemoval.of(ctx)
     monkeypatch.setattr(removal, "_forget_draft", lambda draft_id: (_ for _ in ()).throw(RuntimeError("s3 down")))
     removal.queue(ctx.graph.get(idea.id), "user:u-admin")
+    _vanish_after_listing(ctx, cypher, monkeypatch, ghost.id)
     removal.sweep()
-    assert ctx.graph.get(idea.id).degree == 2
-    assert "gone drafts cannot be cleaned up" in caplog.text
+    assert "gone drafts cannot be cleaned up" in caplog.text  # nothing was pruned around the full page
+    # The draft's link went with it, so the idea is back under the cap and goes in the same sweep; the topic it
+    # was about stays.
+    assert ctx.graph.get_many([idea.id]) == {} and ctx.graph.get(other.id).id == other.id
 
 
 def test_r58_one_node_that_cannot_be_swept_does_not_stop_the_rest(
@@ -2550,7 +2905,9 @@ def test_r58_a_node_is_cleaned_up_before_it_is_deleted(ctx: TestContext, monkeyp
     assert ctx.graph.get(draft.id).id == draft.id  # still there, so the delete can be asked again
 
 
-def test_r58_a_gone_draft_of_a_large_idea_is_forgotten_and_unlinked(ctx: TestContext, monkeypatch: Any) -> None:
+def test_r58_a_gone_draft_of_a_large_idea_is_forgotten_and_unlinked(
+    ctx: TestContext, cypher: Any, monkeypatch: Any
+) -> None:
     from insights_radar.graph import moderation
     from insights_radar.graph.model import Node
     from insights_radar.graph.registry import EdgeType, NodeType
@@ -2560,11 +2917,11 @@ def test_r58_a_gone_draft_of_a_large_idea_is_forgotten_and_unlinked(ctx: TestCon
     ctx.graph.link(idea.id, EdgeType.HAS_DRAFT, ghost.id, "module:draft")
     other = ctx.graph.upsert_entity(Node(id="", type=NodeType.TOPIC, title="T"), "u")[0]
     ctx.graph.link(idea.id, EdgeType.ABOUT, other.id, "module:content")
-    ctx.graph._table.delete_item(Key={"pk": f"N#{ghost.id}", "sk": "META"})
     removal = moderation.NodeRemoval.of(ctx)
     forgotten: list[str] = []
     monkeypatch.setattr(removal, "_forget_draft", forgotten.append)
     removal.queue(ctx.graph.get(idea.id), "user:u-admin")
+    _vanish_after_listing(ctx, cypher, monkeypatch, ghost.id)
     removal.sweep()
     assert forgotten[0] == ghost.id
     assert not list(ctx.graph.edges(idea.id, direction="out", edge=EdgeType.HAS_DRAFT))
@@ -2762,3 +3119,340 @@ def test_r62_a_queue_item_update_error_surfaces(ctx: TestContext, monkeypatch: A
     monkeypatch.setattr(removal._ops, "update_item", boom)
     assert removal.sweep() == 0
     assert "could not sweep queued node" in caplog.text
+
+
+def test_a_node_queued_without_its_flag_is_flagged_by_the_first_prune(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review b95589b #3: enqueue alone left the node open to new links while the sweeps pruned it.
+    from insights_radar.core.errors import NotFoundError
+    from insights_radar.graph import moderation
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.registry import EdgeType, NodeType
+
+    monkeypatch.setattr(moderation, "MAX_DELETE_EDGES", 2)
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Unflagged Hub"), "user:u-admin")[0]
+    for i in range(6):
+        o = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title=f"Spoke {i}"), "user:u-admin")[0]
+        ctx.graph.link(hub.id, EdgeType.PARTNERS_WITH, o.id, "user:u-admin")
+    late = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Late Spoke"), "user:u-admin")[0]
+    removal = moderation.NodeRemoval.of(ctx)
+    removal.enqueue(ctx.graph.get(hub.id), "user:u-admin")
+    removal.sweep()
+    assert ctx.graph.is_deleting(hub.id)
+    with pytest.raises(NotFoundError):  # link never lands on a node being deleted (code review r62)
+        ctx.graph.link(late.id, EdgeType.PARTNERS_WITH, hub.id, "user:u-admin")
+
+
+def _idea_with_drafts(ctx: TestContext, n: int) -> Any:
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.registry import EdgeType, NodeType
+
+    idea = ctx.graph.create(
+        Node(
+            id="",
+            type=NodeType.CONTENT_IDEA,
+            title="Idea",
+            module="content",
+            attributes={"content_type": "b", "audience": "a"},
+        ),
+        "module:content",
+    )
+    for i in range(n):
+        d = ctx.graph.create(Node(id="", type=NodeType.CONTENT_DRAFT, title=f"D{i}", module="draft"), "module:draft")
+        ctx.graph.link(idea.id, EdgeType.HAS_DRAFT, d.id, "module:draft")
+    return ctx.graph.get(idea.id)
+
+
+def test_a_small_queued_idea_takes_its_drafts_in_the_budgeted_batch(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review c71b334 #1: an idea under the link cap went straight to remove(), whose draft loop had no budget.
+    from insights_radar.graph import moderation
+    from insights_radar.graph.registry import NodeType
+
+    idea = _idea_with_drafts(ctx, 3)
+    removal = moderation.NodeRemoval.of(ctx)
+    removal.enqueue(idea, "user:u-admin")
+    took = {"n": 0}
+    real = removal._take_drafts
+
+    def counted(*a: Any, **kw: Any) -> None:
+        took["n"] += 1
+        real(*a, **kw)
+
+    monkeypatch.setattr(removal, "_take_drafts", counted)
+    assert removal.sweep() == 0 and took["n"] == 1  # the drafts first, the idea on the next run
+    assert list(ctx.graph.iterate(NodeType.CONTENT_DRAFT)) == []
+    assert removal.sweep() == 1 and list(ctx.graph.iterate(NodeType.CONTENT_IDEA)) == []
+
+
+def test_the_api_queues_an_idea_with_many_drafts(api: Any, ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review c71b334 #1: the request removed every draft in turn within its 29 s.
+    from insights_radar.graph import moderation
+
+    monkeypatch.setattr(moderation, "MAX_SYNC_DRAFTS", 2)
+    from insights_radar.api import routes
+
+    monkeypatch.setattr(routes, "MAX_SYNC_DRAFTS", 2)
+    idea = _idea_with_drafts(ctx, 3)
+    s, b, _ = api.call("DELETE", f"/api/graph/nodes/{idea.id}")
+    assert s == 202 and b["queued"] is True
+    small = _idea_with_drafts(ctx, 2)
+    s, _, _ = api.call("DELETE", f"/api/graph/nodes/{small.id}")
+    assert s == 200
+
+
+def test_the_sweep_budget_is_what_the_function_has_left(ctx: TestContext) -> None:
+    # Code review c71b334 #2: the 60 s started at the delete step, whatever the earlier steps had used.
+    from insights_radar.api import workers
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Late in the run"), "user:u-a")[0]
+    NodeRemoval.of(ctx).enqueue(hub, "user:u-a")
+
+    class Ctx:
+        def __init__(self, ms: int) -> None:
+            self.ms = ms
+
+        def get_remaining_time_in_millis(self) -> int:
+            return self.ms
+
+    assert workers._graph_deletes(ctx, Ctx(15_000)) == 0  # less than the reserve left: nothing is taken on
+    assert ctx.graph.get(hub.id).id == hub.id
+    assert workers._graph_deletes(ctx, Ctx(100_000)) == 1
+
+
+def test_a_flagged_node_whose_item_keeps_changing_still_leaves_one(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review c71b334 #5: the take-over's enqueue gave up after three rounds and left no item.
+    from insights_radar.core.errors import ConflictError
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.moderation import NodeRemoval
+    from insights_radar.graph.registry import NodeType
+
+    hub = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Churned"), "module:x")[0]
+    removal = NodeRemoval.of(ctx)
+    removal.enqueue(hub, "module:x")
+    key = {"pk": "GRAPHDELETE", "sk": hub.id}
+    real_flag = ctx.graph.mark_deleting
+
+    def flag_then_drop(node_id: str) -> None:
+        real_flag(node_id)
+        ctx.ops_table.delete_item(Key=key)
+
+    real_enqueue = removal.enqueue
+
+    def churn(*a: Any, **kw: Any) -> None:
+        if kw.get("claim"):
+            return real_enqueue(*a, **kw)
+        raise ConflictError("the delete queue item kept changing; retry")  # only the take-over's re-queue
+
+    monkeypatch.setattr(ctx.graph, "mark_deleting", flag_then_drop)
+    monkeypatch.setattr(removal, "enqueue", churn)
+    removal.queue(hub, "user:u-admin")
+    assert ctx.ops_table.get_item(Key=key, ConsistentRead=True)["Item"]["requested_by"] == "user:u-admin"
+
+
+def test_a_merge_purges_the_duplicates_votes_and_marks(api: Any, ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review c71b334 #4: a merge left the duplicate's votes and working-on marks (with emails) behind.
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.registry import NodeType
+
+    keep = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Kept Ltd"), "user:u-a")[0]
+    dup = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Kept Limited"), "user:u-a")[0]
+    purged: list[str] = []
+    real = ctx.insights.purge
+    monkeypatch.setattr(ctx.insights, "purge", lambda node_id: (purged.append(node_id), real(node_id))[1])
+    s, _, _ = api.call("POST", f"/api/graph/nodes/{dup.id}/merge", {"into": keep.id})
+    assert s == 200 and purged == []  # a dry run changes nothing
+    s, _, _ = api.call("POST", f"/api/graph/nodes/{dup.id}/merge", {"into": keep.id, "apply": True})
+    assert s == 200 and purged == [dup.id]
+
+
+def test_a_merge_whose_purge_fails_is_finished_by_running_it_again(
+    api: Any, ctx: TestContext, monkeypatch: Any
+) -> None:
+    # Code review 83214ad #1: the purge ran after the delete, so a request cut short there left the votes for good.
+    from insights_radar.core.errors import NotFoundError
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.registry import NodeType
+
+    keep = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Held Ltd"), "user:u-a")[0]
+    dup = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Held Limited"), "user:u-a")[0]
+    real = ctx.insights.purge
+
+    def broken(node_id: str) -> int:
+        raise RuntimeError("ddb down")
+
+    monkeypatch.setattr(ctx.insights, "purge", broken)
+    s, b, _ = api.call("POST", f"/api/graph/nodes/{dup.id}/merge", {"into": keep.id, "apply": True})
+    assert s == 409 and "run the merge again" in str(b)  # told how to finish (code review 1529b0d #1)
+    assert ctx.graph.get(dup.id).id == dup.id and ctx.graph.is_deleting(dup.id)  # its claim kept, votes kept
+    purged: list[str] = []
+    monkeypatch.setattr(ctx.insights, "purge", lambda node_id: (purged.append(node_id), real(node_id))[1])
+    s, _, _ = api.call("POST", f"/api/graph/nodes/{dup.id}/merge", {"into": keep.id, "apply": True})
+    assert s == 200 and purged == [dup.id]
+    with pytest.raises(NotFoundError):
+        ctx.graph.get(dup.id)
+
+
+def test_a_part_done_merge_is_finished_whatever_its_size(api: Any, ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 0158793 #2: the route's size check refused the only rerun that can finish the merge.
+    from insights_radar.api import routes
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.registry import NodeType
+
+    keep = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Size Ltd"), "user:u-a")[0]
+    dup = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Size Limited"), "user:u-a")[0]
+    real = ctx.insights.purge
+
+    def broken(node_id: str) -> int:
+        raise RuntimeError("ddb down")
+
+    monkeypatch.setattr(ctx.insights, "purge", broken)
+    assert api.call("POST", f"/api/graph/nodes/{dup.id}/merge", {"into": keep.id, "apply": True})[0] == 409
+    monkeypatch.setattr(ctx.insights, "purge", real)
+    monkeypatch.setattr(routes, "MAX_MERGE_EDGES", -1)  # any degree is now too many
+    assert api.call("POST", f"/api/graph/nodes/{keep.id}/merge", {"into": dup.id, "apply": True})[0] == 409
+    s, _, _ = api.call("POST", f"/api/graph/nodes/{dup.id}/merge", {"into": keep.id, "apply": True})
+    assert s == 200
+
+
+def test_a_part_done_merge_waiting_on_the_import_says_so(
+    api: Any, ctx: TestContext, cypher: Any, monkeypatch: Any
+) -> None:
+    # Code review 0158793 #3: told to run the merge again, the caller was refused with "then merge".
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.registry import NodeType
+
+    keep = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Wait Ltd"), "user:u-a")[0]
+    dup = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Wait Limited"), "user:u-a")[0]
+
+    def broken(node_id: str) -> int:
+        raise RuntimeError("ddb down")
+
+    monkeypatch.setattr(ctx.insights, "purge", broken)
+    assert api.call("POST", f"/api/graph/nodes/{dup.id}/merge", {"into": keep.id, "apply": True})[0] == 409
+    cypher.run("MERGE (m:V:ImportMark {`~id`: 'IMPORT#air-1-0-graph'}) SET m.pending = true", {})
+    s, b, _ = api.call("POST", f"/api/graph/nodes/{dup.id}/merge", {"into": keep.id, "apply": True})
+    assert s == 409 and "part done" in str(b) and "run the merge again to finish it" in str(b)
+
+
+def test_a_small_queued_idea_is_flagged_before_its_drafts_go(ctx: TestContext) -> None:
+    # Code review 83214ad #3: the small-degree path took the drafts of an idea that still took new links.
+    from insights_radar.graph.moderation import NodeRemoval
+
+    idea = _idea_with_drafts(ctx, 2)
+    removal = NodeRemoval.of(ctx)
+    removal.enqueue(idea, "user:u-admin")  # queued alone, unflagged
+    assert not ctx.graph.is_deleting(idea.id)
+    removal.sweep()
+    assert ctx.graph.is_deleting(idea.id)
+
+
+def test_the_sweep_reserve_outlasts_a_neptune_read() -> None:
+    # Code review 83214ad #4: a call started just before the budget ended could outlast a 20 s reserve.
+    from insights_radar.api import workers
+
+    assert workers.SWEEP_RESERVE_SECONDS > 30
+
+
+def test_a_draft_that_cannot_be_removed_does_not_hold_up_the_others(
+    ctx: TestContext, monkeypatch: Any, caplog: Any
+) -> None:
+    # Code review a7aa2f8 #5: one draft whose remove kept failing failed the whole sweep, before the drafts after it.
+    from insights_radar.graph import moderation
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.registry import EdgeType, NodeType
+
+    idea = ctx.graph.create(
+        Node(
+            id="",
+            type=NodeType.CONTENT_IDEA,
+            title="Idea",
+            module="content",
+            attributes={"content_type": "b", "audience": "a"},
+        ),
+        "module:content",
+    )
+    drafts = []
+    for i in range(3):
+        d = ctx.graph.create(Node(id="", type=NodeType.CONTENT_DRAFT, title=f"D{i}", module="draft"), "module:draft")
+        ctx.graph.link(idea.id, EdgeType.HAS_DRAFT, d.id, "module:draft")
+        drafts.append(d)
+    removal = moderation.NodeRemoval.of(ctx)
+    real_remove = removal.remove
+
+    def remove(node: Any) -> Any:
+        if node.id == drafts[0].id:
+            raise RuntimeError("access denied")
+        return real_remove(node)
+
+    monkeypatch.setattr(removal, "remove", remove)
+    removal.queue(ctx.graph.get(idea.id), "user:u-admin")
+    removal.sweep()
+    assert "could not remove draft" in caplog.text
+    left = {n.id for n in ctx.graph.iterate(NodeType.CONTENT_DRAFT)}
+    assert left == {drafts[0].id} and [n.id for n in ctx.graph.iterate(NodeType.CONTENT_IDEA)] == [idea.id]
+
+
+def test_a_draft_deleted_before_its_remove_raised_is_audited(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 13fe7df #3: the delete committed, the call still raised, and no audit record was made.
+    from insights_radar.graph import moderation
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.registry import EdgeType, NodeType
+
+    idea = ctx.graph.create(
+        Node(
+            id="",
+            type=NodeType.CONTENT_IDEA,
+            title="Idea",
+            module="content",
+            attributes={"content_type": "b", "audience": "a"},
+        ),
+        "module:content",
+    )
+    d = ctx.graph.create(Node(id="", type=NodeType.CONTENT_DRAFT, title="D", module="draft"), "module:draft")
+    ctx.graph.link(idea.id, EdgeType.HAS_DRAFT, d.id, "module:draft")
+    removal = moderation.NodeRemoval.of(ctx)
+    real_remove, records = removal.remove, []
+
+    def remove_then_time_out(node: Any) -> Any:
+        out = real_remove(node)
+        if node.id == d.id:
+            raise TimeoutError("read timed out after the commit")
+        return out
+
+    class Audit:
+        def record_actor(self, *args: Any) -> None:
+            records.append(args)
+
+    monkeypatch.setattr(removal, "remove", remove_then_time_out)
+    removal._take_drafts(idea.id, {"requested_by": "user:u-admin"}, Audit())
+    assert [r[3] for r in records if r[2] == "graph.delete"] == [d.id]
+
+
+def test_live_drafts_that_cannot_be_removed_are_not_pruned_around(
+    ctx: TestContext, monkeypatch: Any, caplog: Any
+) -> None:
+    # Code review 13fe7df #2: live drafts whose remove failed were counted as gone ones and pruned around.
+    from insights_radar.graph import moderation
+    from insights_radar.graph.model import Node
+    from insights_radar.graph.registry import EdgeType, NodeType
+
+    idea = ctx.graph.create(
+        Node(
+            id="",
+            type=NodeType.CONTENT_IDEA,
+            title="Idea",
+            module="content",
+            attributes={"content_type": "b", "audience": "a"},
+        ),
+        "module:content",
+    )
+    d = ctx.graph.create(Node(id="", type=NodeType.CONTENT_DRAFT, title="D", module="draft"), "module:draft")
+    ctx.graph.link(idea.id, EdgeType.HAS_DRAFT, d.id, "module:draft")
+    removal = moderation.NodeRemoval.of(ctx)
+    pruned: list[Any] = []
+    monkeypatch.setattr(removal, "remove", lambda node: (_ for _ in ()).throw(RuntimeError("access denied")))
+    monkeypatch.setattr(ctx.graph, "prune", lambda *a, **k: pruned.append(a))
+    removal._take_drafts(idea.id, {"requested_by": "user:u-admin"}, None)
+    assert pruned == [] and "1 drafts could not be removed" in caplog.text and "gone drafts" not in caplog.text

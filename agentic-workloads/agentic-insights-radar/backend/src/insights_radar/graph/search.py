@@ -1,13 +1,14 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 
-"""Hybrid search over graph nodes: S3 Vectors semantic top-K fused with a keyword score by RRF.
+"""Hybrid search over graph nodes, as the internal radar does it: OpenSearch Serverless BM25 and kNN
+top-K lists fused by Reciprocal Rank Fusion in the application.
 
-Replaces the internal radar's OpenSearch BM25+kNN index. Semantic candidates come from the
-vector index; keyword evidence comes from the candidates' own text plus exact entity-name hits
-read straight from DynamoDB (so a node someone just named is findable before the index catches
-up). Scores are Reciprocal Rank Fusion values (rank 1 = 1/61 ~ 0.016): callers must judge
-relevance by content, not by treating 0.016 as "weak" (the internal radar's contract C5).
+An entity named exactly by the query is read straight from the graph and leads the keyword list, so a
+node someone just named is findable before the index catches up. If the index's keyword half fails,
+the newest nodes of the searched types are read from the graph and scored by keyword here instead.
+Scores are RRF values (rank 1 = 1/61 ~ 0.016): callers must judge relevance by content, not by
+treating 0.016 as "weak" (the internal radar's contract C5).
 """
 
 from __future__ import annotations
@@ -122,10 +123,11 @@ _FILLER = frozenset(
     ]
 )
 
-# S3 Vectors returns at most 100 results per query; asking for more is rejected or truncated.
+# The most hits either list asks the index for.
 MAX_TOP_K = 100
-# Keyword candidates read straight from the graph, newest first, per type: what search still finds when
-# the embedding model or the vector index fails, and what it finds before the index has caught up.
+# Keyword candidates read straight from the graph, newest first, per type: what search still finds while the
+# collection is unavailable, and what a filtered search finds before the index has caught up with a write
+# (the indexer's next minute plus the collection's refresh; code review 3286fc3 #2).
 KEYWORD_POOL = 50
 DEGRADED_POOL = 100
 # A filtered search reads the pool for up to this many types; an unfiltered one only when degraded.
@@ -163,6 +165,11 @@ class VectorHit:
     metadata: dict[str, Any]
 
 
+class IndexUnavailableError(RuntimeError):
+    """The search index could not be reached, or failed transiently on every attempt: another query to it
+    now would only wait out the same failure."""
+
+
 class VectorIndex(Protocol):
     def put(self, key: str, vector: Sequence[float], metadata: dict[str, Any]) -> None: ...
 
@@ -170,46 +177,21 @@ class VectorIndex(Protocol):
 
     def query(self, vector: Sequence[float], top_k: int, filters: dict[str, Any] | None) -> list[VectorHit]: ...
 
+    def keyword(self, text: str, top_k: int, filters: dict[str, Any] | None) -> list[VectorHit]: ...
 
-class S3VectorsIndex:
-    def __init__(self, client: Any, bucket: str, index: str) -> None:
-        self._client = client
-        self._bucket = bucket
-        self._index = index
+    def settle(self, key: str, keep: bool) -> bool:
+        """Once earlier writes are searchable: leave one document for ``key`` (the newest) if ``keep``, else none.
+        Whether that is done (False: documents are left for another try)."""
+        ...
 
-    def put(self, key: str, vector: Sequence[float], metadata: dict[str, Any]) -> None:
-        self._client.put_vectors(
-            vectorBucketName=self._bucket,
-            indexName=self._index,
-            vectors=[{"key": key, "data": {"float32": list(vector)}, "metadata": metadata}],
-        )
-
-    def delete(self, keys: Sequence[str]) -> None:
-        for start in range(0, len(keys), 500):
-            self._client.delete_vectors(
-                vectorBucketName=self._bucket, indexName=self._index, keys=list(keys[start : start + 500])
-            )
-
-    def query(self, vector: Sequence[float], top_k: int, filters: dict[str, Any] | None) -> list[VectorHit]:
-        kwargs: dict[str, Any] = {
-            "vectorBucketName": self._bucket,
-            "indexName": self._index,
-            "queryVector": {"float32": list(vector)},
-            "topK": top_k,
-            "returnMetadata": True,
-            "returnDistance": True,
-        }
-        if filters:
-            kwargs["filter"] = filters
-        res = self._client.query_vectors(**kwargs)
-        return [
-            VectorHit(v["key"], float(v.get("distance", 0.0)), dict(v.get("metadata") or {}))
-            for v in res.get("vectors", [])
-        ]
+    def settle_many(self, keeps: dict[str, bool], expired: Callable[[], bool] = ...) -> set[str]:
+        """``settle`` for many keys at once (key -> keep); the keys that are done. Work that goes key by key
+        stops once ``expired()``."""
+        ...
 
 
 class InMemoryVectorIndex:
-    """Exact cosine index for tests and local runs."""
+    """Exact cosine index, and a plain keyword match over the documents' text, for tests and local runs."""
 
     def __init__(self) -> None:
         self.vectors: dict[str, tuple[list[float], dict[str, Any]]] = {}
@@ -220,6 +202,14 @@ class InMemoryVectorIndex:
     def delete(self, keys: Sequence[str]) -> None:
         for k in keys:
             self.vectors.pop(k, None)
+
+    def settle(self, key: str, keep: bool) -> bool:
+        if not keep:  # one document per key here already, and visible at once
+            self.vectors.pop(key, None)
+        return True
+
+    def settle_many(self, keeps: dict[str, bool], expired: Callable[[], bool] = lambda: False) -> set[str]:
+        return {key for key, keep in keeps.items() if self.settle(key, keep)}
 
     @staticmethod
     def _matches(metadata: dict[str, Any], filters: dict[str, Any] | None) -> bool:
@@ -247,6 +237,21 @@ class InMemoryVectorIndex:
             VectorHit(k, 1.0 - cos(vector, v), m) for k, (v, m) in self.vectors.items() if self._matches(m, filters)
         ]
         return sorted(scored, key=lambda h: h.distance)[:top_k]
+
+    def keyword(self, text: str, top_k: int, filters: dict[str, Any] | None) -> list[VectorHit]:
+        tokens = tokenize(text)
+        scored: list[tuple[float, str, dict[str, Any]]] = []
+        for k, (_, m) in self.vectors.items():
+            if not self._matches(m, filters):
+                continue
+            title = set(tokenize(" ".join([str(m.get("title", "")), *m.get("aliases", [])])))
+            body = set(tokenize(" ".join(str(m.get(f, "")) for f in ("summary", "description", "concat_text"))))
+            score = sum(3.0 if t in title else 1.5 if _fuzzy_in(t, title) else 0.0 for t in tokens)
+            score += sum(1.0 for t in tokens if t in body)
+            if score > 0:
+                scored.append((score, k, m))
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        return [VectorHit(k, score, m) for score, k, m in scored[:top_k]]
 
 
 class HashEmbedder:
@@ -467,28 +472,42 @@ class HybridSearch:
         # the private records near a query do not show as missing results (round 34 code review).
         top_k = MAX_TOP_K if hidden not in (None, nothing_hidden) else min(MAX_TOP_K, max(50, limit * 3))
         degraded = False
+        filters = self.build_filters(type_set, insight_kind)
+        index_down = False
         try:
             vector = self._embedder.embed(text)
-            hits = self._index.query(vector, top_k=top_k, filters=self.build_filters(type_set, insight_kind))
+            hits = self._index.query(vector, top_k=top_k, filters=filters)
         except Exception as err:
             # One model or index outage took search, chat grounding and kg_search down with it:
             # the keyword half needs neither, so it answers alone and says so.
             log.warning("semantic search failed, answering with keywords only: %s", type(err).__name__)
             hits, degraded = [], True
+            index_down = isinstance(err, IndexUnavailableError)
+        keyword_failed = False
+        if index_down:
+            # The same collection would wait out the same timeout again, and the two together could pass the
+            # API's 29 seconds before the graph's own answer (code review 72418f2 #1): score the newest nodes.
+            bm25, keyword_failed = [], True
+        else:
+            try:
+                bm25 = [h.key for h in self._index.keyword(text, top_k=top_k, filters=filters)]
+            except Exception as err:
+                log.warning("keyword search failed, scoring the newest nodes instead: %s", type(err).__name__)
+                bm25, keyword_failed, degraded = [], True, True
         semantic_rank = {h.key: i + 1 for i, h in enumerate(hits)}
-        candidate_ids = list(semantic_rank)
-        exact_ids: set[str] = set()
+        candidate_ids = [*semantic_rank, *bm25]
+        exact_ids: list[str] = []
         if any(c.isalnum() for c in text):
-            for entity_type in type_set & ENTITIES if type_set else ENTITIES:
-                # Variants per type: only an organization's name may drop its legal form (r10/r11).
-                names = [text, *_name_variants(text, entity_type)]
-                for name in names:
-                    exact = self._repo.find_entity(entity_type, name)
-                    if exact is not None:
-                        exact_ids.add(exact.id)
-                        candidate_ids.append(exact.id)
-                        break
-        candidate_ids.extend(self._keyword_pool(type_set, insight_kind, degraded))
+            # Variants per type: only an organization's name may drop its legal form (r10/r11).
+            groups = [
+                [(entity_type, name) for name in [text, *_name_variants(text, entity_type)]]
+                for entity_type in sorted(type_set & ENTITIES if type_set else ENTITIES, key=lambda t: t.value)
+            ]
+            exact_ids = [n.id for n in self._repo.find_first_entities(groups)]
+        candidate_ids.extend(exact_ids)
+        pool = self._keyword_pool(type_set, insight_kind, keyword_failed)
+        candidate_ids.extend(pool)
+        # The graph is the record: a node deleted or changed since it was indexed is read as it is now.
         nodes = self._repo.get_many(candidate_ids)
         if type_set:
             nodes = {k: v for k, v in nodes.items() if v.type in type_set}
@@ -499,17 +518,28 @@ class HybridSearch:
         if insight_kind:
             nodes = {k: v for k, v in nodes.items() if v.insight_kind == insight_kind}
         if hidden not in (None, nothing_hidden):
-            withheld = {k for k, v in nodes.items() if hidden(v)}
-            nodes = {k: v for k, v in nodes.items() if k not in withheld}
-            semantic_rank = {k: i + 1 for i, k in enumerate(k for k in semantic_rank if k not in withheld)}
-        q_tokens = tokenize(text)
-        keyword_scores = {k: self.keyword_score(q_tokens, n) for k, n in nodes.items()}
-        # Only entities matched by name key: an agent that titles its evidence exactly like the query
-        # used to get the same +100 and outrank the human-created entity.
-        for k in exact_ids:
-            if k in keyword_scores:
-                keyword_scores[k] += 100.0
-        ranked_kw = [k for k, s in sorted(keyword_scores.items(), key=lambda kv: -kv[1]) if s > 0]
+            nodes = {k: v for k, v in nodes.items() if not hidden(v)}
+        # Ranks are counted over what the caller may read only, so a hidden record neither shows nor moves
+        # anything that does (round 33 security review).
+        semantic_rank = {k: i + 1 for i, k in enumerate(k for k in semantic_rank if k in nodes)}
+        if keyword_failed:
+            q_tokens = tokenize(text)
+            scores = {k: self.keyword_score(q_tokens, n) for k, n in nodes.items()}
+            ordered = [k for k, sc in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0])) if sc > 0]
+        else:
+            ordered = [k for k in bm25 if k in nodes]
+            # Pool nodes the index did not return (written too recently to be searchable) follow its matches,
+            # scored here; a pool node the query does not mention is left out.
+            seen = set(ordered)
+            q_tokens = tokenize(text)
+            fresh = {k: self.keyword_score(q_tokens, nodes[k]) for k in dict.fromkeys(pool) if k in nodes}
+            ordered += [
+                k for k, sc in sorted(fresh.items(), key=lambda kv: (-kv[1], kv[0])) if sc > 0 and k not in seen
+            ]
+        # Only entities matched by name key lead the keyword list: an agent that titles its evidence exactly
+        # like the query must not outrank the entity people created.
+        exact_set = {k for k in exact_ids if k in nodes}
+        ranked_kw = list(dict.fromkeys([*(k for k in exact_ids if k in exact_set), *ordered]))
         keyword_rank = {k: i + 1 for i, k in enumerate(ranked_kw)}
         fused: list[SearchHit] = []
         for k, node in nodes.items():
@@ -520,12 +550,12 @@ class HybridSearch:
             fused.append(SearchHit(node, score, s_rank, k_rank))
         # An exact name match wins a tie: the two lists' ranks can cancel out, and the node id is a
         # coin toss an agent can win by picking an id (it cannot, but it should not have to be lucky).
-        fused.sort(key=lambda h: (-h.score, 0 if h.node.id in exact_ids else 1, h.node.id))
+        fused.sort(key=lambda h: (-h.score, 0 if h.node.id in exact_set else 1, h.node.id))
         return SearchResult(fused[:limit], degraded, text)
 
     def _keyword_pool(self, type_set: set[NodeType] | None, insight_kind: str | None, degraded: bool) -> list[str]:
-        """The newest nodes of the searched types, scored by keyword alone, so a match is found whatever
-        the vector index returns (CTR: keyword candidates independent of the semantic top-K)."""
+        """The newest nodes of the searched types, for keyword scoring here: all searches while the index's
+        keyword half is unavailable, and narrow filtered ones always, so a node just written is found."""
         if type_set is None and not degraded:
             return []
         wanted = sorted(type_set, key=lambda t: t.value) if type_set else list(_POOL_TYPES)

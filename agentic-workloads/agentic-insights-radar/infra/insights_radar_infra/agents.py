@@ -360,7 +360,9 @@ class Agents(Construct):
         """The L2 grants read on the whole CDK asset bucket; deny every object but this code zip.
 
         The runtimes read nothing else from S3, so the deny covers every bucket, which also keeps
-        other stacks' assets in the shared bootstrap bucket out of reach.
+        other stacks' assets in the shared bootstrap bucket out of reach. Deny with NotResource is the
+        narrow form here: a deny never grants anything, so the only read left is the L2's allow, cut down
+        to this one object. An allow on the object alone would not remove the L2's bucket-wide allow.
         """
         role.add_to_principal_policy(
             iam.PolicyStatement(

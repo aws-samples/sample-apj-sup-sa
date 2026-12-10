@@ -30,6 +30,17 @@ jobs:
             python: "3.14"
           - project: agents
             python: "3.14"
+    # The backend's graph tests run the repository's openCypher on a local engine (backend/tests/cypher_local.py);
+    # deployments run it on Amazon Neptune. The engine is reachable from this job only, with a password made per run.
+    services:
+      neo4j:
+        image: neo4j:5.26.0-community
+        env:
+          NEO4J_AUTH: neo4j/${{ github.run_id }}-${{ github.run_attempt }}-graph
+        ports: ["127.0.0.1:17687:7687"]
+    env:
+      AIR_TEST_BOLT_URL: bolt://127.0.0.1:17687
+      AIR_TEST_BOLT_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-graph
     defaults:
       run:
         working-directory: ${{ matrix.project }}
@@ -39,6 +50,14 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync --frozen
+      - name: wait for the graph engine
+        if: matrix.project == 'backend'
+        run: |
+          for _ in $(seq 60); do
+            uv run python -c "from neo4j import GraphDatabase as G; import os; G.driver(os.environ['AIR_TEST_BOLT_URL'], auth=('neo4j', os.environ['AIR_TEST_BOLT_PASSWORD'])).verify_connectivity()" && exit 0
+            sleep 2
+          done
+          exit 1
       - run: uv run ruff check .
       - name: mypy
         run: |

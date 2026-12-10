@@ -170,6 +170,16 @@ class Sandbox:
                 "code": 254,
             },
             {"match": ["list-subscriptions-by-topic"], "stdout": "1\n"},
+            # A graph cluster deployed with deletion protection (retainData=true).
+            {
+                "match": [
+                    "neptune describe-db-clusters",
+                    "DBClusters[0].DeletionProtection",
+                ],
+                "stdout": "True\n",
+            },
+            # A graph cluster that has applied its protection change.
+            {"match": ["neptune describe-db-clusters"], "stdout": "available\tFalse\n"},
         ]
         rules.write_text(json.dumps(self.rules + defaults))
         full = {
@@ -655,9 +665,11 @@ def test_a_region_without_agentcore_is_refused_before_building(box: Sandbox) -> 
 
 def test_an_old_aws_cli_is_refused(box: Sandbox) -> None:
     run = box.run(
-        "deploy.sh", "admin@example.com", env={"AIR_TEST_MISSING_CLI": '["s3vectors"]'}
+        "deploy.sh",
+        "admin@example.com",
+        env={"AIR_TEST_MISSING_CLI": '["neptunedata"]'},
     )
-    assert run.code != 0 and "no 'aws s3vectors' command" in run.out
+    assert run.code != 0 and "no 'aws neptunedata' command" in run.out
 
 
 def test_bootstrap_can_use_a_scoped_execution_policy(box: Sandbox) -> None:
@@ -847,7 +859,50 @@ def test_cr204_every_recorded_option_is_one_deploy_sh_keeps() -> None:
         for line in table.splitlines()
         if "|" in line
     }
-    assert recorded - {"e2eSignIn", "alarmEmail", "solutionVersion"} == rows
+    # legacyGraphTable comes from the stack's own resources on every deploy (an upgrade from 1.0).
+    assert (
+        recorded - {"e2eSignIn", "alarmEmail", "solutionVersion", "legacyGraphTable"}
+        == rows
+    )
+
+
+def test_an_upgrade_from_1_0_keeps_its_graph_table_for_the_import(box: Sandbox) -> None:
+    box.stack("UPDATE_COMPLETE", {"DeployOptions": json.dumps({"retainData": "false"})})
+    box.answer(
+        "list-stack-resources", "DataGraphTable", stdout="DataGraphTable0A1B2C3D\n"
+    )
+    run = box.run("deploy.sh", "admin@example.com")
+    assert run.code == 0, run.out
+    (deploy,) = run.cdk("deploy")
+    assert _context(deploy)["legacyGraphTable"] == "true"
+    assert "Keeping the 1.0 graph table (DataGraphTable0A1B2C3D)" in run.out
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_a_deployment_without_the_1_0_graph_table_gets_none(
+    box: Sandbox, existing: bool
+) -> None:
+    if existing:
+        box.stack(
+            "UPDATE_COMPLETE",
+            {"DeployOptions": json.dumps({"legacyGraphTable": "true"})},
+        )
+    run = box.run("deploy.sh", "admin@example.com")
+    assert run.code == 0, run.out
+    deploy = run.cdk("deploy")[-1]  # a new install deploys its edge stack first
+    assert (
+        _context(deploy)["legacyGraphTable"] == "false"
+    )  # the resources decide, not the recorded value
+
+
+def test_a_graph_table_lookup_that_fails_stops_the_deploy(box: Sandbox) -> None:
+    box.stack("UPDATE_COMPLETE", {"DeployOptions": json.dumps({})})
+    box.answer(
+        "list-stack-resources", "DataGraphTable", stderr="AccessDenied", code=254
+    )
+    run = box.run("deploy.sh", "admin@example.com")
+    assert run.code != 0 and "cannot list the resources" in run.out
+    assert run.cdk("deploy") == []
 
 
 def test_cr214_shortening_chat_retention_needs_the_flag(box: Sandbox) -> None:
@@ -1018,6 +1073,443 @@ def test_p3014_a_failed_destroy_says_what_is_left_and_how_to_go_on(
     assert not [c for c in run.calls if c.startswith("aws ") and " delete-" in c]
     if purge:
         assert f"(the list is saved in {box.root}/{plan})" in run.out
+
+
+@pytest.mark.parametrize("restored", [True, False, "gone"])
+def test_a_failed_destroy_switches_the_graph_clusters_deletion_protection_back_on(
+    box: Sandbox, restored: bool | str
+) -> None:
+    """Code review 3286fc3 #8: the protection went off before cdk destroy and stayed off when it failed. Code
+    review cdba815 #5: a cluster the stack delete already removed gets no warning that it may be unprotected."""
+    box.stack("DELETE_FAILED")
+    box.answer(
+        "list-stack-resources", "AWS::Neptune::DBCluster", stdout="air-graph-cluster\n"
+    )
+    if restored is not True:
+        box.answer(
+            "modify-db-cluster",
+            " --deletion-protection",
+            stderr="DBClusterNotFoundFault"
+            if restored == "gone"
+            else "InvalidDBClusterStateFault",
+            code=254,
+        )
+    if restored == "gone":
+        box.answer(
+            "describe-db-clusters",
+            "DBClusters[0].DBClusterIdentifier",
+            stderr="An error occurred (DBClusterNotFoundFault) when calling the DescribeDBClusters operation",
+            code=254,
+        )
+    run = box.run(
+        "destroy.sh",
+        "--stack",
+        "AgenticInsightsRadar",
+        "--yes",
+        env={
+            "AIR_TEST_CDK_FAIL_DESTROY": "AgentsWebSearchGatewayK8FD3F81A DELETE_FAILED"
+        },
+    )
+    assert run.code != 0
+    modify = [c for c in run.calls if "modify-db-cluster" in c]
+    assert (
+        "--no-deletion-protection" in modify[0]
+        and " --deletion-protection" in modify[-1]
+    )
+    # The delete starts only once the cluster has applied the change (code review e91cf5d #4), polled since
+    # the AWS CLI has no Neptune cluster waiter (code review 7b78851 #1).
+    assert not [c for c in run.calls if "neptune wait" in c]
+    (polled,) = [
+        i
+        for i, c in enumerate(run.calls)
+        if "describe-db-clusters" in c and "[Status,DeletionProtection]" in c
+    ]
+    destroy = run.calls.index(run.cdk("destroy")[0])
+    assert run.calls.index(modify[0]) < polled < destroy
+    # Once: the failure path and the exit trap do not both switch it back on.
+    assert len([c for c in modify if " --deletion-protection" in c]) == 1
+    if restored == "gone":
+        assert (
+            "The graph cluster air-graph-cluster was already deleted with the stack."
+            in run.out
+        )
+        assert "may still be up" not in run.out
+    elif restored:
+        assert (
+            "Deletion protection of the graph cluster air-graph-cluster is back on."
+            in run.out
+        )
+    else:
+        assert (
+            "air-graph-cluster may still be up with deletion protection OFF" in run.out
+        )
+
+
+def test_a_failed_cluster_listing_stops_before_anything_is_deleted(
+    box: Sandbox,
+) -> None:
+    """Code review cdba815 #3: a failing listing in the for list did not trip set -e, so cdk destroy met a
+    protected cluster and left the stack half deleted."""
+    box.stack("UPDATE_COMPLETE")
+    box.answer(
+        "list-stack-resources",
+        "AWS::Neptune::DBCluster",
+        stderr="ThrottlingException",
+        code=254,
+    )
+    run = box.run("destroy.sh", "--stack", "AgenticInsightsRadar", "--yes")
+    assert run.code != 0
+    assert (
+        "could not list the resources of AgenticInsightsRadar; nothing was deleted"
+        in run.out
+    )
+    assert not run.cdk("destroy")
+
+
+def test_a_rerun_skips_a_cluster_the_failed_delete_already_removed(
+    box: Sandbox,
+) -> None:
+    """Code review e82ca5c #1: the stack still lists a cluster its failed delete removed; the describe's
+    DBClusterNotFoundFault stopped the rerun before cdk destroy."""
+    box.stack("DELETE_FAILED")
+    box.answer(
+        "list-stack-resources", "AWS::Neptune::DBCluster", stdout="air-graph-cluster\n"
+    )
+    box.answer(
+        "describe-db-clusters",
+        stderr="An error occurred (DBClusterNotFoundFault) when calling the DescribeDBClusters operation",
+        code=254,
+    )
+    run = box.run("destroy.sh", "--stack", "AgenticInsightsRadar", "--yes")
+    assert run.code == 0, run.out
+    assert "air-graph-cluster was already deleted by an earlier stack delete" in run.out
+    assert len(run.cdk("destroy")) == 1
+    assert not [c for c in run.calls if "modify-db-cluster" in c]
+
+
+def test_a_failed_protection_read_stops_before_anything_is_deleted(
+    box: Sandbox,
+) -> None:
+    """Code review e82ca5c #3: a throttled protection read came back empty, read as "not protected", and the
+    delete then failed on the protected cluster."""
+    box.stack("UPDATE_COMPLETE")
+    box.answer(
+        "list-stack-resources", "AWS::Neptune::DBCluster", stdout="air-graph-cluster\n"
+    )
+    box.answer(
+        "describe-db-clusters",
+        "DBClusters[0].DeletionProtection",
+        stderr="An error occurred (ThrottlingException)",
+        code=254,
+    )
+    run = box.run("destroy.sh", "--stack", "AgenticInsightsRadar", "--yes")
+    assert run.code != 0
+    assert "could not read the graph cluster air-graph-cluster" in run.out
+    assert "nothing was deleted" in run.out
+    assert not run.cdk("destroy")
+
+
+def test_a_script_that_stops_part_way_switches_the_protection_back_on(
+    box: Sandbox,
+) -> None:
+    """Code review 436ea04 #3: an error after the protection went off (here the second cluster's call under
+    set -e) left the first cluster unprotected, since only a failed cdk destroy put it back."""
+    box.stack("DELETE_FAILED")
+    box.answer(
+        "list-stack-resources", "AWS::Neptune::DBCluster", stdout="graph-a\tgraph-b\n"
+    )
+    box.answer(
+        "modify-db-cluster",
+        "graph-b --no-deletion-protection",
+        stderr="Throttling",
+        code=254,
+    )
+    run = box.run("destroy.sh", "--stack", "AgenticInsightsRadar", "--yes")
+    assert run.code != 0
+    assert run.cdk("destroy") == []
+    restored = [
+        c
+        for c in run.calls
+        if "modify-db-cluster" in c and " --deletion-protection" in c
+    ]
+    assert any("graph-a" in c for c in restored)
+    assert "Deletion protection of the graph cluster graph-a is back on." in run.out
+
+
+def test_protection_stays_off_while_the_stack_is_still_being_deleted(
+    box: Sandbox,
+) -> None:
+    """Code review 0eb1ee0 #4: switched back on mid-delete, it made the cluster's delete fail and left it
+    running."""
+    box.answer("describe-stacks", "StackStatus", stdout="DELETE_FAILED\n", once=True)
+    box.stack("DELETE_IN_PROGRESS")
+    box.answer(
+        "list-stack-resources", "AWS::Neptune::DBCluster", stdout="graph-a\tgraph-b\n"
+    )
+    box.answer(
+        "modify-db-cluster",
+        "graph-b --no-deletion-protection",
+        stderr="Throttling",
+        code=254,
+    )
+    run = box.run("destroy.sh", "--stack", "AgenticInsightsRadar", "--yes")
+    assert run.code != 0
+    assert not [
+        c
+        for c in run.calls
+        if "modify-db-cluster" in c and "graph-a --deletion-protection" in c
+    ]
+    assert "the graph cluster graph-a keeps deletion protection off" in run.out
+
+
+def test_protection_stays_off_when_the_stack_status_cannot_be_read(
+    box: Sandbox,
+) -> None:
+    """Code review b6bd14f #3: an unreadable status (throttled) was taken as "not being deleted"."""
+    box.answer("describe-stacks", "StackStatus", stdout="DELETE_FAILED\n", once=True)
+    box.answer("describe-stacks", "StackStatus", stderr="Throttling: Rate exceeded", code=254)
+    box.answer(
+        "list-stack-resources", "AWS::Neptune::DBCluster", stdout="graph-a\tgraph-b\n"
+    )
+    box.answer(
+        "modify-db-cluster",
+        "graph-b --no-deletion-protection",
+        stderr="Throttling",
+        code=254,
+    )
+    run = box.run("destroy.sh", "--stack", "AgenticInsightsRadar", "--yes")
+    assert run.code != 0
+    assert not [
+        c
+        for c in run.calls
+        if "modify-db-cluster" in c and "graph-a --deletion-protection" in c
+    ]
+    assert "the stack is unknown (could not be read)" in run.out
+
+
+def test_a_warning_on_stderr_does_not_hide_a_stack_still_being_deleted(
+    box: Sandbox,
+) -> None:
+    """Code review 73d990a #2: stderr merged into the status hid DELETE_IN_PROGRESS."""
+    box.answer("describe-stacks", "StackStatus", stdout="DELETE_FAILED\n", once=True)
+    box.answer(
+        "describe-stacks",
+        "StackStatus",
+        stdout="DELETE_IN_PROGRESS\n",
+        stderr="PythonDeprecationWarning: upgrade Python",
+    )
+    box.answer(
+        "list-stack-resources", "AWS::Neptune::DBCluster", stdout="graph-a\tgraph-b\n"
+    )
+    box.answer(
+        "modify-db-cluster",
+        "graph-b --no-deletion-protection",
+        stderr="Throttling",
+        code=254,
+    )
+    run = box.run("destroy.sh", "--stack", "AgenticInsightsRadar", "--yes")
+    assert not [
+        c
+        for c in run.calls
+        if "modify-db-cluster" in c and "graph-a --deletion-protection" in c
+    ]
+    assert "the stack is DELETE_IN_PROGRESS" in run.out
+
+
+@pytest.mark.parametrize("settles", [True, False])
+def test_the_destroy_waits_for_the_cluster_to_apply_the_change(
+    box: Sandbox, settles: bool
+) -> None:
+    """Code review 7b78851 #1: polled until available with protection off; a cluster that never gets there
+    stops the script before the delete, with its protection back on."""
+    box.stack("DELETE_FAILED")
+    box.answer(
+        "list-stack-resources", "AWS::Neptune::DBCluster", stdout="air-graph-cluster\n"
+    )
+    box.answer(
+        "describe-db-clusters",
+        "[Status,DeletionProtection]",
+        stdout="modifying\tTrue\n",
+        once=settles,
+    )
+    run = box.run(
+        "destroy.sh",
+        "--stack",
+        "AgenticInsightsRadar",
+        "--yes",
+        env={"AIR_DESTROY_WAIT_TRIES": "3", "AIR_DESTROY_WAIT_SECONDS": "0"},
+    )
+    polls = [
+        c
+        for c in run.calls
+        if "describe-db-clusters" in c and "[Status,DeletionProtection]" in c
+    ]
+    if settles:
+        assert run.code == 0, run.out
+        assert len(polls) == 2 and len(run.cdk("destroy")) == 1
+    else:
+        assert run.code != 0 and len(polls) == 3 and run.cdk("destroy") == []
+        assert "did not settle (status and protection: modifying\tTrue)" in run.out
+        assert (
+            "Deletion protection of the graph cluster air-graph-cluster is back on."
+            in run.out
+        )
+
+
+def test_the_destroy_starts_a_stopped_cluster_first(box: Sandbox) -> None:
+    """Code review d8b02af #3: a stopped cluster refuses the protection change and never becomes available."""
+    box.stack("DELETE_FAILED")
+    box.answer(
+        "list-stack-resources", "AWS::Neptune::DBCluster", stdout="air-graph-cluster\n"
+    )
+    box.answer(
+        "describe-db-clusters", "DBClusters[0].Status", stdout="stopped\n", once=True
+    )
+    box.answer(
+        "describe-db-clusters",
+        "[Status,DeletionProtection]",
+        stdout="starting\tTrue\n",
+        once=True,
+    )
+    run = box.run(
+        "destroy.sh",
+        "--stack",
+        "AgenticInsightsRadar",
+        "--yes",
+        env={"AIR_DESTROY_WAIT_TRIES": "3", "AIR_DESTROY_WAIT_SECONDS": "0"},
+    )
+    assert run.code == 0, run.out
+    started = [i for i, c in enumerate(run.calls) if "start-db-cluster" in c]
+    changed = [
+        i
+        for i, c in enumerate(run.calls)
+        if "modify-db-cluster" in c and "--no-deletion-protection" in c
+    ]
+    assert len(started) == 1 and changed and started[0] < changed[0]
+    assert "is stopped; starting it" in run.out and len(run.cdk("destroy")) == 1
+
+
+def test_the_destroy_waits_for_a_stopping_cluster_and_says_it_started_it(
+    box: Sandbox,
+) -> None:
+    """Code review bf98684 #3 #4: a cluster still stopping went straight to the protection change, which Neptune
+    refuses; and a failed delete left the started cluster running without a word."""
+    box.stack("DELETE_FAILED")
+    box.answer(
+        "list-stack-resources", "AWS::Neptune::DBCluster", stdout="air-graph-cluster\n"
+    )
+    box.answer(
+        "describe-db-clusters", "DBClusters[0].Status", stdout="stopping\n", once=True
+    )
+    box.answer(
+        "describe-db-clusters", "DBClusters[0].Status", stdout="stopped\n", once=True
+    )
+    run = box.run(
+        "destroy.sh",
+        "--stack",
+        "AgenticInsightsRadar",
+        "--yes",
+        env={
+            "AIR_DESTROY_WAIT_TRIES": "3",
+            "AIR_DESTROY_WAIT_SECONDS": "0",
+            "AIR_TEST_CDK_FAIL_DESTROY": "AgentsWebSearchGatewayK8FD3F81A DELETE_FAILED",
+        },
+    )
+    assert run.code != 0
+    assert len([c for c in run.calls if "start-db-cluster" in c]) == 1
+    assert "this script started it, so it is running" in run.out
+    assert "stop-db-cluster --db-cluster-identifier air-graph-cluster" in run.out
+
+
+def test_a_started_cluster_the_failed_delete_removed_is_not_reported_running(
+    box: Sandbox,
+) -> None:
+    """Code review 0ce1412 #6: the note said a started cluster was running (and billed) after the failed stack
+    delete had already removed it."""
+    box.stack("DELETE_FAILED")
+    box.answer(
+        "list-stack-resources", "AWS::Neptune::DBCluster", stdout="air-graph-cluster\n"
+    )
+    box.answer(
+        "describe-db-clusters", "DBClusters[0].Status", stdout="stopped\n", once=True
+    )
+    box.answer(
+        "describe-db-clusters",
+        "DBClusters[0].DBClusterIdentifier",
+        stderr="An error occurred (DBClusterNotFoundFault) when calling the DescribeDBClusters operation",
+        code=254,
+    )
+    run = box.run(
+        "destroy.sh",
+        "--stack",
+        "AgenticInsightsRadar",
+        "--yes",
+        env={
+            "AIR_DESTROY_WAIT_TRIES": "3",
+            "AIR_DESTROY_WAIT_SECONDS": "0",
+            "AIR_TEST_CDK_FAIL_DESTROY": "AgentsWebSearchGatewayK8FD3F81A DELETE_FAILED",
+        },
+    )
+    assert run.code != 0
+    assert len([c for c in run.calls if "start-db-cluster" in c]) == 1
+    assert "this script started it" not in run.out
+
+
+def test_a_cluster_that_stays_stopping_stops_the_destroy(box: Sandbox) -> None:
+    box.stack("DELETE_FAILED")
+    box.answer(
+        "list-stack-resources", "AWS::Neptune::DBCluster", stdout="air-graph-cluster\n"
+    )
+    box.answer("describe-db-clusters", "DBClusters[0].Status", stdout="stopping\n")
+    run = box.run(
+        "destroy.sh",
+        "--stack",
+        "AgenticInsightsRadar",
+        "--yes",
+        env={"AIR_DESTROY_WAIT_TRIES": "3", "AIR_DESTROY_WAIT_SECONDS": "0"},
+    )
+    assert run.code != 0 and "is still stopping; nothing was deleted" in run.out
+    assert run.cdk("destroy") == [] and not [
+        c for c in run.calls if "modify-db-cluster" in c
+    ]
+
+
+def test_a_cluster_without_protection_is_left_as_it_is(box: Sandbox) -> None:
+    """Code review 4c23187 #5: a failed delete switched on a protection the template (retainData=false) lacks."""
+    box.stack("DELETE_FAILED")
+    box.answer(
+        "list-stack-resources", "AWS::Neptune::DBCluster", stdout="air-graph-cluster\n"
+    )
+    box.answer(
+        "describe-db-clusters", "DBClusters[0].DeletionProtection", stdout="False\n"
+    )
+    run = box.run(
+        "destroy.sh",
+        "--stack",
+        "AgenticInsightsRadar",
+        "--yes",
+        env={
+            "AIR_TEST_CDK_FAIL_DESTROY": "AgentsWebSearchGatewayK8FD3F81A DELETE_FAILED"
+        },
+    )
+    assert run.code != 0 and len(run.cdk("destroy")) == 1
+    assert not [c for c in run.calls if "modify-db-cluster" in c]
+
+
+def test_a_deleted_stack_leaves_no_protection_to_switch_back_on(box: Sandbox) -> None:
+    """The cluster went with the stack: the exit trap must not try to protect it again."""
+    box.stack("DELETE_FAILED")
+    box.answer(
+        "list-stack-resources", "AWS::Neptune::DBCluster", stdout="air-graph-cluster\n"
+    )
+    run = box.run("destroy.sh", "--stack", "AgenticInsightsRadar", "--yes")
+    assert run.code == 0, run.out
+    assert not [
+        c
+        for c in run.calls
+        if "modify-db-cluster" in c and " --deletion-protection" in c
+    ]
+    assert "deletion protection OFF" not in run.out
 
 
 def test_destroy_refuses_a_stack_that_does_not_exist(box: Sandbox) -> None:
@@ -1941,6 +2433,217 @@ def test_c60_the_plan_records_a_secret_the_stack_left_behind_with_its_key(
     ]
 
 
+def test_purge_deletes_only_the_graph_snapshot_the_stack_delete_made(
+    box: Sandbox,
+) -> None:
+    """Code review 64c647c #6: an operator's manual snapshot from before the purge was planned is kept and named;
+    the final snapshot (made after the plan, by the stack's delete) is deleted, and one still being made is left
+    alone and named (code review ddb340c #7: it has no time to judge by, and may be an operator's)."""
+    cluster = "airtest-graph"
+    box.answer(
+        "describe-db-cluster-snapshots --snapshot-type manual",
+        stdout=json.dumps(
+            {
+                # Code review 1af13d3 #2: listed for the whole account (the cluster is gone), so other
+                # clusters' snapshots, and RDS ones, come back too and must be left alone.
+                "DBClusterSnapshots": [
+                    {
+                        "DBClusterSnapshotIdentifier": "before-upgrade",
+                        "DBClusterIdentifier": cluster,
+                        "SnapshotCreateTime": "2026-12-01T10:00:00+00:00",
+                    },
+                    {
+                        "DBClusterSnapshotIdentifier": "stack-final",
+                        "DBClusterIdentifier": cluster.upper(),
+                        "Engine": "neptune",
+                        "SnapshotCreateTime": "2026-12-08T20:05:00.123000+00:00",
+                    },
+                    {
+                        "DBClusterSnapshotIdentifier": "still-creating",
+                        "DBClusterIdentifier": cluster,
+                        "Status": "creating",
+                    },
+                    # Code review 36182c1 #4: a failed one is never "being made", so never waited for.
+                    {
+                        "DBClusterSnapshotIdentifier": "final-failed",
+                        "DBClusterIdentifier": cluster,
+                        "Status": "failed",
+                        "SnapshotCreateTime": "2026-12-08T20:05:00+00:00",
+                    },
+                    # Code review 0eb1ee0 #2: one an earlier apply is deleting is gone, not broken.
+                    {
+                        "DBClusterSnapshotIdentifier": "being-deleted",
+                        "DBClusterIdentifier": cluster,
+                        "Status": "deleting",
+                        "SnapshotCreateTime": "2026-12-08T20:05:00+00:00",
+                    },
+                    {
+                        "DBClusterSnapshotIdentifier": "other-cluster",
+                        "DBClusterIdentifier": "someone-else",
+                        "SnapshotCreateTime": "2026-12-08T20:06:00+00:00",
+                    },
+                    {
+                        "DBClusterSnapshotIdentifier": "aurora-same-name",
+                        "DBClusterIdentifier": cluster,
+                        "Engine": "aurora-postgresql",
+                        "SnapshotCreateTime": "2026-12-08T20:06:00+00:00",
+                    },
+                ]
+            }
+        ),
+    )
+    path = box.root / "plan.json"
+    path.write_text(
+        json.dumps(
+            {
+                "stack": "AgenticInsightsRadar",
+                "planned_at": "2026-12-08T20:00:00+00:00",
+                "resources": [{"type": "AWS::Neptune::DBCluster", "id": cluster}],
+            }
+        )
+    )
+    run = box.run("purge.py", "apply", str(path))
+    assert run.code == 0, run.out
+    deleted = [c for c in run.calls if "delete-db-cluster-snapshot " in c]
+    assert len(deleted) == 1 and "stack-final" in deleted[0]
+    assert not any("other-cluster" in c or "aurora-same-name" in c for c in deleted)
+    listed = [c for c in run.calls if "describe-db-cluster-snapshots" in c]
+    assert listed and not any("--db-cluster-identifier" in c for c in listed)
+    assert "kept 1 taken before this purge was planned (or within 5 minutes after): before-upgrade" in run.out
+    assert (
+        "1 still being made, left alone (run apply again once done): still-creating"
+        in run.out
+    )
+    assert (
+        "1 in a state it will not leave (failed), left alone: final-failed" in run.out
+    )
+    assert (
+        "1 already being deleted, left alone (run apply again once it is gone, so its key can be scheduled if no "
+        "earlier run did): being-deleted" in run.out
+    )
+
+
+def test_purge_keeps_every_graph_snapshot_for_a_plan_without_a_time(
+    box: Sandbox,
+) -> None:
+    box.answer(
+        "describe-db-cluster-snapshots",
+        stdout=json.dumps(
+            {
+                "DBClusterSnapshots": [
+                    {
+                        "DBClusterSnapshotIdentifier": "x",
+                        "DBClusterIdentifier": "airtest-graph",
+                        "SnapshotCreateTime": "2026-12-08T20:05:00+00:00",
+                    }
+                ]
+            }
+        ),
+    )
+    plan = _plan(box, {"type": "AWS::Neptune::DBCluster", "id": "airtest-graph"})
+    run = box.run("purge.py", "apply", str(plan))
+    assert run.code == 0, run.out
+    assert not [c for c in run.calls if "delete-db-cluster-snapshot " in c]
+    assert "kept 1" in run.out
+
+
+@pytest.mark.parametrize("flags", [[], ["--delete-backups"]])
+def test_purge_keeps_the_key_a_kept_graph_snapshot_needs(
+    box: Sandbox, flags: list[str]
+) -> None:
+    """Code review cdba815 #1: an operator's snapshot is kept, so the data key that encrypts it is kept too
+    (--delete-backups does not delete such snapshots either); the final snapshot's key alone is no reason."""
+    box.answer(
+        "describe-db-cluster-snapshots",
+        stdout=json.dumps(
+            {
+                "DBClusterSnapshots": [
+                    {
+                        "DBClusterSnapshotIdentifier": "before-upgrade",
+                        "DBClusterIdentifier": "airtest-graph",
+                        "SnapshotCreateTime": "2026-12-01T10:00:00+00:00",
+                        "KmsKeyId": KEY_ARN,
+                    },
+                    {
+                        "DBClusterSnapshotIdentifier": "stack-final",
+                        "DBClusterIdentifier": "airtest-graph",
+                        "SnapshotCreateTime": "2026-12-08T20:05:00+00:00",
+                        "KmsKeyId": KEY_ARN.replace("1111", "2222"),
+                    },
+                ]
+            }
+        ),
+    )
+    other = KEY.replace("1111", "2222")
+    box.answer(
+        "describe-key", stdout=json.dumps({"KeyMetadata": {"KeyState": "Enabled"}})
+    )
+    path = box.root / "plan.json"
+    path.write_text(
+        json.dumps(
+            {
+                "stack": "AgenticInsightsRadar",
+                "planned_at": "2026-12-08T20:00:00+00:00",
+                "resources": [
+                    {"type": "AWS::KMS::Key", "id": KEY},
+                    {"type": "AWS::KMS::Key", "id": other},
+                    {"type": "AWS::Neptune::DBCluster", "id": "airtest-graph"},
+                ],
+            }
+        )
+    )
+    run = box.run("purge.py", "apply", str(path), *flags)
+    assert run.code == 0, run.out
+    scheduled = [c for c in run.calls if "schedule-key-deletion" in c]
+    assert len(scheduled) == 1 and other in scheduled[0] and KEY not in scheduled[0]
+    assert f"{KEY}: kept: backups or kept graph snapshots still need it" in run.out
+
+
+def test_the_plan_records_when_it_was_made(box: Sandbox) -> None:
+    box.answer(
+        "list-stack-resources", stdout=json.dumps({"StackResourceSummaries": []})
+    )
+    plan = box.root / "plan.json"
+    assert box.run("purge.py", "plan", "AgenticInsightsRadar", str(plan)).code == 0
+    from datetime import datetime
+
+    assert datetime.fromisoformat(json.loads(plan.read_text())["planned_at"]).tzinfo
+
+
+@pytest.mark.parametrize(
+    ("status", "stack", "kept"),
+    [
+        ("DELETE_FAILED", "AgenticInsightsRadar", True),
+        ("DELETE_IN_PROGRESS", "AgenticInsightsRadar", True),  # code review 02686e3 #1
+        ("UPDATE_COMPLETE", "AgenticInsightsRadar", False),
+        ("DELETE_FAILED", "AnotherStack", False),
+    ],
+)
+def test_a_rerun_after_a_failed_delete_keeps_the_first_plan_time(
+    box: Sandbox, status: str, stack: str, kept: bool
+) -> None:
+    """Code review e82ca5c #2: the rerun's newer plan made the failed delete's final snapshot look like an
+    operator's, so the purge kept it and its key. Only a failed delete of the same stack keeps the time."""
+    first = "2026-12-08T20:00:00+00:00"
+    plan = box.root / "plan.json"
+    plan.write_text(json.dumps({"stack": stack, "planned_at": first, "resources": []}))
+    box.answer(
+        "cloudformation describe-stacks",
+        stdout=json.dumps({"Stacks": [{"StackStatus": status}]}),
+    )
+    assert box.run("purge.py", "plan", "AgenticInsightsRadar", str(plan)).code == 0
+    assert (json.loads(plan.read_text())["planned_at"] == first) is kept
+    assert json.loads(plan.read_text())["first_kept"] is kept  # read by stamp (code review a7aa2f8 #3)
+
+
+@pytest.mark.parametrize("content", ["not json", "[]"])
+def test_an_unreadable_earlier_plan_gets_a_new_time(box: Sandbox, content: str) -> None:
+    plan = box.root / "plan.json"
+    plan.write_text(content)
+    assert box.run("purge.py", "plan", "AgenticInsightsRadar", str(plan)).code == 0
+    assert json.loads(plan.read_text())["planned_at"]
+
+
 def test_c60_purge_calls_a_secret_that_is_already_gone_gone(box: Sandbox) -> None:
     gone = "arn:aws:secretsmanager:us-east-1:111122223333:secret:UnsubKey-111111"
     box.answer(
@@ -2560,3 +3263,329 @@ def test_a_delegation_error_gives_advice_that_can_be_followed(
         and advice in run.out
     ), run.out
     assert "Set sesHostedZoneId to the hosted zone for _" not in run.out
+
+
+# The CLI waiters the scripts may call, each checked with `aws <service> wait <name> help` on aws-cli 2.38.
+# The script tests stub `aws`, so a waiter the CLI lacks passed them while every real destroy failed
+# (code review 7b78851 #1: there is no `aws neptune wait db-cluster-available`). Add one only once checked.
+KNOWN_WAITERS = {
+    ("cloudformation", "stack-delete-complete"),
+    ("dynamodb", "table-exists"),
+}
+
+
+def test_the_scripts_call_only_waiters_the_aws_cli_has() -> None:
+    used: set[tuple[str, str]] = set()
+    for path in (ROOT / "deployment").iterdir():
+        text = path.read_text(encoding="utf-8") if path.suffix in (".sh", ".py") else ""
+        used |= set(re.findall(r"\baws ([a-z0-9-]+) wait ([a-z0-9-]+)", text))
+        used |= set(re.findall(r'"([a-z0-9-]+)", "wait", "([a-z0-9-]+)"', text))
+    assert used and used <= KNOWN_WAITERS, used - KNOWN_WAITERS
+
+
+def test_a_failed_snapshot_listing_keeps_the_keys_and_lets_the_purge_go_on(
+    box: Sandbox,
+) -> None:
+    """Code review 0fa605c #2: one failed listing aborted the whole purge with a traceback. Its Region's keys
+    are kept (the snapshots are unknown) and the cluster alone is reported FAILED."""
+    box.answer(
+        "describe-db-cluster-snapshots", stderr="AccessDeniedException", code=254
+    )
+    path = box.root / "plan.json"
+    path.write_text(
+        json.dumps(
+            {
+                "stack": "AgenticInsightsRadar",
+                "planned_at": "2026-12-08T20:00:00+00:00",
+                "resources": [
+                    {"type": "AWS::KMS::Key", "id": KEY},
+                    {"type": "AWS::Neptune::DBCluster", "id": "airtest-graph"},
+                ],
+            }
+        )
+    )
+    run = box.run("purge.py", "apply", str(path))
+    assert run.code == 1 and "Traceback" not in run.out, run.out
+    assert not [c for c in run.calls if "schedule-key-deletion" in c]
+    # The cluster's entry goes first now, so the key's says why it stays (code review 078d908 #2).
+    assert f"{KEY}: kept: graph snapshots here could not all be deleted" in run.out
+    assert "airtest-graph: FAILED" in run.out
+    assert "could not list the snapshots of airtest-graph" in run.out
+
+
+@pytest.mark.parametrize(("cluster_left", "kept"), [(True, False), (False, True)])
+def test_a_rerun_keeps_the_first_plan_time_only_once_the_cluster_is_gone(
+    box: Sandbox, cluster_left: bool, kept: bool
+) -> None:
+    """Code review 3704886 #1: with the cluster still there no final snapshot was taken yet, so a snapshot made
+    since the first plan is an operator's: the plan gets a new time, which keeps it."""
+    first = "2026-12-08T20:00:00+00:00"
+    plan = box.root / "plan.json"
+    cluster = {"type": "AWS::Neptune::DBCluster", "id": "air-graph-cluster"}
+    plan.write_text(json.dumps({"stack": "AgenticInsightsRadar", "planned_at": first, "resources": [cluster]}))
+    box.answer("cloudformation describe-stacks", stdout=json.dumps({"Stacks": [{"StackStatus": "DELETE_FAILED"}]}))
+    if cluster_left:
+        box.answer("neptune describe-db-clusters", stdout=json.dumps({"DBClusters": [{"Status": "available"}]}))
+    else:
+        box.answer("neptune describe-db-clusters", code=254, stderr="An error occurred (DBClusterNotFoundFault)")
+    assert box.run("purge.py", "plan", "AgenticInsightsRadar", str(plan)).code == 0
+    assert (json.loads(plan.read_text())["planned_at"] == first) is kept
+
+
+@pytest.mark.parametrize(
+    ("cluster_id", "status", "kept"),
+    [("air-graph-cluster", "deleting", True), ("--profile x", "available", True)],
+)
+def test_a_cluster_being_deleted_or_an_unsafe_id_keeps_the_first_plan_time(
+    box: Sandbox, cluster_id: str, status: str, kept: bool
+) -> None:
+    """Code review 1529b0d #4, #8: a cluster being deleted may already have its final snapshot; an id that is not
+    safe is never passed to the CLI."""
+    first = "2026-12-08T20:00:00+00:00"
+    plan = box.root / "plan.json"
+    cluster = {"type": "AWS::Neptune::DBCluster", "id": cluster_id}
+    plan.write_text(json.dumps({"stack": "AgenticInsightsRadar", "planned_at": first, "resources": [cluster]}))
+    box.answer("cloudformation describe-stacks", stdout=json.dumps({"Stacks": [{"StackStatus": "DELETE_FAILED"}]}))
+    box.answer("neptune describe-db-clusters", stdout=json.dumps({"DBClusters": [{"Status": status}]}))
+    run = box.run("purge.py", "plan", "AgenticInsightsRadar", str(plan))
+    assert run.code == 0
+    assert (json.loads(plan.read_text())["planned_at"] == first) is kept
+    assert not [c for c in run.calls if "--profile x" in c]
+
+
+@pytest.mark.parametrize("region", ["--endpoint-url=http://x", [1]])
+def test_an_unsafe_region_in_the_old_plan_falls_back_to_the_current_one(box: Sandbox, region: object) -> None:
+    """Code review 0158793 #4: the old plan's region went to the CLI unchecked."""
+    first = "2026-12-08T20:00:00+00:00"
+    plan = box.root / "plan.json"
+    cluster = {"type": "AWS::Neptune::DBCluster", "id": "air-graph-cluster", "region": region}
+    plan.write_text(json.dumps({"stack": "AgenticInsightsRadar", "planned_at": first, "resources": [cluster]}))
+    box.answer("cloudformation describe-stacks", stdout=json.dumps({"Stacks": [{"StackStatus": "DELETE_FAILED"}]}))
+    box.answer("neptune describe-db-clusters", stdout=json.dumps({"DBClusters": [{"Status": "available"}]}))
+    run = box.run("purge.py", "plan", "AgenticInsightsRadar", str(plan))
+    assert run.code == 0 and "Traceback" not in run.out, run.out
+    assert json.loads(plan.read_text())["planned_at"] != first  # the cluster was still checked, and is there
+    assert not [c for c in run.calls if "endpoint-url" in c]
+
+
+def test_a_cluster_that_cannot_be_read_gets_a_new_plan_time(box: Sandbox) -> None:
+    """Code review a9dac6f #6: an AccessDenied on the cluster read aborted the whole plan."""
+    first = "2026-12-08T20:00:00+00:00"
+    plan = box.root / "plan.json"
+    cluster = {"type": "AWS::Neptune::DBCluster", "id": "air-graph-cluster"}
+    plan.write_text(json.dumps({"stack": "AgenticInsightsRadar", "planned_at": first, "resources": [cluster]}))
+    box.answer("cloudformation describe-stacks", stdout=json.dumps({"Stacks": [{"StackStatus": "DELETE_FAILED"}]}))
+    box.answer("neptune describe-db-clusters", code=254, stderr="An error occurred (AccessDeniedException)")
+    run = box.run("purge.py", "plan", "AgenticInsightsRadar", str(plan))
+    assert run.code == 0 and "Traceback" not in run.out, run.out
+    assert json.loads(plan.read_text())["planned_at"] != first
+    assert "could not read the graph cluster air-graph-cluster" in run.out
+
+
+def test_purge_keeps_a_copy_of_the_final_snapshot(box: Sandbox) -> None:
+    """Code review 5648b3a #1: a copy keeps its source's cluster and time, so it was taken for the final one."""
+    cluster = "airtest-graph"
+    snaps = [
+        {
+            "DBClusterSnapshotIdentifier": "stack-final",
+            "DBClusterIdentifier": cluster,
+            "SnapshotCreateTime": "2026-12-08T20:05:00+00:00",
+        },
+        {
+            "DBClusterSnapshotIdentifier": "my-copy",
+            "DBClusterIdentifier": cluster,
+            "SnapshotCreateTime": "2026-12-08T20:05:00+00:00",
+            "SourceDBClusterSnapshotArn": "arn:aws:rds:us-east-1:111122223333:cluster-snapshot:stack-final",
+        },
+    ]
+    box.answer(
+        "describe-db-cluster-snapshots --snapshot-type manual",
+        stdout=json.dumps({"DBClusterSnapshots": snaps}),
+    )
+    path = box.root / "plan.json"
+    plan = {"stack": "AgenticInsightsRadar", "planned_at": "2026-12-08T20:00:00+00:00"}
+    path.write_text(
+        json.dumps(
+            {**plan, "resources": [{"type": "AWS::Neptune::DBCluster", "id": cluster}]}
+        )
+    )
+    run = box.run("purge.py", "apply", str(path))
+    assert run.code == 0, run.out
+    deleted = [c for c in run.calls if "delete-db-cluster-snapshot " in c]
+    assert len(deleted) == 1 and "stack-final" in deleted[0]
+    assert "kept 1 copies: my-copy" in run.out and "taken before" not in run.out  # code review 4d45f0b #4
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_stamp_sets_the_plan_time_just_before_the_delete(box: Sandbox, kept: bool) -> None:
+    """Code review 5648b3a #1: a snapshot made while the destroy waited was taken for the final one. A rerun after
+    a failed delete keeps the first time, as plan recorded, with no second read of the stack that could fail and
+    reset it (code review a7aa2f8 #3)."""
+    first = "2026-12-08T20:00:00+00:00"
+    plan = box.root / "plan.json"
+    cluster = {"type": "AWS::Neptune::DBCluster", "id": "air-graph-cluster"}
+    plan.write_text(
+        json.dumps(
+            {
+                "stack": "AgenticInsightsRadar",
+                "planned_at": first,
+                "first_kept": kept,
+                "resources": [cluster],
+            }
+        )
+    )
+    box.answer("cloudformation describe-stacks", code=255, stderr="Throttling")
+    run = box.run("purge.py", "stamp", "AgenticInsightsRadar", str(plan))
+    assert run.code == 0, run.out
+    assert (json.loads(plan.read_text())["planned_at"] == first) is kept
+    assert not [c for c in run.calls if "describe-" in c]
+
+
+def _graph_plan(box: Sandbox, *resources: dict[str, str]) -> Path:
+    path = box.root / "plan.json"
+    path.write_text(
+        json.dumps(
+            {
+                "stack": "AgenticInsightsRadar",
+                "planned_at": "2026-12-08T20:00:00+00:00",
+                "resources": list(resources),
+            }
+        )
+    )
+    return path
+
+
+def test_a_snapshot_just_after_the_plan_time_is_kept_for_a_slow_clock(
+    box: Sandbox,
+) -> None:
+    """Code review 078d908 #1: with this machine's clock behind AWS's, an operator's snapshot from just before the
+    stamp looked like the final one and was deleted."""
+    box.answer(
+        "describe-db-cluster-snapshots --snapshot-type manual",
+        stdout=json.dumps(
+            {
+                "DBClusterSnapshots": [
+                    {
+                        "DBClusterSnapshotIdentifier": "operator-just-before",
+                        "DBClusterIdentifier": "airtest-graph",
+                        "SnapshotCreateTime": "2026-12-08T20:03:00+00:00",
+                    },
+                    {
+                        "DBClusterSnapshotIdentifier": "stack-final",
+                        "DBClusterIdentifier": "airtest-graph",
+                        "SnapshotCreateTime": "2026-12-08T20:20:00+00:00",
+                    },
+                ]
+            }
+        ),
+    )
+    plan = _graph_plan(box, {"type": "AWS::Neptune::DBCluster", "id": "airtest-graph"})
+    run = box.run("purge.py", "apply", str(plan))
+    assert run.code == 0, run.out
+    deleted = [c for c in run.calls if "delete-db-cluster-snapshot " in c]
+    assert len(deleted) == 1 and "stack-final" in deleted[0]
+    assert "(or within 5 minutes after): operator-just-before" in run.out
+
+
+def test_a_key_is_kept_when_its_final_snapshot_fails_to_delete(box: Sandbox) -> None:
+    """Code review 078d908 #2: the key, listed first, was scheduled before the snapshot it encrypts failed to
+    delete, leaving the graph's only copy unrestorable."""
+    box.answer(
+        "describe-db-cluster-snapshots --snapshot-type manual",
+        stdout=json.dumps(
+            {
+                "DBClusterSnapshots": [
+                    {
+                        "DBClusterSnapshotIdentifier": "stack-final",
+                        "DBClusterIdentifier": "airtest-graph",
+                        "SnapshotCreateTime": "2026-12-08T20:20:00+00:00",
+                        "KmsKeyId": KEY_ARN,
+                    }
+                ]
+            }
+        ),
+    )
+    box.answer("delete-db-cluster-snapshot", code=255, stderr="An error occurred (Throttling)")
+    _live_key(box)
+    plan = _graph_plan(
+        box,
+        {"type": "AWS::KMS::Key", "id": KEY},
+        {"type": "AWS::Neptune::DBCluster", "id": "airtest-graph"},
+    )
+    run = box.run("purge.py", "apply", str(plan))
+    assert run.code == 1, run.out
+    assert not [c for c in run.calls if "schedule-key-deletion" in c], run.calls
+    assert "kept: graph snapshots here could not all be deleted" in run.out
+
+
+def test_a_throttled_stack_read_in_the_rerun_check_plans_with_a_new_time(
+    box: Sandbox,
+) -> None:
+    """Code review 078d908 #4: the describe-stacks error came out of plan, before anything was recorded."""
+    first = "2026-12-08T20:00:00+00:00"
+    plan = box.root / "plan.json"
+    plan.write_text(json.dumps({"stack": "AgenticInsightsRadar", "planned_at": first, "resources": []}))
+    box.answer("cloudformation describe-stacks", code=255, stderr="An error occurred (Throttling)", once=True)
+    run = box.run("purge.py", "plan", "AgenticInsightsRadar", str(plan))
+    assert run.code == 0, run.out
+    recorded = json.loads(plan.read_text())
+    assert recorded["planned_at"] != first and recorded["first_kept"] is False
+
+
+def test_the_stacks_own_final_snapshot_needs_no_clock_margin(box: Sandbox) -> None:
+    """Code review 4690d7b #1: on a rerun the cluster had no instance left, so the stack delete made its final
+    snapshot within the 5 minute margin and the purge kept it with its key. CloudFormation's name for it is
+    enough; another snapshot made as soon is still kept."""
+    box.answer(
+        "describe-db-cluster-snapshots --snapshot-type manual",
+        stdout=json.dumps(
+            {
+                "DBClusterSnapshots": [
+                    {
+                        "DBClusterSnapshotIdentifier": "agenticinsightsradar-snapshot-graphcluster1a2b3c-x9y8z7w6v5u4",  # pragma: allowlist secret (a fake snapshot id)
+                        "DBClusterIdentifier": "airtest-graph",
+                        "SnapshotCreateTime": "2026-12-08T20:01:30+00:00",
+                    },
+                    {
+                        "DBClusterSnapshotIdentifier": "operator-just-before",
+                        "DBClusterIdentifier": "airtest-graph",
+                        "SnapshotCreateTime": "2026-12-08T20:01:30+00:00",
+                    },
+                ]
+            }
+        ),
+    )
+    plan = _graph_plan(box, {"type": "AWS::Neptune::DBCluster", "id": "airtest-graph"})
+    run = box.run("purge.py", "apply", str(plan))
+    assert run.code == 0, run.out
+    deleted = [c for c in run.calls if "delete-db-cluster-snapshot " in c]
+    assert len(deleted) == 1 and "agenticinsightsradar-snapshot-graphcluster" in deleted[0]
+    assert "operator-just-before" in run.out and "operator-just-before" not in deleted[0]
+
+
+@pytest.mark.parametrize(
+    ("name", "at", "final"),
+    [
+        # Code review 6de11ef #1: a clock running ahead put the plan time after the stack's own final snapshot.
+        ("agenticinsightsradar-snapshot-graphcluster1a2b3c-abcdefghijkl", "2026-12-08T19:57:00+00:00", True),
+        # Code review 6de11ef #2: an operator's name that only begins like the stack's still needs the margin.
+        ("agenticinsightsradar-snapshot-before-destroy", "2026-12-08T20:01:00+00:00", False),
+    ],
+)
+def test_the_stacks_final_snapshot_is_known_by_its_whole_name(
+    box: Sandbox, name: str, at: str, final: bool
+) -> None:
+    box.answer(
+        "describe-db-cluster-snapshots --snapshot-type manual",
+        stdout=json.dumps(
+            {
+                "DBClusterSnapshots": [
+                    {"DBClusterSnapshotIdentifier": name, "DBClusterIdentifier": "airtest-graph", "SnapshotCreateTime": at}
+                ]
+            }
+        ),
+    )
+    plan = _graph_plan(box, {"type": "AWS::Neptune::DBCluster", "id": "airtest-graph"})
+    run = box.run("purge.py", "apply", str(plan))
+    assert run.code == 0, run.out
+    assert bool([c for c in run.calls if "delete-db-cluster-snapshot " in c]) is final

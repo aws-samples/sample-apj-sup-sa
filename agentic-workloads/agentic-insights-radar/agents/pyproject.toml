@@ -10,7 +10,7 @@ dependencies = [
     "strands-agents==1.57.0",
     # Not the agent_core_* extras: they cap bedrock-agentcore below the fixed release.
     "strands-agents-tools==0.8.9",
-    "playwright==1.63.0",
+    "playwright==1.65.2",
     "nest-asyncio==1.6.0",
     "boto3==1.43.102",
     "httpx==0.28.1",

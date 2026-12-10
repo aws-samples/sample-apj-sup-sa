@@ -34,7 +34,8 @@ BACKUP_POLICIES = (
 
 
 class Backups(Construct):
-    def __init__(self, scope: Construct, cid: str, data: Data) -> None:
+    def __init__(self, scope: Construct, cid: str, data: Data, graph_arn: str) -> None:
+        """``graph_arn`` is the Neptune cluster: AWS Backup takes cluster snapshots of it."""
         super().__init__(scope, cid)
         vault = backup.BackupVault(
             self,
@@ -57,7 +58,7 @@ class Backups(Construct):
         plan.add_selection(
             "Data",
             resources=[
-                backup.BackupResource.from_arn(data.graph_table.table_arn),
+                backup.BackupResource.from_arn(graph_arn),
                 backup.BackupResource.from_arn(data.ops_table.table_arn),
                 backup.BackupResource.from_arn(data.assets.bucket_arn),
             ],
