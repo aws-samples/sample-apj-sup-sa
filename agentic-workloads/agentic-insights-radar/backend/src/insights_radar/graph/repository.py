@@ -1047,7 +1047,7 @@ class GraphRepository:
         kept: list[str] = []
         for node_id in report["descriptions_rewritten"]:
             # Gone since the plan: nothing to rewrite; edited meanwhile: read again once (code review 5648b3a #2).
-            for attempt in (1, 2):
+            for attempt in (1, 2):  # pragma: no branch - the second attempt always breaks
                 try:
                     node = self.get(node_id)
                 except NotFoundError:
@@ -1106,7 +1106,7 @@ class GraphRepository:
         # merge again finishes it with nothing lost (code review 025579c #2).
         report["into_not_filled"] = None
         not_filled: str | None = None
-        for attempt in (1, 2):
+        for attempt in (1, 2):  # pragma: no branch - the second attempt breaks or raises
             try:
                 self._merge_into(
                     into_now, replace(dup, aliases=tuple(report["aliases_added"]), description=text), actor

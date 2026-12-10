@@ -13,7 +13,7 @@ import pytest
 from insights_radar.core.clock import FixedClock
 from insights_radar.core.dynamo import decode_cursor, encode_cursor
 from insights_radar.core.errors import ConflictError, NotFoundError, ServiceUnavailableError, ValidationError
-from insights_radar.graph.model import Node, node_type_of
+from insights_radar.graph.model import Edge, Node, node_type_of
 from insights_radar.graph.registry import EDGE_RULES, EdgeType, NodeType, Registry
 from insights_radar.graph.repository import GraphRepository
 from tests.graph_faults import Faulty, drop_node, hold, put_key, set_flags
@@ -442,6 +442,29 @@ def test_create_once_makes_a_new_node_when_the_old_one_is_flagged_for_deletion(c
     again, created = repo.create_once(draft, "module:scout", "key-one")
     assert created and again.id != first.id
     assert repo.create_once(draft, "module:scout", "key-one") == (repo.get(again.id), False)
+
+
+def test_neighborhood_drops_edges_and_nodes_outside_the_filters_even_if_the_read_returns_them(
+    cypher: Any, clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = GraphRepository(cypher, clock)
+    hub, _ = repo.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Filter Hub"), "u")
+    unfiltered = [
+        Edge(hub.id, EdgeType.RELATED_TO, "organization/a"),  # an edge type not asked for
+        Edge(hub.id, EdgeType.COMPETES_WITH, "topic/b"),  # a node type not asked for
+    ]
+    monkeypatch.setattr(repo, "_edges_many", lambda frontier, *a, **k: {hub.id: unfiltered})
+    view = repo.neighborhood(hub.id, edge_types=[EdgeType.COMPETES_WITH], node_types=[NodeType.ORGANIZATION])
+    assert view.edges == [] and [n.id for n in view.nodes] == [hub.id]
+
+
+def test_create_once_without_retry_refuses_a_node_flagged_for_deletion(cypher: Any, clock: FixedClock) -> None:
+    repo = GraphRepository(cypher, clock)
+    draft = Node(id="", type=NodeType.FACT, title="G", evidence_url="https://a.example.com/y", module="scout")
+    first, _ = repo.create_once(draft, "module:scout", "key-two")
+    repo.mark_deleting(first.id)
+    with pytest.raises(ConflictError, match="created concurrently"):
+        repo.create_once(draft, "module:scout", "key-two", retry=False)
 
 
 def test_an_upsert_refuses_an_entity_being_deleted_and_follows_one_being_merged(cypher: Any, clock: FixedClock) -> None:

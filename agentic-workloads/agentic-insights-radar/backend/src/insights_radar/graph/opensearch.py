@@ -65,7 +65,7 @@ class OpenSearchIndex:
         attempts: int = ATTEMPTS,
     ) -> None:
         self._sleep = sleep
-        self._attempts = attempts
+        self._attempts = max(1, attempts)  # at least one: the loop below sends before it reads a response
         parsed = urlparse(endpoint if "://" in endpoint else f"https://{endpoint}")
         self._host = parsed.netloc
         self._index = index
@@ -91,7 +91,7 @@ class OpenSearchIndex:
         credentials = self._session.get_credentials()
         if credentials is None:
             raise SearchIndexError("no AWS credentials to sign the search request")
-        for attempt in range(1, self._attempts + 1):
+        for attempt in range(1, self._attempts + 1):  # pragma: no branch - the last attempt returns, raises or breaks
             # Signed afresh each attempt (the signature carries its time).
             request = AWSRequest(method=method, url=f"https://{self._host}{path}", data=data, headers=dict(headers))
             # Serverless requires the payload hash header on every request.
