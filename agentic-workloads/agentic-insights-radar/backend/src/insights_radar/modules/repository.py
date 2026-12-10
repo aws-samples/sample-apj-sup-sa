@@ -24,12 +24,20 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 from insights_radar.core.clock import Clock, SystemClock, iso, parse_iso
-from insights_radar.core.dynamo import PageHook, Query
+from insights_radar.core.dynamo import (
+    INDEX_KEYS,
+    TABLE_KEYS,
+    PageHook,
+    Query,
+    _from_ddb,
+    _to_ddb,
+    decode_cursor,
+    encode_cursor,
+)
 from insights_radar.core.errors import ConflictError, NotFoundError, ValidationError
 from insights_radar.core.ids import IdGenerator
 from insights_radar.core.tokens import BudgetSnapshot, TokenUsage, TokenWeights
 from insights_radar.graph.registry import NodeType
-from insights_radar.graph.repository import INDEX_KEYS, TABLE_KEYS, _from_ddb, _to_ddb, decode_cursor, encode_cursor
 from insights_radar.modules.attributes import AttributeSchema, parse_schema
 from insights_radar.modules.model import (
     GATED_GRANTS,

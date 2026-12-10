@@ -82,7 +82,9 @@ class Request:
         path = str(event.get("rawPath") or http.get("path") or "/")
         # The prefix alone proves nothing: only a route behind the IAM authorizer reports an IAM caller,
         # and app.py still checks that caller is the stack's MCP role before anything runs.
-        via_iam = path.startswith(IAM_PREFIX + "/")
+        # Only the /api routes: /iam/agent/... would reach the agent branches, which run before the MCP-role check
+        # (code review 8265409 #4).
+        via_iam = path.startswith(IAM_PREFIX + "/api/")
         if via_iam:
             path = path.removeprefix(IAM_PREFIX)
             claims = {}

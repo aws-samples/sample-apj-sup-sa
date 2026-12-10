@@ -43,6 +43,65 @@ describe('Administration > Entities', () => {
     expect(calls.filter((c) => c.method === 'POST').map((c) => (c.body as { apply: boolean }).apply)).toEqual([false, true]);
   });
 
+  it('keeps the text a merge could not copy on the page until dismissed (code review 025579c #3)', async () => {
+    const { api } = fakeApi({
+      'GET /api/graph/hygiene': () => ({ scanned: 2, orphans: [], orphan_count: 0, duplicates: [[keep, dup]], duplicate_count: 1 }),
+      'POST /api/graph/nodes/organization/2/merge': (body: unknown) => ({
+        ...plan,
+        applied: (body as { apply: boolean }).apply,
+        ...((body as { apply: boolean }).apply
+          ? {
+              into_not_filled: 'title is required',
+              into_not_filled_text: { summary: 'Old summary', description: '<p>Old text</p>', attributes: { hq: 'Oslo' } },
+              aliases_added: [],
+              aliases_dropped: ['ACME Motor Co', 'AMC'],
+            }
+          : {}),
+      }),
+    });
+    render(wrap(<EntityHygienePanel />, { api }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Merge ACME Motor Co into Acme Motors' }));
+    await screen.findByText(/would link the kept entity to itself/);
+    fireEvent.click(screen.getByRole('button', { name: 'Merge' }));
+    expect(await screen.findByText('Text from ACME Motor Co that was not copied onto Acme Motors')).toBeInTheDocument();
+    expect(screen.getByLabelText('Summary of ACME Motor Co')).toHaveValue('Old summary');
+    expect(screen.getByLabelText('Description of ACME Motor Co')).toHaveValue('<p>Old text</p>');
+    expect(screen.getByLabelText('Attributes of ACME Motor Co')).toHaveValue(JSON.stringify({ hq: 'Oslo' }, null, 2));
+    expect(screen.getByLabelText('Names of ACME Motor Co')).toHaveValue('ACME Motor Co\nAMC'); // code review 97d55b4 #5
+    fireEvent.click(createWrapper(document.body).findAlert()!.findDismissButton()!.getElement());
+    await waitFor(() => expect(screen.queryByLabelText('Summary of ACME Motor Co')).not.toBeInTheDocument());
+  });
+
+  it("keeps the text of a merge finished from the dialog, named by that merge's own pair (code review 97d55b4 #1, #2, #4)", async () => {
+    const lostText = (summary: string) => ({
+      into_not_filled: 'title is required',
+      into_not_filled_text: { summary, description: '', attributes: {} },
+    });
+    let finished = false;
+    const { api } = fakeApi({
+      'GET /api/graph/hygiene': { scanned: 2, orphans: [], orphan_count: 0, duplicates: [[keep, dup]], duplicate_count: 1 },
+      'POST /api/graph/nodes/organization/2/merge': (body: unknown) => {
+        if (!finished) throw { status: 409, code: 'conflict', message: 'a merge into this entity stopped part way; run it again to finish it', details: { from: ['organization/9'] } };
+        return (body as { apply: boolean }).apply ? { ...plan, applied: true, ...lostText('Own') } : plan;
+      },
+      'POST /api/graph/nodes/organization/9/merge': () => {
+        finished = true;
+        return { ...plan, duplicate: 'organization/9', into: dup.id, applied: true, ...lostText('Other') };
+      },
+    });
+    render(wrap(<EntityHygienePanel />, { api }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Merge ACME/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Finish merging organization/9 into organization/2' }));
+    // The merge finished from here went into this dialog's duplicate: named by that pair, not the dialog's.
+    expect(await screen.findByText('Text from organization/9 that was not copied onto ACME Motor Co')).toBeInTheDocument();
+    expect(screen.getByLabelText('Summary of organization/9')).toHaveValue('Other');
+    // The dialog's own merge then: kept next to the first rather than in its place.
+    fireEvent.click(await screen.findByRole('button', { name: 'Merge' }));
+    expect(await screen.findByText('Text from ACME Motor Co that was not copied onto Acme Motors')).toBeInTheDocument();
+    expect(screen.getByLabelText('Summary of organization/9')).toHaveValue('Other');
+    expect(screen.getByLabelText('Summary of ACME Motor Co')).toHaveValue('Own');
+  });
+
   it('says when the dry run or the merge fails, and closes on Cancel', async () => {
     const { api } = fakeApi({
       'GET /api/graph/hygiene': { scanned: 2, orphans: [], orphan_count: 0, duplicates: [[keep, dup]], duplicate_count: 1 },
@@ -83,7 +142,7 @@ describe('Administration > Entities', () => {
     render(wrap(<EntityHygienePanel />, { api }));
     fireEvent.click(await screen.findByRole('button', { name: /^Merge ACME/ }));
     fireEvent.click(await screen.findByRole('button', { name: 'Finish merging organization/9 into organization/2' }));
-    expect(await screen.findByText('The merge of organization/9 into organization/2 was finished.')).toBeInTheDocument();
+    expect(await screen.findByText('The merge of organization/9 into organization/2 was finished. 1 link moved; 1 link dropped.')).toBeInTheDocument();
     expect(
       await screen.findByText('partners_with: to organization/6 instead of organization/5; supplies: to organization/8 instead of organization/7'),
     ).toBeInTheDocument();
@@ -107,13 +166,27 @@ describe('Administration > Entities', () => {
     render(wrap(<EntityHygienePanel />, { api }));
     fireEvent.click(await screen.findByRole('button', { name: /^Merge ACME/ }));
     fireEvent.click(await screen.findByRole('button', { name: 'Finish merging organization/2 into organization/6' }));
-    expect(await screen.findByText('The merge of organization/2 into organization/6 was finished.')).toBeInTheDocument();
+    expect(await screen.findByText('The merge of organization/2 into organization/6 was finished. 1 link moved; 1 link dropped.')).toBeInTheDocument();
     await waitFor(() => expect(createWrapper(document.body).findModal()).toBeNull());
     expect(await screen.findByText('No likely duplicates.')).toBeInTheDocument();
   });
 
   it('says what an applied merge did', () => {
     const via = (to: string) => ({ from: 'a', type: 't', to, via: 'organization/6' });
+    expect(mergeOutcome({ ...plan, dropped: [], resumed: true })).toBe(
+      '1 link moved. This finished a merge that had stopped part way.',
+    );
+    expect(mergeOutcome({ ...plan, dropped: [], into_not_filled: 'title is required' })).toBe(
+      "1 link moved; the duplicate's text and names were not copied onto the kept entity (title is required).",
+    );
+    expect(
+      mergeOutcome({ ...plan, dropped: [], into_not_filled: 'x', into_not_filled_text: { summary: 'Old', description: '<p>d</p>' } }),
+    ).toBe(
+      "1 link moved; the duplicate's text and names were not copied onto the kept entity (x); its text is shown on this page to add by hand.",
+    );
+    expect(mergeOutcome({ ...plan, dropped: [], descriptions_kept: ['trend/9'] })).toBe(
+      '1 link moved; 1 description kept the old link, which now goes nowhere: trend/9.',
+    );
     expect(mergeOutcome({ ...plan, moved: 2, dropped: [], redirected: [via('x'), via('y')] })).toBe(
       "2 links moved; 2 links taken on to organization/6, where a linked entity's earlier merge went.",
     );

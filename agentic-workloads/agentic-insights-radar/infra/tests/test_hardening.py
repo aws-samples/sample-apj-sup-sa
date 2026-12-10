@@ -232,9 +232,12 @@ def test_reserved_concurrency_is_opt_in(default: Synth, bundles: None) -> None:
 
     assert reserved(default) == {}
     found = reserved(synth(reservedConcurrency="true"))
-    # 2 each for the run bookkeeping, 1 each for the sweep and the source watcher, and 10 each for the two agent gates: those
-    # reach neither WAF nor the API throttle, so nothing else bounds them (P2-086).
-    assert sorted(found.values()) == [1, 1, 2, 2, 10, 10]
+    # 2 each for the run bookkeeping and the search indexer (its lease serialises runs, so a reindex by hand
+    # gets "busy", not a throttle: code review d8b02af #2), 1 each for the sweep and the source watcher, and 10
+    # each for the two agent gates: those reach neither WAF nor the API throttle, so nothing else bounds them
+    # (P2-086).
+    assert sorted(found.values()) == [1, 1, 2, 2, 2, 10, 10]
+    assert next(v for k, v in found.items() if k.startswith("BackendIndexer")) == 2
     assert all(
         k.startswith(
             (
@@ -242,6 +245,7 @@ def test_reserved_concurrency_is_opt_in(default: Synth, bundles: None) -> None:
                 "BackendFinalize",
                 "BackendSweep",
                 "BackendWatch",
+                "BackendIndexer",
                 "BackendAgentTools",
                 "BackendChatUsage",
             )
@@ -318,6 +322,14 @@ def unpublished_alarm_metrics(s: Synth) -> list[str]:
         for f in s.props("AWS::Logs::MetricFilter")
         for t in f["MetricTransformations"]
     }
+    # The indexer publishes its backlog itself, as an embedded metric, to the namespace in its environment
+    # (backend insights_radar.api.workers._emit_backlog).
+    filters |= {
+        (env["AIR_METRICS_NAMESPACE"], "OutboxAgeSeconds")
+        for f in s.props("AWS::Lambda::Function")
+        if "AIR_METRICS_NAMESPACE"
+        in (env := (f.get("Environment") or {}).get("Variables", {}))
+    }
     bad: list[str] = []
     for alarm in _alarms(s).values():
         for ns, name, dims, exact in _alarm_metrics(alarm):
@@ -369,16 +381,31 @@ def test_timeouts_are_counted_from_the_workflow_log(default: Synth) -> None:
     )
 
 
-def test_the_platform_alarms_cover_stream_lag_api_errors_runtimes_and_sessions(
+def test_the_platform_alarms_cover_index_lag_api_errors_runtimes_and_sessions(
     default: Synth,
 ) -> None:
     alarms = _alarms(default)
     lag = next(
         a
         for d, a in alarms.items()
-        if d.startswith("The indexer is over an hour behind")
+        if d.startswith("The search index is 15 minutes or more behind")
     )
-    assert (lag["MetricName"], lag["Threshold"]) == ("IteratorAge", 3_600_000)
+    assert (lag["MetricName"], lag["Threshold"]) == ("OutboxAgeSeconds", 900)
+    assert lag["Namespace"] == "AgenticInsightsRadar/air"
+    failures = next(
+        a
+        for d, a in alarms.items()
+        if d.startswith("A graph node could not be indexed")
+    )
+    assert (failures["MetricName"], failures["Threshold"]) == ("IndexFailures", 1)
+    # Code review 91ec5f0 #2: the retry's own failure line counts too, so the alarm stays raised while a
+    # recorded node keeps failing.
+    (pattern,) = [
+        f["FilterPattern"]
+        for f in default.props("AWS::Logs::MetricFilter")
+        if f["MetricTransformations"][0]["MetricName"] == "IndexFailures"
+    ]
+    assert "index failure for" in pattern and "reindex failed for" in pattern
     api = alarms["The HTTP API returned server errors"]
     assert (api["Namespace"], api["MetricName"]) == ("AWS/ApiGateway", "5xx")
     # P2-025: per runtime, so other agents neither trip nor hide this deployment's load; and the
@@ -394,7 +421,7 @@ def test_the_platform_alarms_cover_stream_lag_api_errors_runtimes_and_sessions(
         len(runtime) == 10
     )  # errors, throttles, user errors, auth failures, sessions per runtime
     assert (
-        len(alarms) == 46
+        len(alarms) == 47
     )  # 9 functions x 2, 8 workflow, queue and rate ceiling, 2 API, 4 function URL, 10 runtime,
     # 1 account sessions, 1 web-search gateway, 2 edge
     assert len(default.resources("AWS::CloudWatch::Dashboard")) == 1
@@ -670,7 +697,8 @@ def test_backup_plan_is_opt_in_and_covers_tables_and_documents(
     (selection,) = s.props("AWS::Backup::BackupSelection")
     resources = json.dumps(selection["BackupSelection"]["Resources"])
     assert (
-        resources.count("DataGraphTable") == 1
+        resources.count(":cluster:") == 1
+        and "GraphCluster" in resources
         and "DataOpsTable" in resources
         and "DataAssets" in resources
     )
@@ -818,6 +846,7 @@ def test_the_stack_records_its_options_for_updates(disposable: Synth) -> None:
             "monthlyBudgetUsd": "0",
             "reservedConcurrency": "false",
             "backupPlan": "false",
+            "legacyGraphTable": "false",  # set by deploy.sh from the stack's resources (a 1.0 upgrade)
             "suppressInvitation": "false",
             # P2-017: recorded, never kept. deploy.sh asks for it on every deploy and reads this value
             # only to say that it is turning SRP sign-in off again.
@@ -1513,9 +1542,9 @@ def test_p2074_the_key_statements_name_this_deployments_resources(
         if k.startswith("DataDataKey")
     ]
     by_sid = {s.get("Sid"): s for s in key["KeyPolicy"]["Statement"]}
-    vectors = json.dumps(by_sid["AllowS3VectorsIndexing"]["Condition"])
-    assert ":bucket/air-vectors-" in vectors  # the account and Region are Refs
-    assert ":bucket/*" not in vectors
+    assert (
+        "AllowS3VectorsIndexing" not in by_sid
+    )  # the vectors live in OpenSearch Serverless now
     budget = json.dumps(by_sid["AllowBudgetNotifications"]["Condition"])
     assert 'budget/air-insights-radar-us-east-1"' in budget.replace("\\", "")
     assert (
@@ -1669,7 +1698,7 @@ def test_p2083_and_p2084_the_e2e_clients_refresh_their_tokens() -> None:
 def test_cr2_02_the_seed_can_migrate_the_graph_within_its_timeout(
     default: Synth,
 ) -> None:
-    """The seed re-keys stored nodes and entity names once per release, so it needs the graph table
+    """The seed re-keys stored nodes and entity names once per release, so it needs to write the graph
     and more than the 30 seconds that seeding modules alone took."""
     (seed,) = [
         p
@@ -1677,15 +1706,12 @@ def test_cr2_02_the_seed_can_migrate_the_graph_within_its_timeout(
         if p.get("Handler") == "insights_radar.api.workers.seed"
     ]
     assert seed["Timeout"] == 900  # P3-013: Lambda's maximum
-    graph = next(
-        k for k in default.resources("AWS::DynamoDB::GlobalTable") if "Graph" in k
-    )
     granted = [
         st
         for st in _statements(default, "BackendSeed")
-        if graph in json.dumps(st.get("Resource"))
+        if "neptune-db:" in json.dumps(st.get("Resource"))
     ]
-    assert granted and "dynamodb:UpdateItem" in _actions(granted)
+    assert granted and "neptune-db:WriteDataViaQuery" in _actions(granted)
 
 
 def test_sr2_11_the_workspace_ceiling_is_a_deploy_option_and_is_alarmed() -> None:
@@ -1743,7 +1769,7 @@ def test_p3_031_the_web_search_gateway_has_an_error_alarm(default: Synth) -> Non
     assert alarm["Threshold"] == monitoring.GATEWAY_ERRORS
     without = synth(webSearch="false")
     assert not [d for d in _alarms(without) if "web-search gateway" in d]
-    assert len(without.props("AWS::CloudWatch::Alarm")) == 45
+    assert len(without.props("AWS::CloudWatch::Alarm")) == 46
 
 
 def test_p3_030_the_cloudfront_5xx_rate_needs_a_request_floor(default: Synth) -> None:
@@ -1885,9 +1911,10 @@ def test_finalize_and_the_sweep_may_delete_graph_nodes(default: Synth) -> None:
     table both failed with AccessDenied in a deployed stack, and only a log line said so."""
     for role in ("BackendFinalize", "BackendSweep"):
         allowed = [st for st in _statements(default, role) if st["Effect"] == "Allow"]
-        graph = [st for st in allowed if "DataGraphTable" in json.dumps(st["Resource"])]
+        graph = [st for st in allowed if "neptune-db:" in json.dumps(st["Resource"])]
         assert {
-            "dynamodb:DeleteItem",
-            "dynamodb:PutItem",
-            "dynamodb:GetItem",
+            "neptune-db:connect",
+            "neptune-db:ReadDataViaQuery",
+            "neptune-db:WriteDataViaQuery",
+            "neptune-db:DeleteDataViaQuery",
         } <= _actions(graph), role

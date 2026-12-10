@@ -28,12 +28,12 @@ from typing import Any
 from boto3.dynamodb.conditions import Key
 
 from insights_radar.core.clock import Clock, SystemClock, iso
-from insights_radar.core.dynamo import PageHook, Query
+from insights_radar.core.dynamo import INDEX_KEYS, PageHook, Query, decode_cursor, encode_cursor
 from insights_radar.core.errors import NotFoundError, ValidationError
 from insights_radar.core.names import NameNormalizer
 from insights_radar.graph.model import INSIGHT_KIND_RE, Node
 from insights_radar.graph.registry import Category, EdgeType, NodeType
-from insights_radar.graph.repository import INDEX_KEYS, GraphRepository, decode_cursor, encode_cursor
+from insights_radar.graph.repository import GraphRepository
 from insights_radar.graph.search import HybridSearch
 from insights_radar.identity.principal import Principal
 from insights_radar.modules.attributes import AttributeField, AttributeSchema, FieldType

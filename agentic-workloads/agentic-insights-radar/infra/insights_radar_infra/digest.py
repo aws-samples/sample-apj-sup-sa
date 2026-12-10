@@ -202,9 +202,10 @@ class Digest(Construct):
             timeout=SEND_TIMEOUT_SECONDS,
             env=self.env,
             reserved=SEND_CONCURRENCY,
+            vpc=True,  # reads the digest's records from the graph
         )
         backend.only_partitions(send, SUBSCRIPTIONS, read_only=SENDER_READS)
-        data.graph_table.grant_read_data(send)  # the digest's records
+        backend.grant_graph(send, write=False)  # the digest's records
         send.add_to_role_policy(
             iam.PolicyStatement(
                 actions=SENDER_USER_READS, resources=[backend.user_pool_arn]

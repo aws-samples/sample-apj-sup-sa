@@ -13,6 +13,7 @@ from insights_radar.api import workers
 from insights_radar.core.clock import FixedClock
 from insights_radar.modules.repository import RunStatus
 from insights_radar.product.model import ProductProfile
+from tests.graph_faults import Faulty, put_key
 from tests.integration.harness import TestContext
 
 
@@ -33,6 +34,20 @@ class FakeStepFunctions:
         self.failures.append(kw)
 
 
+# The query that drops an entity's name key only while it still names that entity.
+_KEY_DELETE = "MATCH (k:V:NameKey {`~id`: $k}) WHERE k.node_id = $id DELETE k"
+
+
+def _key_owner(cypher: Any, node_type: Any, name: str) -> str | None:
+    from insights_radar.core.names import NameNormalizer
+
+    rows = cypher.run(
+        "MATCH (k:V:NameKey {`~id`: $k}) RETURN k.node_id AS id",
+        {"k": f"K#{node_type.value}#{NameNormalizer.key(name)}"},
+    )
+    return str(rows[0]["id"]) if rows else None
+
+
 class WorkerContext(TestContext):
     __test__ = False
 
@@ -49,8 +64,8 @@ class WorkerContext(TestContext):
 
 
 @pytest.fixture
-def ctx(graph_table: Any, ops_table: Any, clock: FixedClock) -> WorkerContext:
-    return WorkerContext(graph_table, ops_table, clock)
+def ctx(cypher: Any, ops_table: Any, clock: FixedClock) -> WorkerContext:
+    return WorkerContext(cypher, ops_table, clock)
 
 
 def _enable(ctx: WorkerContext, slug: str, interval: int = 60) -> None:
@@ -467,7 +482,7 @@ def test_an_entity_linked_between_the_check_and_the_delete_is_kept(ctx: WorkerCo
     assert ctx.graph.find_entity(entity.type, entity.title) is not None  # its name key stays too
 
 
-def test_delete_if_unlinked_is_one_conditional_transaction(ctx: WorkerContext, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_delete_if_unlinked_is_one_conditional_query(ctx: WorkerContext, cypher: Any) -> None:
     from botocore.exceptions import ClientError
 
     from insights_radar.core.errors import ValidationError
@@ -485,13 +500,12 @@ def test_delete_if_unlinked_is_one_conditional_transaction(ctx: WorkerContext, m
     with pytest.raises(ValidationError):
         graph.delete_if_unlinked(fact)
     other = _entity(ctx, "Other error")
-
-    def boom(**_: Any) -> None:
-        raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "TransactWriteItems")
-
-    monkeypatch.setattr(graph._client, "transact_write_items", boom)
+    denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "ExecuteOpenCypherQuery")
+    graph._cypher = Faulty(cypher, "DETACH DELETE n", error=denied)
     with pytest.raises(ClientError):
         graph.delete_if_unlinked(other)
+    graph._cypher = cypher
+    assert graph.get(other.id).id == other.id
 
 
 def test_a_retried_finalize_still_removes_the_runs_orphans(ctx: WorkerContext) -> None:
@@ -506,31 +520,32 @@ def test_a_retried_finalize_still_removes_the_runs_orphans(ctx: WorkerContext) -
     assert ctx.graph.get_many([orphan.id]) == {}
 
 
-def test_an_entity_whose_name_now_resolves_elsewhere_is_deleted_and_the_key_kept(ctx: WorkerContext) -> None:
+def test_an_entity_whose_name_now_resolves_elsewhere_is_deleted_and_the_key_kept(
+    ctx: WorkerContext, cypher: Any
+) -> None:
     from insights_radar.graph.registry import NodeType
 
     first = _entity(ctx, "Renamed away")
     other = _entity(ctx, "Kept entity")
-    key = {"pk": f"K#{NodeType.ORGANIZATION.value}#{first.name_key}", "sk": "KEY"}
-    ctx.graph._table.put_item(Item={**key, "node_id": other.id, "kind": "key"})  # as after a merge
+    put_key(cypher, NodeType.ORGANIZATION, "Renamed away", other.id)  # as after a merge
     assert ctx.graph.delete_if_unlinked(first) is True
     assert ctx.graph.get_many([first.id]) == {}
-    assert ctx.graph._table.get_item(Key=key)["Item"]["node_id"] == other.id
+    assert _key_owner(cypher, NodeType.ORGANIZATION, "Renamed away") == other.id
 
 
-def test_a_plain_delete_keeps_a_name_key_that_resolves_elsewhere(ctx: WorkerContext) -> None:
+def test_a_plain_delete_keeps_a_name_key_that_resolves_elsewhere(ctx: WorkerContext, cypher: Any) -> None:
     # Code review r54: GraphRepository.delete removed the key whatever entity it pointed to.
     from insights_radar.graph.registry import NodeType
 
     first = _entity(ctx, "Merged away")
     kept = _entity(ctx, "The kept one")
-    key = {"pk": f"K#{NodeType.ORGANIZATION.value}#{first.name_key}", "sk": "KEY"}
-    ctx.graph._table.put_item(Item={**key, "node_id": kept.id, "kind": "key"})
+    put_key(cypher, NodeType.ORGANIZATION, "Merged away", kept.id)
     ctx.graph.delete(first.id)
-    assert ctx.graph._table.get_item(Key=key)["Item"]["node_id"] == kept.id
+    assert _key_owner(cypher, NodeType.ORGANIZATION, "Merged away") == kept.id
     own = _entity(ctx, "Own key")
     ctx.graph.delete(own.id)
     assert ctx.graph.find_entity(NodeType.ORGANIZATION, "Own key") is None
+    assert _key_owner(cypher, NodeType.ORGANIZATION, "Own key") is None
 
 
 def test_a_retry_that_reports_success_keeps_the_entities(ctx: WorkerContext) -> None:
@@ -544,25 +559,17 @@ def test_a_retry_that_reports_success_keeps_the_entities(ctx: WorkerContext) -> 
     assert ctx.graph.get(made.id).id == made.id
 
 
-def test_a_plain_delete_surfaces_other_key_errors(ctx: WorkerContext, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_plain_delete_surfaces_other_key_errors(ctx: WorkerContext, cypher: Any) -> None:
     from botocore.exceptions import ClientError
 
     entity = _entity(ctx, "Key error")
-    real = ctx.graph._table.delete_item
-
-    def boom(**kw: Any) -> Any:
-        if kw.get("ConditionExpression"):
-            raise ClientError(
-                {"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "x"}}, "DeleteItem"
-            )
-        return real(**kw)
-
-    monkeypatch.setattr(ctx.graph._table, "delete_item", boom)
+    busy = ClientError({"Error": {"Code": "ThrottlingException", "Message": "x"}}, "ExecuteOpenCypherQuery")
+    ctx.graph._cypher = Faulty(cypher, _KEY_DELETE, error=busy)
     with pytest.raises(ClientError):
         ctx.graph.delete(entity.id)
 
 
-def test_a_name_key_left_by_a_failed_delete_is_taken_back(ctx: WorkerContext, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_name_key_left_by_a_failed_delete_is_taken_back(ctx: WorkerContext, cypher: Any) -> None:
     # Code review r56: a key whose node is gone made the name impossible to create again.
     from botocore.exceptions import ClientError
 
@@ -570,45 +577,45 @@ def test_a_name_key_left_by_a_failed_delete_is_taken_back(ctx: WorkerContext, mo
     from insights_radar.graph.registry import NodeType
 
     entity = _entity(ctx, "Half deleted")
-    real = ctx.graph._table.delete_item
-
-    def boom(**kw: Any) -> Any:
-        if kw.get("ConditionExpression"):
-            raise ClientError({"Error": {"Code": "InternalServerError", "Message": "x"}}, "DeleteItem")
-        return real(**kw)
-
-    monkeypatch.setattr(ctx.graph._table, "delete_item", boom)
+    broken = ClientError({"Error": {"Code": "InternalFailureException", "Message": "x"}}, "ExecuteOpenCypherQuery")
+    ctx.graph._cypher = Faulty(cypher, _KEY_DELETE, error=broken)
     with pytest.raises(ClientError):
         ctx.graph.delete(entity.id)
-    monkeypatch.setattr(ctx.graph._table, "delete_item", real)
+    ctx.graph._cypher = cypher
     assert ctx.graph.get_many([entity.id]) == {}  # the node went, its key stayed
+    assert _key_owner(cypher, NodeType.ORGANIZATION, "Half deleted") == entity.id
     again, created = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Half deleted"), "u")
     assert created and again.id != entity.id
-    assert ctx.graph.find_entity(NodeType.ORGANIZATION, "Half deleted").id == again.id  # type: ignore[union-attr]
+    assert ctx.graph.find_entity(NodeType.ORGANIZATION, "Half deleted").id == again.id
 
 
-def test_drop_stale_key_cases(ctx: WorkerContext, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_drop_stale_key_cases(ctx: WorkerContext, cypher: Any) -> None:
     from botocore.exceptions import ClientError
+
+    from insights_radar.graph.registry import NodeType
 
     graph = ctx.graph
     live = _entity(ctx, "Live")
     key = f"K#organization#{live.name_key}"
     assert graph._drop_stale_key(key) is False  # its node exists: someone is creating it
     assert graph._drop_stale_key("K#organization#nothing-here") is True  # no key at all
-    graph._table.put_item(
-        Item={"pk": "K#organization#ghost", "sk": "KEY", "node_id": "organization/gone", "kind": "key"}
-    )
+    put_key(cypher, NodeType.ORGANIZATION, "ghost", "organization/gone")
 
-    def repointed(**_: Any) -> Any:
-        raise ClientError({"Error": {"Code": "ConditionalCheckFailedException", "Message": "x"}}, "DeleteItem")
+    class _Repointed:
+        """Another writer points the key at a new node between the read and the conditional delete."""
 
-    monkeypatch.setattr(graph._table, "delete_item", repointed)
+        def run(self, query: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            if query.startswith("MATCH (k:V:NameKey {`~id`: $k}) WHERE k.node_id = $id DELETE k"):
+                put_key(cypher, NodeType.ORGANIZATION, "ghost", live.id)
+            result: list[dict[str, Any]] = cypher.run(query, params)
+            return result
+
+    graph._cypher = _Repointed()
     assert graph._drop_stale_key("K#organization#ghost") is False
-
-    def broken(**_: Any) -> Any:
-        raise ClientError({"Error": {"Code": "InternalServerError", "Message": "x"}}, "DeleteItem")
-
-    monkeypatch.setattr(graph._table, "delete_item", broken)
+    assert _key_owner(cypher, NodeType.ORGANIZATION, "ghost") == live.id
+    put_key(cypher, NodeType.ORGANIZATION, "ghost", "organization/gone")
+    broken = ClientError({"Error": {"Code": "InternalFailureException", "Message": "x"}}, "ExecuteOpenCypherQuery")
+    graph._cypher = Faulty(cypher, "WHERE k.node_id = $id DELETE k", error=broken)
     with pytest.raises(ClientError):
         graph._drop_stale_key("K#organization#ghost")
 

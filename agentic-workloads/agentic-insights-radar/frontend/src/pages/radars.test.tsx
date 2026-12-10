@@ -21,8 +21,10 @@ const area = (label: string) =>
 const field = (label: string) =>
   createWrapper(document.body).findAllInputs().find((t) => t.findNativeInput().getElement().getAttribute('aria-label') === label);
 /** A legend row by its number and title (its accessible name goes on with the ring and marker). */
-const legendRow = (name: string) => within(screen.getByRole('region', { name: 'Legend entries' })).getByRole('button', { name: new RegExp(`^${name.replace('.', '\\.')}(,|$)`) });
-const queryLegendRow = (name: string) => within(screen.getByRole('region', { name: 'Legend entries' })).queryByRole('button', { name: new RegExp(`^${name.replace('.', '\\.')}(,|$)`) });
+/** The row's accessible name is its number and title, then a comma and the rest, or nothing more. */
+const named = (name: string) => (accessible: string) => accessible === name || accessible.startsWith(`${name},`);
+const legendRow = (name: string) => within(screen.getByRole('region', { name: 'Legend entries' })).getByRole('button', { name: named(name) });
+const queryLegendRow = (name: string) => within(screen.getByRole('region', { name: 'Legend entries' })).queryByRole('button', { name: named(name) });
 const routes = <Routes><Route path="/radars/:slug" element={<RadarPage />} /><Route path="/radars" element={<div>list</div>} /><Route path="/graph" element={<div>graph page</div>} /></Routes>;
 
 afterEach(() => vi.restoreAllMocks());

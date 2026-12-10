@@ -20,8 +20,8 @@ from tests.integration.harness import Client, TestContext, ensure_running
 
 
 @pytest.fixture
-def ctx(graph_table: Any, ops_table: Any, clock: FixedClock) -> TestContext:
-    return TestContext(graph_table, ops_table, clock)
+def ctx(cypher: Any, ops_table: Any, clock: FixedClock) -> TestContext:
+    return TestContext(cypher, ops_table, clock)
 
 
 @pytest.fixture
@@ -110,17 +110,11 @@ def test_sr2_01_an_admin_dropping_product_knowledge_does_not_publish_old_unstamp
     assert status == 200, out
     # Written months ago, before nodes were stamped: no private attribute at all.
     old = out["result"]["id"]
-    ctx.graph._table.update_item(
-        Key={"pk": f"N#{old}", "sk": "META"}, UpdateExpression="REMOVE #p", ExpressionAttributeNames={"#p": "private"}
-    )
+    ctx.unstamp(old)
     legacy_entity = ctx.graph.upsert_entity(
         Node(id="", type=NodeType.ORGANIZATION, title="Falcon Partner", module="roadmap"), "module:roadmap"
     )[0]
-    ctx.graph._table.update_item(
-        Key={"pk": f"N#{legacy_entity.id}", "sk": "META"},
-        UpdateExpression="REMOVE #p",
-        ExpressionAttributeNames={"#p": "private"},
-    )
+    ctx.unstamp(legacy_entity.id)
     assert not ctx.graph.get(old).stamped
 
     # The validator refuses product_knowledge with a web tool, so the admin swaps one for the other.
@@ -553,56 +547,18 @@ def test_sr2_04_a_custom_module_edited_during_the_seed_is_still_disabled(ctx: Te
 # ---- CR2-11 / CR2-12: data written under the old rules ------------------------------------------
 
 
-def test_cr2_11_entity_keys_written_before_nfkc_folding_are_moved(ctx: TestContext) -> None:
+def test_cr2_11_entity_names_are_keyed_nfkc_folded(ctx: TestContext) -> None:
+    """The trade mark sign folds to "TM" and a soft hyphen goes, so the spellings are one entity (CR2-11). The
+    graph was keyed this way from its first write: the DynamoDB-era re-key has nothing to move."""
     from insights_radar.graph.model import Node
     from insights_radar.graph.registry import NodeType
 
     acme, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Acme\u2122"), "u")
     soft, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Oct\u00adank"), "u")
-    other, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Zeta"), "u")
-    table = ctx.graph._table
-    # As an earlier build keyed them: NFC, with the trade mark sign and the soft hyphen kept.
-    for node, old in ((acme, "acme\u2122"), (soft, "oct\u00adank")):
-        table.delete_item(Key={"pk": f"K#organization#{node.name_key}", "sk": "KEY"})
-        table.put_item(Item={"pk": f"K#organization#{old}", "sk": "KEY", "node_id": node.id, "kind": "key"})
-    # One whose new key another entity already holds, and one whose node is gone.
-    table.put_item(Item={"pk": "K#organization#zeta\u00ad", "sk": "KEY", "node_id": other.id, "kind": "key"})
-    table.put_item(Item={"pk": "K#organization#ghost", "sk": "KEY", "node_id": "organization/gone", "kind": "key"})
-    assert ctx.graph.find_entity(NodeType.ORGANIZATION, "Acme\u2122") is None  # the duplicate the review saw
-
-    assert ctx.graph.rekey_names(page_size=2) == (2, 1)
     assert ctx.graph.find_entity(NodeType.ORGANIZATION, "AcmeTM") == ctx.graph.get(acme.id)
     again, created = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Octank"), "u")
     assert not created and again.id == soft.id
-    assert ctx.graph.rekey_names() == (0, 1)  # idempotent; the collision waits for a person
-
-
-def test_cr2_11_a_rekey_write_error_is_raised(ctx: TestContext) -> None:
-    from botocore.exceptions import ClientError
-
-    from insights_radar.graph.model import Node
-    from insights_radar.graph.registry import NodeType
-    from insights_radar.graph.repository import GraphRepository
-
-    node, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Beta"), "u")
-    table = ctx.graph._table
-    table.put_item(Item={"pk": "K#organization#old-beta", "sk": "KEY", "node_id": node.id, "kind": "key"})
-
-    class Failing:
-        name = table.name
-        meta = table.meta
-
-        def scan(self, **kwargs: Any) -> Any:
-            return table.scan(**kwargs)
-
-        def get_item(self, **kwargs: Any) -> Any:
-            return table.get_item(**kwargs)
-
-        def put_item(self, **kwargs: Any) -> Any:
-            raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "x"}}, "PutItem")
-
-    with pytest.raises(ClientError):
-        GraphRepository(Failing()).rekey_names()  # type: ignore[arg-type]
+    assert ctx.graph.rekey_names() == (0, 0)
 
 
 def test_cr2_11_a_radar_saved_with_compatibility_form_twins_can_still_be_saved(ctx: TestContext) -> None:
@@ -707,14 +663,14 @@ def test_sr2_12_viewers_cannot_ask_a_products_documents_or_list_them(api: Client
 
 
 def test_sr2_11_viewers_at_the_ceiling_do_not_lock_out_an_administrator(
-    graph_table: Any, ops_table: Any, clock: FixedClock, caplog: pytest.LogCaptureFixture
+    cypher: Any, ops_table: Any, clock: FixedClock, caplog: pytest.LogCaptureFixture
 ) -> None:
     from dataclasses import replace
 
     from insights_radar.api.app import Application
     from insights_radar.api.context import Settings
 
-    ctx = TestContext(graph_table, ops_table, clock)
+    ctx = TestContext(cypher, ops_table, clock)
     ctx.settings = replace(ctx.settings, workspace_rate_per_minute=3)
     api = Client(Application(ctx))
     body = {"query": "motors"}

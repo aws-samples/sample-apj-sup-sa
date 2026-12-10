@@ -8,8 +8,8 @@ dependencies = [
   "boto3==1.43.102",
   # The crawler and the agents' http_fetch pin each connection to a vetted address (core/fetch.py).
   "httpcore==1.0.9",
-  # Digest schedules need the newest time zone rules: a floor, never a pin (scan cycle 2). The lock picks it.
-  "tzdata>=2025.2",
+  # Digest schedules need current time zone rules: pinned like the rest, and kept current by Dependabot.
+  "tzdata==2026.6",
 ]
 
 [dependency-groups]
@@ -20,7 +20,9 @@ dev = [
   "moto[dynamodb,s3,kms,stepfunctions,cognitoidp]==5.2.3",
   "mypy==2.3.1",
   "ruff==0.16.9",
-  "boto3-stubs[dynamodb,s3,kms,stepfunctions,s3vectors,bedrock-runtime,bedrock-agent,bedrock-agent-runtime,bedrock-agentcore,cognito-idp]==1.43.102",
+  "boto3-stubs[dynamodb,s3,kms,stepfunctions,neptunedata,opensearchserverless,bedrock-runtime,bedrock-agent,bedrock-agent-runtime,bedrock-agentcore,cognito-idp]==1.43.102",
+  # Tests run the graph's openCypher on a local engine (tests/cypher_local.py); Neptune in deployments.
+  "neo4j==6.4.1",
 ]
 
 [build-system]

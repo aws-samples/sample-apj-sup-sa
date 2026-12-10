@@ -14,8 +14,8 @@ from botocore.exceptions import ChecksumError, ClientError, HTTPClientError, Inc
 from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from insights_radar.core.clock import Clock, SystemClock, iso
+from insights_radar.core.dynamo import _from_ddb, _to_ddb
 from insights_radar.core.errors import ConflictError, ValidationError
-from insights_radar.graph.repository import _from_ddb, _to_ddb
 from insights_radar.profile.model import Profile, parse_profile, with_meta
 
 log = logging.getLogger(__name__)

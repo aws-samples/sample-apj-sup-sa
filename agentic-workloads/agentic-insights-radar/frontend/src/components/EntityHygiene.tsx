@@ -1,6 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 
+import Alert from '@cloudscape-design/components/alert';
 import Box from '@cloudscape-design/components/box';
 import Button from '@cloudscape-design/components/button';
 import Header from '@cloudscape-design/components/header';
@@ -9,6 +10,7 @@ import Modal from '@cloudscape-design/components/modal';
 import SpaceBetween from '@cloudscape-design/components/space-between';
 import Spinner from '@cloudscape-design/components/spinner';
 import Table from '@cloudscape-design/components/table';
+import Textarea from '@cloudscape-design/components/textarea';
 import React from 'react';
 
 import { ApiError } from '@/api/client';
@@ -46,7 +48,23 @@ export function mergeOutcome(r: MergeReport): string {
     parts.push(`${plural(r.redirected.length, 'link')} taken on to ${via}, where a linked entity's earlier merge went`);
   }
   if (r.dropped.length) parts.push(`${plural(r.dropped.length, 'link')} dropped`);
-  return `${parts.join('; ')}.`;
+  // Known only after the merge: the new link would have made these descriptions too long (code review 13fe7df #1).
+  const kept = r.descriptions_kept ?? [];
+  if (kept.length) parts.push(`${plural(kept.length, 'description')} kept the old link, which now goes nowhere: ${kept.join(', ')}`);
+  // The merged fields failed validation, so nothing was copied onto it (code review 5f2c465 #1, d8c3a68 #3).
+  if (r.into_not_filled) parts.push(`the duplicate's text and names were not copied onto the kept entity (${r.into_not_filled})`);
+  // The duplicate is gone, so its text is shown on the page to add by hand (code review 3f5f402 #1, 025579c #3).
+  if (r.into_not_filled_text) parts.push('its text is shown on this page to add by hand');
+  const out = `${parts.join('; ')}.`;
+  // The first attempt's rewrites are not counted again (code review 02686e3 #4).
+  return r.resumed ? `${out} This finished a merge that had stopped part way.` : out;
+}
+
+/** A merged duplicate's text that could not be copied onto the kept entity, kept on the page until dismissed. */
+interface LostText {
+  dup: string;
+  into: { id: string; title: string };
+  report: MergeReport;
 }
 
 /** Merging one entity into another: the dry run's report first, then Merge does it. */
@@ -56,10 +74,13 @@ function MergeDialog({
   onDone,
   onChanged,
   onDismiss,
+  onLost,
 }: {
   from: EntityBrief;
   into: EntityBrief;
   onDone: () => void;
+  /** An applied merge (this one, or one finished from here) whose duplicate's text could not be copied. */
+  onLost: (lost: LostText) => void;
   /** The graph changed but this merge is still to do (an earlier merge was finished from here). */
   onChanged: () => void;
   onDismiss: () => void;
@@ -69,10 +90,21 @@ function MergeDialog({
   const plan = useAsync(() => api.mergeEntity(from.id, into.id), [api, from.id, into.id]);
   const [busy, setBusy] = React.useState(false);
   const [refused, setRefused] = React.useState<unknown>(null);
+  // Names for the entities a reply speaks of: this dialog's own pair by title, any other (a merge finished from
+  // here) by id.
+  const label = (id: string) => (id === from.id ? from.title : id === into.id ? into.title : id);
+  // Every applied merge whose text could not be copied hands it on, named by the reply's own pair, so a merge
+  // finished from here is kept too and names its own kept entity (code review 97d55b4 #1, #2).
+  const keepLost = (done: MergeReport) => {
+    if (done.into_not_filled_text)
+      onLost({ dup: label(done.duplicate), into: { id: done.into, title: label(done.into) }, report: done });
+  };
   const merge = async () => {
     setBusy(true);
     try {
-      notify('success', `${from.title} was merged into ${into.title}. ${mergeOutcome(await api.mergeEntity(from.id, into.id, true))}`);
+      const done = await api.mergeEntity(from.id, into.id, true);
+      notify('success', `${from.title} was merged into ${into.title}. ${mergeOutcome(done)}`);
+      keepLost(done);
       onDone();
     } catch (err) {
       setRefused(err);
@@ -85,8 +117,9 @@ function MergeDialog({
   const finish = async (b: { dup: string; into: string }) => {
     setBusy(true);
     try {
-      await api.mergeEntity(b.dup, b.into, true);
-      notify('success', `The merge of ${b.dup} into ${b.into} was finished.`);
+      const done = await api.mergeEntity(b.dup, b.into, true);
+      notify('success', `The merge of ${b.dup} into ${b.into} was finished. ${mergeOutcome(done)}`);
+      keepLost(done);
       if (b.dup === from.id) {
         // This entity's own earlier merge: it is gone now, so there is nothing left to merge here (code review r74).
         onDone();
@@ -167,6 +200,9 @@ export default function EntityHygienePanel() {
   const report = useAsync(() => api.entityHygiene(), [api]);
   const [merging, setMerging] = React.useState<{ from: EntityBrief; into: EntityBrief } | null>(null);
   const [deleting, setDeleting] = React.useState<EntityBrief | null>(null);
+  // Merged duplicates' text that could not be copied, each kept on the page until dismissed (code review 025579c
+  // #3); a later one is added, never put in place of one still shown (code review 97d55b4 #4).
+  const [lost, setLost] = React.useState<LostText[]>([]);
   const data = report.data;
   const failed = report.error ? <TableLoadError what="the entity report" error={report.error} onRetry={report.reload} /> : undefined;
   return (
@@ -177,12 +213,39 @@ export default function EntityHygienePanel() {
           into={merging.into}
           onDismiss={() => setMerging(null)}
           onChanged={report.reload}
+          onLost={(l) => setLost((all) => [...all.filter((x) => x.report.duplicate !== l.report.duplicate), l])}
           onDone={() => {
             setMerging(null);
             report.reload();
           }}
         />
       )}
+      {lost.map((l) => {
+        const text = l.report.into_not_filled_text ?? { summary: '', description: '' };
+        // The names were not copied either (code review 97d55b4 #5).
+        const names = l.report.aliases_dropped ?? [];
+        return (
+          <Alert
+            key={l.report.duplicate}
+            type="warning"
+            dismissible
+            onDismiss={() => setLost((all) => all.filter((x) => x !== l))}
+            header={`Text from ${l.dup} that was not copied onto ${l.into.title}`}
+          >
+            <SpaceBetween size="s">
+              <Box>
+                {l.dup} is gone. Edit <NodeLink node={l.into} showSource={false} /> to add what it should keep.
+              </Box>
+              <Textarea readOnly ariaLabel={`Summary of ${l.dup}`} value={text.summary} rows={2} />
+              <Textarea readOnly ariaLabel={`Description of ${l.dup}`} value={text.description} rows={6} />
+              {Object.keys(text.attributes ?? {}).length > 0 && (
+                <Textarea readOnly ariaLabel={`Attributes of ${l.dup}`} value={JSON.stringify(text.attributes, null, 2)} rows={4} />
+              )}
+              {names.length > 0 && <Textarea readOnly ariaLabel={`Names of ${l.dup}`} value={names.join('\n')} rows={Math.min(names.length, 6)} />}
+            </SpaceBetween>
+          </Alert>
+        );
+      })}
       {deleting && (
         <ConfirmDelete
           header={`Delete ${deleting.title}?`}

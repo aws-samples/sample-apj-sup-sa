@@ -207,6 +207,18 @@ def test_an_existing_provider_is_used_instead_of_a_new_one(bundles: None) -> Non
             {**MCP, "mcpIssuer": "https://other.example.com"},
             "mcpIssuer must be oidcIssuer",
         ),
+        (
+            {
+                **MCP,
+                "mcpIssuer": "https://other.example.com",
+                "mcpIssuerSharesUsers": "false",
+            },
+            "mcpIssuerSharesUsers=true only if",
+        ),
+        (
+            {**MCP, "mcpIssuerSharesUsers": "yes"},
+            "mcpIssuerSharesUsers",
+        ),
         ({**MCP, "mcpProviderArn": "not-an-arn"}, "mcpProviderArn"),
         (
             {
@@ -236,3 +248,35 @@ def test_an_issuer_with_a_trailing_slash_matches_the_mcp_issuer(bundles: None) -
 
     s = synth(**{**MCP, "oidcIssuer": "https://idp.example.com/"})
     s.template.resource_count_is("AWS::IAM::OIDCProvider", 1)
+
+
+def test_another_issuer_is_allowed_when_it_shares_the_users(bundles: None) -> None:
+    # Two sign-in services behind one company directory: the operator states that the MCP issuer's sub is the
+    # same user id the web app's provider gives that person.
+    from tests.conftest import synth
+
+    s = synth(
+        **{
+            **MCP,
+            "mcpIssuer": "https://sso.example.com",
+            "mcpIssuerSharesUsers": "true",
+        }
+    )
+    (provider,) = s.props("AWS::IAM::OIDCProvider")
+    assert provider["Url"] == "https://sso.example.com"
+    out = json.loads(s.template.find_outputs("DeployOptions")["DeployOptions"]["Value"])
+    assert out["mcpIssuerSharesUsers"] == "true"
+
+
+def test_the_shared_users_flag_is_false_unless_set(
+    mcp: Synth, federated: Synth
+) -> None:
+    out = json.loads(
+        mcp.template.find_outputs("DeployOptions")["DeployOptions"]["Value"]
+    )
+    assert out["mcpIssuerSharesUsers"] == "false"
+    # Without the MCP options no MCP key is recorded at all.
+    out = json.loads(
+        federated.template.find_outputs("DeployOptions")["DeployOptions"]["Value"]
+    )
+    assert "mcpIssuerSharesUsers" not in out

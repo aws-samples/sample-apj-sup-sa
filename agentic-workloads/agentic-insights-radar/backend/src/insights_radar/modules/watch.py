@@ -39,9 +39,9 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from botocore.exceptions import ClientError
 
 from insights_radar.core.clock import Clock, SystemClock, iso, parse_iso
+from insights_radar.core.dynamo import _from_ddb, _to_ddb
 from insights_radar.core.errors import NotFoundError
 from insights_radar.core.fetch import _STRAY_LT, FEED_PARSE_CHARS, ROBOTS_AGENT, _FeedExtractor
-from insights_radar.graph.repository import _from_ddb, _to_ddb
 from insights_radar.modules.model import Source
 
 log = logging.getLogger(__name__)

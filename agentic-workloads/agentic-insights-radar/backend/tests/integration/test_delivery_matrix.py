@@ -50,6 +50,7 @@ from insights_radar.insights.delivery_transport import (
     SlackClient,
     SlackWebhook,
 )
+from tests.graph_faults import set_flags
 from tests.integration.delivery_matrix_support import (
     APP,
     BOT_VALUE,
@@ -81,9 +82,9 @@ MISSING = object()
 
 
 @pytest.fixture
-def make(graph_table: Any, ops_table: Any, clock: FixedClock, monkeypatch: pytest.MonkeyPatch) -> Any:
+def make(cypher: Any, ops_table: Any, clock: FixedClock, monkeypatch: pytest.MonkeyPatch) -> Any:
     def build(mode: str = "full", **kw: Any) -> World:
-        return build_world(graph_table, ops_table, clock, monkeypatch, mode, **kw)
+        return build_world(cypher, ops_table, clock, monkeypatch, mode, **kw)
 
     return build
 
@@ -1858,12 +1859,7 @@ def test_a_channel_test_send_by_a_privileged_subscriber_is_still_a_viewers(w: Wo
 def test_a_watched_private_record_is_not_listed_to_a_viewer(w: World, kind: str) -> None:
     d = w.made("viewer", kind)
     org = w.watch("viewer", "Acme", facts=1)
-    w.ctx.graph._table.update_item(
-        Key={"pk": f"N#{org.id}", "sk": "META"},
-        UpdateExpression="SET #p = :t",
-        ExpressionAttributeNames={"#p": "private"},
-        ExpressionAttributeValues={":t": True},
-    )
+    set_flags(w.ctx.graph._cypher, org.id, private=True)
     w.later(minutes=1)
     w.send("viewer", d["id"])
     assert w.outgoing() == 0 or "Acme" not in w.delivered_text(kind)
@@ -3037,6 +3033,8 @@ def test_l5_two_racing_creates_keep_one(w: World) -> None:
             outcomes.append("created")
         except ValidationError:
             outcomes.append("refused")
+        except Exception as err:  # recorded, so a failure names its cause rather than a missing outcome
+            outcomes.append(f"error: {type(err).__name__}: {err}")
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(service, "for_user", in_step)

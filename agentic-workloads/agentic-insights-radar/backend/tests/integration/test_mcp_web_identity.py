@@ -27,8 +27,8 @@ def _session(name: str, role: str = "air-mcp-web-identity", account: str = "1111
 
 
 @pytest.fixture
-def ctx(graph_table: Any, ops_table: Any, clock: FixedClock) -> TestContext:
-    c = TestContext(graph_table, ops_table, clock)
+def ctx(cypher: Any, ops_table: Any, clock: FixedClock) -> TestContext:
+    c = TestContext(cypher, ops_table, clock)
     cognito = boto3.client("cognito-idp", region_name="us-east-1")
     # A federated pool: usernames are <provider>_<id>, as Cognito names users from an identity provider.
     pool = cognito.create_user_pool(PoolName="fed")["UserPool"]["Id"]
@@ -161,6 +161,9 @@ def test_request_strips_the_prefix() -> None:
     req = Request.from_event({"rawPath": "/iam/api/me", "requestContext": {"http": {"method": "GET"}}})
     assert req.via_iam and req.path == "/api/me" and req.claims == {}
     assert not Request.from_event({"rawPath": "/iamx/api/me", "requestContext": {}}).via_iam
+    # Only the /api routes (code review 8265409 #4): /iam/agent/... keeps its prefix and reaches no agent branch.
+    agent = Request.from_event({"rawPath": "/iam/agent/tools/kg_search", "requestContext": {}})
+    assert not agent.via_iam and agent.path == "/iam/agent/tools/kg_search"
 
 
 def test_session_name_shape() -> None:

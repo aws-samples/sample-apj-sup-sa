@@ -39,7 +39,7 @@ air_check_tools() {
   node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 20 ? 1 : 0)' \
     || air_die "Node.js 20 or later is needed ($(node --version 2>&1))"
   local cmd
-  for cmd in "s3vectors list-vector-buckets" "bedrock-agentcore-control list-agent-runtimes"; do
+  for cmd in "neptunedata execute-open-cypher-query" "opensearchserverless list-collections" "bedrock-agentcore-control list-agent-runtimes"; do
     # --generate-cli-skeleton runs nothing: it only fails when this AWS CLI does not know the command.
     # shellcheck disable=SC2086  # the service and operation are two words on purpose
     AWS_PAGER="" aws $cmd --generate-cli-skeleton >/dev/null 2>&1 \

@@ -22,10 +22,9 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 from insights_radar.core.clock import Clock, SystemClock, iso, parse_iso
-from insights_radar.core.dynamo import Query
+from insights_radar.core.dynamo import Query, _from_ddb, _to_ddb
 from insights_radar.core.errors import ConflictError, NotFoundError, ValidationError
 from insights_radar.core.ids import IdGenerator
-from insights_radar.graph.repository import _from_ddb, _to_ddb
 from insights_radar.product.crawler import CrawlReport
 from insights_radar.product.knowledge import DOCS_PREFIX, KnowledgeBase
 from insights_radar.product.model import (

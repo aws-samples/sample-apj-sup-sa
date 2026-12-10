@@ -13,7 +13,7 @@ import pytest
 
 from insights_radar.api.app import Application
 from insights_radar.core.clock import FixedClock
-from insights_radar.graph.indexer import StreamIndexer
+from insights_radar.graph.indexer import OutboxIndexer
 from insights_radar.graph.model import Node
 from insights_radar.graph.registry import EdgeType, NodeType
 from insights_radar.graph.search import HashEmbedder
@@ -24,8 +24,8 @@ URL = "https://news.example.com/a"
 
 
 @pytest.fixture
-def ctx(graph_table: Any, ops_table: Any, clock: FixedClock) -> TestContext:
-    return TestContext(graph_table, ops_table, clock)
+def ctx(cypher: Any, ops_table: Any, clock: FixedClock) -> TestContext:
+    return TestContext(cypher, ops_table, clock)
 
 
 @pytest.fixture
@@ -918,6 +918,112 @@ def test_hc105_an_administrator_merges_a_duplicate_entity(api: Client, ctx: Test
     assert any(i["action"] == "graph.merge" for i in log["items"])
 
 
+def test_a_merge_with_too_many_writes_is_refused_before_its_claim(
+    api: Client, ctx: TestContext, monkeypatch: Any
+) -> None:
+    # Code review 9129496 #2: links alone were counted, not the description rewrites that each cost queries.
+    from insights_radar.graph import repository
+
+    keep, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Levies"), "u")
+    dup, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Imposts"), "u")
+    fact = ctx.graph.create(
+        Node(id="", type=NodeType.FACT, title="f", evidence_url=URL, description=f"See /insights/nodes/{dup.id}"), "u"
+    )
+    ctx.graph.link(fact.id, EdgeType.ABOUT, dup.id, "u")
+    s, plan, _ = api.call("POST", f"/api/graph/nodes/{dup.id}/merge", {"into": keep.id})
+    expected = 2 + 7 + repository.MERGE_FIXED_TRIPS + 2  # a rewrite at its worst case (code review 02686e3 #3)
+    assert s == 200 and plan["writes"] == expected and plan["fits"] is True
+    monkeypatch.setattr(repository, "MERGE_WRITES_MAX", expected - 1)
+    s, preview, _ = api.call("POST", f"/api/graph/nodes/{dup.id}/merge", {"into": keep.id})
+    assert s == 200 and preview["fits"] is False and preview["limit"] == expected - 1  # a5b165c #3
+    s, b, _ = api.call("POST", f"/api/graph/nodes/{dup.id}/merge", {"into": keep.id, "apply": True})
+    assert s == 409 and b["details"] == {"writes": expected, "limit": expected - 1}
+    assert not ctx.graph.is_deleting(dup.id)  # never claimed
+
+
+def test_a_merge_whose_plan_grew_under_its_claim_is_refused_and_released(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 2e69df0 #2: the plan rebuilt under the claim was never checked against the cap.
+    from insights_radar.core.errors import ConflictError
+    from insights_radar.graph import repository
+
+    keep, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Quotas"), "u")
+    dup, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Allotments"), "u")
+    trips = iter([0, 10_000])
+    real = repository._merge_round_trips
+    monkeypatch.setattr(repository, "_merge_round_trips", lambda plan: next(trips, real(plan)))
+    with pytest.raises(ConflictError, match="round trips"):
+        ctx.graph.merge_entity(dup.id, keep.id, "u", apply=True)
+    assert not ctx.graph.is_deleting(dup.id)  # the claim was released
+
+
+def test_a_rerun_of_a_merge_whose_names_moved_is_never_refused_for_its_size(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review a5b165c #1: the rerun is the only way to finish it, so a size refusal stranded the duplicate.
+    from insights_radar.graph import repository
+
+    keep, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Excises"), "u")
+    dup, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Excise duties"), "u")
+    ctx.graph.link(
+        ctx.graph.create(Node(id="", type=NodeType.FACT, title="f", evidence_url=URL), "u").id,
+        EdgeType.ABOUT,
+        dup.id,
+        "u",
+    )
+    real_apply = repository.GraphRepository._apply_merge
+    calls = {"n": 0}
+
+    def stop_after_names(self: Any, *a: Any, **kw: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            self._run("MATCH (d:V:Node {`~id`: $d}) SET d.names_to = $t", d=dup.id, t=keep.id)
+            self._run("MATCH (k:V:NameKey) WHERE k.node_id = $d SET k.node_id = $t", d=dup.id, t=keep.id)
+            raise RuntimeError("timed out after the names moved")
+        return real_apply(self, *a, **kw)
+
+    monkeypatch.setattr(repository.GraphRepository, "_apply_merge", stop_after_names)
+    with pytest.raises(RuntimeError):
+        ctx.graph.merge_entity(dup.id, keep.id, "u", apply=True)
+    assert ctx.graph.is_deleting(dup.id)  # the claim stays: the names moved
+    monkeypatch.setattr(repository, "MERGE_WRITES_MAX", 0)
+    assert ctx.graph.merge_entity(dup.id, keep.id, "u", apply=True)["applied"] is True
+
+
+def test_a_stale_merge_claim_whose_names_did_not_move_is_checked_and_let_go(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 8912fa0 #2: a claim alone skipped the budget; one whose names never moved is a first apply.
+    from insights_radar.core.errors import ConflictError
+    from insights_radar.graph import repository
+
+    keep, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Tariffs"), "u")
+    dup, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Tariff rates"), "u")
+    ctx.graph._run("MATCH (d:V:Node {`~id`: $d}) SET d.merge_into = $t, d.deleting = true", d=dup.id, t=keep.id)
+    monkeypatch.setattr(repository, "MERGE_WRITES_MAX", 0)
+    assert ctx.graph.merge_entity(dup.id, keep.id, "u")["fits"] is False
+    with pytest.raises(ConflictError):
+        ctx.graph.merge_entity(dup.id, keep.id, "u", apply=True)
+    assert not ctx.graph.is_deleting(dup.id)  # let go, so it can be deleted or merged elsewhere
+
+
+def test_a_merge_whose_key_already_named_the_kept_entity_lets_go_when_it_fails(
+    ctx: TestContext, monkeypatch: Any
+) -> None:
+    # Code review 35f3d97 #1: a 1.0 import can leave the duplicate's key naming the kept entity; a merge that
+    # then failed before its own name moves kept the claim for good.
+    from insights_radar.graph import repository
+
+    keep, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Quotas"), "u")
+    dup, _ = ctx.graph.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Import quotas"), "u")
+    ctx.graph._run(
+        "MATCH (k:V:NameKey {`~id`: $k}) SET k.node_id = $t", k=f"K#{dup.type.value}#{dup.name_key}", t=keep.id
+    )
+
+    def fail(self: Any, *a: Any, **kw: Any) -> Any:
+        raise RuntimeError("timed out before the names moved")
+
+    monkeypatch.setattr(repository.GraphRepository, "_apply_merge", fail)
+    with pytest.raises(RuntimeError):
+        ctx.graph.merge_entity(dup.id, keep.id, "u", apply=True)
+    assert not ctx.graph.is_deleting(dup.id)  # let go: it can be merged again or deleted
+
+
 def test_hc105_a_merge_too_large_for_one_request_is_refused(api: Client, ctx: TestContext, monkeypatch: Any) -> None:
     from insights_radar.api import routes
 
@@ -929,7 +1035,7 @@ def test_hc105_a_merge_too_large_for_one_request_is_refused(api: Client, ctx: Te
         dup.id,
         "u",
     )
-    monkeypatch.setattr(routes, "MAX_DELETE_EDGES", 0)
+    monkeypatch.setattr(routes, "MAX_MERGE_EDGES", 0)
     s, b, _ = api.call("POST", f"/api/graph/nodes/{dup.id}/merge", {"into": keep.id})
     assert s == 409 and b["details"]["limit"] == 0
 
@@ -951,7 +1057,7 @@ def test_hc098_a_question_comes_back_with_its_evidence_and_how_well_it_is_backed
     ctx.graph.link(trend.id, EdgeType.SUPPORTS, f1.id, "u")
     for n in (acme, f1, trend):
         ctx.index.put(
-            n.id, HashEmbedder().embed(ctx.graph.get(n.id).search_text), StreamIndexer.metadata(ctx.graph.get(n.id))
+            n.id, HashEmbedder().embed(ctx.graph.get(n.id).search_text), OutboxIndexer.document(ctx.graph.get(n.id))
         )
     s, b, _ = api.call("POST", "/api/graph/ask", {"question": "Acme Motors"}, role="viewer")
     assert s == 200 and b["coverage"] == "single_source" and b["sources"][0]["url"] == "https://a.example.com/1"
@@ -969,7 +1075,8 @@ def test_hc098_a_question_comes_back_with_its_evidence_and_how_well_it_is_backed
     gap = ctx.graph.create(Node(id="", type=NodeType.GAP, title="No warranty plan", summary="s"), "u")
     s, b, _ = api.call("POST", "/api/graph/ask", {"question": "warranty plan", "types": ["gap"]})
     assert b["coverage"] == "no_sources" and "not backed" in b["note"] and b["hits"][0]["id"] == gap.id
-    s, b, _ = api.call("POST", "/api/graph/ask", {"question": "zeppelins", "types": ["gap"]})
+    # Nothing of the asked type at all: the index finds no neighbour to offer.
+    s, b, _ = api.call("POST", "/api/graph/ask", {"question": "zeppelins", "types": ["content_idea"]})
     assert b["coverage"] == "none" and b["hits"] == [] and "general knowledge" in b["note"]
     assert api.call("POST", "/api/graph/ask", {"question": "x"})[0] == 400
     assert api.call("POST", "/api/graph/ask", {"question": "ok ok", "why": 1})[0] == 400
@@ -1030,7 +1137,7 @@ def test_a_question_nothing_in_the_graph_words_is_loose_not_sourced(api: Client,
     f1 = ctx.graph.create(
         Node(id="", type=NodeType.FACT, title="Acme cuts motor prices", evidence_url="https://a.example.com/1"), "u"
     )
-    ctx.index.put(f1.id, HashEmbedder().embed("population of mars"), StreamIndexer.metadata(ctx.graph.get(f1.id)))
+    ctx.index.put(f1.id, HashEmbedder().embed("population of mars"), OutboxIndexer.document(ctx.graph.get(f1.id)))
     s, b, _ = api.call("POST", "/api/graph/ask", {"question": "population of mars"}, role="viewer")
     assert s == 200 and b["hits"] and b["coverage"] == "loose" and "may not cover" in b["note"]
     s, b, _ = api.call("POST", "/api/graph/search", {"query": "population of mars"}, role="viewer")
@@ -1053,12 +1160,12 @@ def test_a_hidden_record_changes_nothing_a_viewer_sees_in_search_or_ask(api: Cli
     fact = ctx.graph.create(
         Node(id="", type=NodeType.FACT, title="Acme cuts motor prices", evidence_url="https://a.example.com/1"), "u"
     )
-    ctx.index.put(fact.id, HashEmbedder().embed("zephyr deal"), StreamIndexer.metadata(ctx.graph.get(fact.id)))
+    ctx.index.put(fact.id, HashEmbedder().embed("zephyr deal"), OutboxIndexer.document(ctx.graph.get(fact.id)))
     search, ask = {"query": "zephyr deal"}, {"question": "zephyr deal"}
     before = [api.call("POST", "/api/graph/search", search, role="viewer")[1]]
     before.append(api.call("POST", "/api/graph/ask", ask, role="viewer")[1])
     gap = ctx.graph.create(Node(id="", type=NodeType.GAP, title="Zephyr deal lost", summary="zephyr deal"), "u")
-    ctx.index.put(gap.id, HashEmbedder().embed("zephyr deal"), StreamIndexer.metadata(ctx.graph.get(gap.id)))
+    ctx.index.put(gap.id, HashEmbedder().embed("zephyr deal"), OutboxIndexer.document(ctx.graph.get(gap.id)))
     after = [api.call("POST", "/api/graph/search", search, role="viewer")[1]]
     after.append(api.call("POST", "/api/graph/ask", ask, role="viewer")[1])
     assert json.dumps(after, sort_keys=True) == json.dumps(before, sort_keys=True)
@@ -1071,7 +1178,7 @@ def test_a_hidden_record_changes_nothing_a_viewer_sees_in_search_or_ask(api: Cli
 def test_an_unsourced_record_near_a_question_keeps_the_no_sources_warning(api: Client, ctx: TestContext) -> None:
     """Round 33 security review: "loose" replaced "no_sources", dropping its "not backed by evidence" line."""
     trend = ctx.graph.create(Node(id="", type=NodeType.TREND, title="Motors get cheaper", summary="s"), "u")
-    ctx.index.put(trend.id, HashEmbedder().embed("population of mars"), StreamIndexer.metadata(ctx.graph.get(trend.id)))
+    ctx.index.put(trend.id, HashEmbedder().embed("population of mars"), OutboxIndexer.document(ctx.graph.get(trend.id)))
     s, b, _ = api.call("POST", "/api/graph/ask", {"question": "population of mars"}, role="viewer")
     assert s == 200 and b["hits"] and b["coverage"] == "no_sources"
 
@@ -1080,13 +1187,13 @@ def test_kg_search_answers_the_same_whether_or_not_a_private_name_exists(api: Cl
     """Round 34 security review: with limit 1 an exact-name private entity took the top slot, so an injected
     outbound module saw `hidden: 1`, and the visible scores showed where hidden records ranked."""
     public = ctx.graph.create(Node(id="", type=NodeType.FACT, title="Falcon class ships", evidence_url=URL), "u")
-    ctx.index.put(public.id, HashEmbedder().embed("project falcon"), StreamIndexer.metadata(ctx.graph.get(public.id)))
+    ctx.index.put(public.id, HashEmbedder().embed("project falcon"), OutboxIndexer.document(ctx.graph.get(public.id)))
     ask = {"query": "Project Falcon", "limit": 1}
     before = api.tool("kg_search", _tok(ctx, "scout"), ask)[1]["result"]
     secret, _ = ctx.graph.upsert_entity(
         Node(id="", type=NodeType.PRODUCT, title="Project Falcon", summary="roadmap", private=True), "u"
     )
-    ctx.index.put(secret.id, HashEmbedder().embed("project falcon"), StreamIndexer.metadata(ctx.graph.get(secret.id)))
+    ctx.index.put(secret.id, HashEmbedder().embed("project falcon"), OutboxIndexer.document(ctx.graph.get(secret.id)))
     after = api.tool("kg_search", _tok(ctx, "scout"), ask)[1]["result"]
     assert json.dumps(after, sort_keys=True) == json.dumps(before, sort_keys=True)
     assert [r["id"] for r in after["results"]] == [public.id]

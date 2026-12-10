@@ -7,8 +7,8 @@ public sources your product depends on, record what they find as linked, cited e
 it into signals, trends, product gaps and content ideas your team can act on.
 
 The sample code deploys **Agentic Insights Radar (AIR)**, a working web application built on
-Amazon Bedrock AgentCore, Strands Agents, Amazon Bedrock, AWS Lambda, Amazon DynamoDB and Amazon
-S3 Vectors. It runs serverless in your own AWS account, with a chat assistant, configurable radars
+Amazon Bedrock AgentCore, Strands Agents, Amazon Bedrock, AWS Lambda, Amazon Neptune Serverless and
+Amazon OpenSearch Serverless. It runs serverless in your own AWS account, with a chat assistant, configurable radars
 and an MCP server for your IDE or desktop assistant. Deploy it with one command, then adapt the
 agents, prompts and radars to your own domain.
 
@@ -45,8 +45,8 @@ This sample turns that watch into a scheduled, budgeted agent pipeline. It shows
 
 - run long, scheduled agent jobs in AgentCore Runtime under Step Functions, each with a daily token
   budget and only the tools it is granted;
-- keep agent output as a knowledge graph in DynamoDB with every claim linked to its source, and
-  search it with S3 Vectors instead of a search cluster;
+- keep agent output as a knowledge graph in Amazon Neptune Serverless with every claim linked to its
+  source, and search it with hybrid keyword and vector search in Amazon OpenSearch Serverless;
 - give agents data access through your own API with per-run signed tokens instead of database
   credentials;
 - let users ask questions over the results through a chat agent and an MCP server that act with
@@ -109,16 +109,19 @@ Administrators invite users and give each a role: viewer, editor or administrato
 **Step 3:** CloudFront forwards `/api/*` to Amazon API Gateway, which checks the user's Cognito
 token. An AWS Lambda function handles the request after checking the user's role.
 
-**Step 4:** Amazon DynamoDB stores the knowledge graph in one table and modules, sources, runs,
-budgets, radars and the audit log in another. An S3 assets bucket holds uploaded documents and
-drafts, encrypted with an AWS Key Management Service (AWS KMS) customer managed key.
+**Step 4:** Amazon Neptune Serverless stores the knowledge graph, queried with openCypher over IAM
+authentication from functions in a private VPC. Amazon DynamoDB stores modules, sources, runs,
+budgets, radars and the audit log. An S3 assets bucket holds uploaded documents and drafts. All
+three are encrypted with an AWS Key Management Service (AWS KMS) customer managed key.
 
-**Step 5:** A DynamoDB stream triggers an indexer function that embeds each changed entry with
-Amazon Titan Text Embeddings V2 and writes it to an Amazon S3 Vectors index for hybrid search.
+**Step 5:** Every graph write also records the change in the graph (an outbox), in the same query.
+Every minute an indexer function drains it: it embeds each changed entry with Amazon Titan Text
+Embeddings V2 and writes it to an Amazon OpenSearch Serverless vector collection, reached through a
+VPC endpoint, for hybrid keyword (BM25) and vector search.
 
 **Step 6:** A crawler function copies each product's public documentation into the assets bucket.
-An Amazon Bedrock knowledge base indexes those pages and uploaded documents into a second S3
-Vectors index.
+An Amazon Bedrock knowledge base indexes those pages and uploaded documents into a second index in
+the same OpenSearch Serverless collection.
 
 **Step 7:** Amazon EventBridge runs a sweep function every 5 minutes. It starts an AWS Step
 Functions execution for each enabled module that is due and within its daily token budget.
@@ -134,7 +137,7 @@ their own Cognito token, so it sees only what the user may see. AgentCore Memory
 conversation's short-term history.
 
 **Step 10:** Amazon CloudWatch alarms on function errors, failed or timed-out runs, dead-letter
-queues, indexer lag, API errors and AgentCore errors notify an Amazon Simple Notification Service
+queues, the search indexer's backlog, API errors and AgentCore errors notify an Amazon Simple Notification Service
 (Amazon SNS) topic, which emails the alarm address (the first administrator unless you give another).
 
 **Step 11 (optional):** With digest delivery on (`digestDelivery`, off by default), Amazon EventBridge
@@ -156,8 +159,8 @@ possible.
 `./deployment/deploy.sh` and removed with `./deployment/destroy.sh`, so every environment is
 reproducible from code. Lambda functions and the Step Functions workflow send traces to AWS X-Ray,
 every function writes to a CloudWatch Logs group kept for 365 days by default (the agent runtimes'
-logs, which hold chat questions and page text, for 30), and 46 CloudWatch alarms (function errors
-and throttles, failed and timed-out runs, dead-letter queues, indexer lag, API 5xx and refused-request
+logs, which hold chat questions and page text, for 30), and 47 CloudWatch alarms (function errors
+and throttles, failed and timed-out runs, dead-letter queues, the search indexer's backlog and failures, API 5xx and refused-request
 rate, the two agent tool gates' function URLs, AgentCore errors, throttles, refused requests,
 rejected tokens and open sessions per runtime, the account's AgentCore session quota, web-search gateway errors, and -- in a us-east-1 deployment -- WAF blocked
 requests and the CloudFront error rate) notify an Amazon SNS topic; a CloudWatch dashboard shows the
@@ -176,43 +179,52 @@ the tools that module is granted. Web content is fetched through an SSRF-safe fe
 untrusted data in prompts; the browser may only open public https addresses. An Amazon Bedrock
 Guardrail screens users' chat messages and each run's start message for prompt attacks and model
 output for harmful content and credentials; it does not inspect tool results (fetched pages), so the
-fence and the server-side grant checks are the controls there. Data at rest is encrypted with a KMS
-customer managed key, and buckets reject non-TLS requests.
+fence and the server-side grant checks are the controls there. Neptune and OpenSearch Serverless
+have no public endpoint: they are reachable only from the stack's private subnets, Neptune with IAM
+database authentication and OpenSearch Serverless with a data access policy naming each function's
+role. Data at rest is encrypted with a KMS customer managed key, and buckets reject non-TLS requests.
 [Read the Security whitepaper](https://docs.aws.amazon.com/wellarchitected/latest/security-pillar/welcome.html)
 
-**Reliability.** Every data service is a managed, multi-AZ Regional service (DynamoDB, S3, S3
-Vectors, Lambda, Step Functions, AgentCore). Both DynamoDB tables have point-in-time recovery, the
-assets bucket is versioned, and with the default `retainData=true` tables, buckets and the user
-pool survive stack deletion; an optional AWS Backup plan adds daily recovery points kept for 120
-days. Module runs are Step Functions executions with a 5-minute heartbeat and an 8-hour limit.
+**Reliability.** Every data service is a managed Regional service (Neptune, OpenSearch Serverless,
+DynamoDB, S3, Lambda, Step Functions, AgentCore). Neptune keeps 7 days of continuous backups and
+stores its data six ways across three Availability Zones; the DynamoDB table has point-in-time
+recovery and the assets bucket is versioned. With the default `retainData=true` the table, buckets
+and the user pool survive stack deletion and the graph is kept as a final Neptune snapshot; an
+optional AWS Backup plan adds daily recovery points kept for 120 days. The sample runs one Neptune
+instance and OpenSearch Serverless without standby replicas, the internal radar's staging shape:
+add a Neptune reader and turn standby replicas on for production availability. Module runs are Step Functions executions with a 5-minute heartbeat and an 8-hour limit.
 Recording a run's outcome is retried with exponential backoff and, if it still fails, the run is
 recorded as failed; a failed run itself is not retried and waits for its next scheduled slot. The
-stream indexer retries 5 times and splits failing batches, and failed events land in dead-letter
-queues that raise alarms.
+graph keeps each change for the search index until a drain applies it, so a failed or missed drain
+loses nothing; a node that cannot be indexed is recorded for re-indexing and raises an alarm, as do
+failed events in the dead-letter queues and a backlog older than 15 minutes.
 [Read the Reliability whitepaper](https://docs.aws.amazon.com/wellarchitected/latest/reliability-pillar/welcome.html)
 
 **Performance efficiency.** CloudFront serves the web app from edge locations, and the API is a
 serverless HTTP API throttled at 50 requests per second (burst 100) to protect the backend, with
 10 per second (burst 20) for search, product questions and insight listing, which call a model on
 every request.
-Search combines DynamoDB lookups with S3 Vectors similarity search over Titan Text Embeddings V2,
-so it needs no search cluster. Long agent work runs asynchronously in AgentCore Runtime sessions
+Search fuses BM25 keyword and k-NN vector results from OpenSearch Serverless (Titan Text Embeddings
+V2) with exact name matches from the graph by reciprocal rank fusion; both data services scale their
+capacity with load. Long agent work runs asynchronously in AgentCore Runtime sessions
 started by Step Functions, so the API answers in milliseconds while a module runs for up to 8
 hours.
 [Read the Performance Efficiency whitepaper](https://docs.aws.amazon.com/wellarchitected/latest/performance-efficiency-pillar/welcome.html)
 
-**Cost optimization.** Every component is serverless and billed per use: DynamoDB on demand,
-Lambda, Step Functions, API Gateway, AgentCore Runtime and S3 Vectors, which charges for storage and queries with no provisioned
-capacity (USD 0.15 a month in the typical estimate). Model tokens, the largest cost, are capped by a daily token budget per
+**Cost optimization.** Compute is serverless and billed per use: DynamoDB on demand, Lambda, Step
+Functions, API Gateway and AgentCore Runtime. Neptune Serverless and OpenSearch Serverless scale with
+load but keep a floor (1 NCU and 1 OCU, with OpenSearch standby replicas off), which with the NAT
+gateway and the search VPC endpoint is about USD 335 a month: destroy a deployment you do not use.
+Model tokens, the largest variable cost, are capped by a daily token budget per
 module (2,000,000 by default) and a separate chat budget: a run starts only while its module's
 budget is not used up, and stops when the budget left at its start is spent. Web search, Browser
 and Code Interpreter are billed per call or per minute, outside the token budgets, and are capped
-per run instead. Built-in modules ship turned off, so a new deployment costs about USD 16 per month
+per run instead. Built-in modules ship turned off, so a new deployment costs about USD 350 per month
 until you enable them.
 [Read the Cost Optimization whitepaper](https://docs.aws.amazon.com/wellarchitected/latest/cost-optimization-pillar/welcome.html)
 
-**Sustainability.** Compute starts only for a request, a stream record, a due module or the
-5-minute sweep (8,640 short runs a month, even with every module off), and AgentCore sessions stop
+**Sustainability.** Compute starts only for a request, a due module, the 5-minute sweep or the
+1-minute index drain (51,840 short runs a month, even with every module off), and AgentCore sessions stop
 after 15 idle minutes (module runs) or 5 (chat). Lambda functions run on
 AWS Graviton (arm64) processors, which use less energy for the same work. Access logs expire after
 the log retention period, and the indexer embeds only the graph entries that changed.
@@ -223,7 +235,8 @@ the log retention period, and the indexer embeds only the graph entries that cha
 You are responsible for the cost of the AWS services used while running this sample. As of
 October 2026, the cost for running this sample with the default settings in the US East
 (N. Virginia) Region for 10 users, with the six scheduled built-in modules enabled, is
-approximately **USD 300 per month**, of which about USD 16 is fixed and the rest scales with use.
+approximately **USD 670 per month**, of which about USD 352 is fixed (mostly the Neptune Serverless
+and OpenSearch Serverless floors) and the rest scales with use.
 The full breakdown, every assumption and how to cap spend are in
 [docs/cost-estimate.md](docs/cost-estimate.md).
 
@@ -232,31 +245,33 @@ through [AWS Cost Explorer](https://aws.amazon.com/aws-cost-management/aws-cost-
 manage costs. Prices are subject to change. For full details, refer to the pricing webpage for each
 AWS service used in this sample.
 
-The following table shows the typical month by service. Amazon Bedrock model tokens dominate, and
-the per-module and chat budgets cap them.
+The following table shows the typical month by service. Amazon Bedrock model tokens and the two
+data services' floors dominate; the per-module and chat budgets cap the tokens.
 
 | AWS service | Dimensions | Cost [USD] |
 |---|---|---|
 | Amazon Bedrock (Claude Sonnet 5.5) | 119.5 million weighted tokens: six modules at 25% of a 2,000,000 daily budget each, 1,100 chat turns, 10 drafts | 239.00 |
+| Amazon OpenSearch Serverless | 1 OCU floor (0.5 indexing, 0.5 search, standby replicas off) for 720 hours, 20 OCU-hours of bursts, under 1 GB | 177.62 |
+| Amazon Neptune Serverless | 1 NCU floor for 720 hours and 180 NCU-hours above it, 1 GB stored, 5 million I/Os | 145.82 |
+| Amazon VPC | 1 NAT gateway, the OpenSearch Serverless VPC endpoint in 2 Availability Zones, 5 GB processed | 47.03 |
 | Amazon Bedrock AgentCore Gateway web search | 2,400 queries (10 per run for Scout and Signals) | 16.80 |
 | Amazon Bedrock AgentCore Runtime | 730 module runs of about 25 minutes and 220 chat sessions of about 10 minutes, 2 GB each | 13.00 |
 | AWS WAF | 1 web ACL, 4 rules, 200,000 requests | 9.12 |
 | Amazon Bedrock Guardrails | 40,000 text units of content and prompt-attack filters, 20,000 of the sensitive information filter | 8.00 |
-| Amazon CloudWatch | 44 alarms reading 48 metrics, 1 dashboard; 2.3 GB of logs ingested (including WAF request logs), 10 GB stored | 6.25 |
+| Amazon CloudWatch | 45 alarms reading 49 metrics, 1 dashboard; 2.3 GB of logs ingested (including WAF request logs), 10 GB stored | 6.35 |
 | AWS Key Management Service (AWS KMS) | 2 customer managed keys, 200,000 requests | 2.60 |
-| AWS Lambda | 8,640 sweep runs, 150,000 API requests, indexer, crawler and run functions (arm64) | 1.45 |
+| AWS Lambda | 8,640 sweep runs, 43,200 index drains, 150,000 API requests, crawler and run functions (arm64) | 2.04 |
 | Amazon Bedrock AgentCore Memory, Gateway, Browser, Code Interpreter | 2,200 memory events, 2,400 tool calls, 10 browser hours | 1.21 |
 | Amazon DynamoDB | On demand: 300,000 write and 3 million read request units, 1 GB with point-in-time recovery | 0.85 |
 | Amazon S3 | 2 GB stored, 250,000 requests | 0.40 |
 | Amazon Bedrock (Titan Text Embeddings V2) | 15 million tokens | 0.30 |
 | AWS X-Ray | 160,000 traces (first 100,000 free) | 0.30 |
 | Amazon API Gateway | 150,000 HTTP API requests | 0.15 |
-| Amazon S3 Vectors | 0.3 GB stored, 30,000 queries | 0.15 |
 | AWS Step Functions | 3,650 state transitions | 0.09 |
 | Amazon SNS, Amazon SQS, Amazon EventBridge | Alarm notifications, dead-letter queues, one schedule | 0.01 |
 | Amazon Cognito | 10 monthly active users, Essentials | 0.00 |
 | Amazon CloudFront | Within the free allowance | 0.00 |
-| **Total** | | **299.68** |
+| **Total** | | **670.69** |
 
 ## Prerequisites
 
@@ -271,7 +286,7 @@ Install these tools:
 
 | Tool | Version | Check |
 |---|---|---|
-| [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) | a current v2 release with the `s3vectors` and `bedrock-agentcore-control` commands (the scripts check) | `aws --version` |
+| [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) | a current v2 release with the `neptunedata`, `opensearchserverless` and `bedrock-agentcore-control` commands (the scripts check) | `aws --version` |
 | Python | 3.12 or later | `python3 --version` |
 | [uv](https://docs.astral.sh/uv/getting-started/installation/) | current | `uv --version` |
 | Node.js | 20 or later | `node --version` |
@@ -302,8 +317,8 @@ proceeding.
 
 - **Permissions.** Credentials for the target account that can bootstrap the AWS CDK and create
   the resources in this sample (IAM roles and policies, CloudFront, WAF, Cognito, API Gateway,
-  Lambda (functions **and function URLs**), Step Functions, EventBridge, DynamoDB, S3, S3 Vectors,
-  KMS, SQS, SNS, CloudWatch (logs, metrics, alarms and dashboards), **AWS X-Ray**, SSM (reading the
+  Lambda (functions **and function URLs**), Step Functions, EventBridge, DynamoDB, S3, **Amazon VPC**
+  (a VPC with a NAT gateway), **Amazon Neptune**, **Amazon OpenSearch Serverless**, KMS, SQS, SNS, CloudWatch (logs, metrics, alarms and dashboards), **AWS X-Ray**, SSM (reading the
   CDK bootstrap version parameter), Amazon Bedrock and Bedrock AgentCore; **AWS Budgets** when you
   set `AIR_MONTHLY_BUDGET_USD`, and **AWS Backup** when you set `AIR_BACKUP`. An administrator role
   is the simplest choice. CDK bootstrap gives CloudFormation the `AdministratorAccess` policy by
@@ -341,20 +356,22 @@ several copies, raise module budgets or schedule many modules at once; request i
 | Amazon Bedrock AgentCore Runtime | Active session workloads per account (default 5,000 in us-east-1 and us-west-2, 2,500 elsewhere), shared with every other agent in the account | Each module run and each open chat conversation holds one session; `AccountSessions` fires at 80% of the default quota, and `ModuleRuntimeSessions` and `ChatRuntimeSessions` at 80 sessions of this deployment's own |
 | Amazon Bedrock AgentCore Browser and Code Interpreter | Concurrent sessions per account | Each granted run that uses them holds a session; raising Scout's concurrency raises browser sessions |
 | Amazon Bedrock AgentCore Gateway | Web-search requests per second | Several modules searching at once share it |
-| Amazon S3 Vectors | Requests per second per vector index | Every search, every indexed graph change and knowledge base retrieval |
+| Amazon Neptune | Serverless capacity: the cluster's maximum is 16 NCU | Several module runs reading the graph at once scale it up; past 16 NCU queries queue |
+| Amazon OpenSearch Serverless | OCUs per account for indexing and for search (default 50 each) | Shared with every other collection in the account and Region |
+| Amazon VPC | VPCs, NAT gateways and Elastic IP addresses per Region (defaults 5, 5 per Availability Zone, 5) | Each deployment creates one VPC with one NAT gateway and its Elastic IP |
 | AWS Step Functions | `SendTaskHeartbeat` and `StartExecution` request rates | Each running module sends a heartbeat every minute |
 | AWS Lambda | Concurrent executions per Region (1,000 in an established account; a new account often starts at 10, which is why `AIR_RESERVED_CONCURRENCY` is off by default -- reserving any of 10 makes the deployment fail) | Shared with every other function in the account |
 | Amazon Cognito | User pools per account; email sending with the Cognito default email (50 per day) | The stack sends invitations with the Cognito default sender; inviting more than 50 users a day needs Amazon SES, which this sample does not configure for invitations |
 | AWS WAF | Web ACLs per account in `us-east-1` | Each deployment creates one |
 
 Run `aws service-quotas list-service-quotas --service-code bedrock` (or `bedrock-agentcore`,
-`s3vectors`, `states`) to see your current quotas.
+`aoss`, `neptune`, `vpc`, `states`) to see your current quotas.
 
 ### Supported Regions
 
 This sample was tested in **US East (N. Virginia) `us-east-1`** and **US West (Oregon)
 `us-west-2`**. It can run in any Region that offers Amazon Bedrock AgentCore Runtime, Memory and
-Gateway, Amazon S3 Vectors, Amazon Bedrock Knowledge Bases, Amazon Titan Text Embeddings V2 and
+Gateway, Amazon Neptune Serverless, Amazon OpenSearch Serverless, Amazon Bedrock Knowledge Bases, Amazon Titan Text Embeddings V2 and
 the models you choose.
 
 - CloudFront only accepts AWS WAF web ACLs created in `us-east-1`. Outside `us-east-1`, `deploy.sh`
@@ -392,7 +409,7 @@ the models you choose.
     | `AIR_AGENT_LOG_RETENTION_DAYS` | `30` | Retention of the two AgentCore runtime log groups, which hold chat questions and text from fetched pages. |
     | `AIR_CHAT_MODEL` | `sonnet-5-5` | The chat assistant's model, a key from the model catalog (for example `haiku-4-5`). |
     | `AIR_MONTHLY_BUDGET_USD` | `0` (none) | Creates two AWS Budgets with this monthly limit, each alerting the alarm topic at 80% of actual and 100% of forecast spend: `<prefix>-insights-radar-<region>-account` sees the whole account's spend, model invocations included, and `<prefix>-insights-radar-<region>` only spend tagged `deployment=<prefix>`, which leaves out model invocations (the `global.` inference profiles carry no tag) and reports 0 until **deployment** is activated as a cost allocation tag. |
-    | `AIR_BACKUP` | `false` | `true` adds an AWS Backup plan: daily recovery points of both tables and the assets bucket, kept 120 days. |
+    | `AIR_BACKUP` | `false` | `true` adds an AWS Backup plan: daily recovery points of the Neptune cluster, the operations table and the assets bucket, kept 120 days. |
     | `AIR_PRICE_CLASS` | `100` | CloudFront price class: `100` (North America and Europe), `200` (adds Asia, the Middle East and Africa) or `All`. |
     | `AIR_WAF_RATE_LIMIT` | `2000` | AWS WAF requests per 5 minutes per source IP before blocking. Everyone behind one NAT address shares one limit; raise it if users see "Too many requests from this network address" (a 429 from WAF). |
     | `AIR_GUARDRAIL_GENERATION` | `1` | Raise it by one to recreate the Bedrock guardrail when it was deleted outside CloudFormation (runs then fail with "The guardrail identifier or version provided in the request does not exist"). The new guardrail is named `<prefix>-guardrail-<n>`. |
@@ -418,7 +435,7 @@ the models you choose.
     - checks that `aws`, `uv`, `node`, `npm` and `python3` are installed, at the versions above;
     - prints the account, Region, stack and options, and stops on a stack that is being changed or
       that failed to roll back, with the command that fixes it;
-    - checks that AgentCore and S3 Vectors are offered in the Region, and warns when the default
+    - checks that AgentCore, Neptune and OpenSearch Serverless are offered in the Region, and warns when the default
       model or Titan Text Embeddings V2 is not available to the account;
     - builds the Lambda bundle, the AgentCore agent bundle and the web app (`deployment/build.py`);
     - bootstraps the AWS CDK in your Region and in `us-east-1` if needed;
@@ -647,13 +664,17 @@ name and tool list in `mcp/deployment.json` instead of the environment. See
     the list to `build/purge-<stack>-<region>.json`, and deletes nothing until you type the stack
     name. Without `--stack` it uses the stack `AIR_PREFIX` names. `--yes` skips the question and
     is accepted only with `--stack`. It deletes the main stack and, outside `us-east-1`, the edge
-    stack after it. Even with `AIR_RETAIN_DATA=true` the stack deletes the S3 Vectors indexes, the
-    knowledge base, the chat history (AgentCore Memory) and the runtimes: a new deployment does not
-    re-index existing data into search.
+    stack after it. Even with `AIR_RETAIN_DATA=true` the stack deletes the Neptune cluster (keeping a
+    final snapshot of it), the OpenSearch Serverless collection, the knowledge base, the chat history
+    (AgentCore Memory) and the runtimes. With `AIR_RETAIN_DATA=true` the script first turns off the
+    cluster's deletion protection, after you confirm, so the stack can snapshot and delete it.
 
 2. If you deployed with `AIR_RETAIN_DATA=true` (the default), these resources are kept so you do not
    lose data, and you delete them yourself after exporting what you need:
-    - the two DynamoDB tables (deletion protection is on: turn it off first);
+    - the DynamoDB operations table (deletion protection is on: turn it off first);
+    - the final snapshot CloudFormation takes of the Neptune cluster (`aws neptune
+      describe-db-cluster-snapshots --snapshot-type manual` lists it); restore it into a new cluster to recover the graph, then run a full
+      re-index (`{"reindex": "all"}` on the `Indexer` function) to rebuild search;
     - the assets bucket `<prefix>-assets-<account>-<region>`, the site bucket and the access-log
       bucket (empty them, including object versions, before deleting);
     - the Cognito user pool `<prefix>-users` (deletion protection is on: turn it off first);
@@ -677,7 +698,7 @@ name and tool list in `mcp/deployment.json` instead of the environment. See
     vault, every recovery point in it, and then the key.
 
 3. To delete them in the same step, run `./deployment/destroy.sh --stack <stack> --purge`. Before anything is
-   deleted it lists the stack's tables, buckets, user pool, keys, vector bucket, log groups and secrets,
+   deleted it lists the stack's table, Neptune cluster and its snapshots, buckets, user pool, keys, log groups and secrets,
    including the log groups that AWS Lambda and AgentCore Runtime create for the stack's functions
    and agents, and asks you to type the stack name; afterwards it turns off deletion protection,
    empties every bucket version and deletes them, and schedules the KMS keys for deletion after 7

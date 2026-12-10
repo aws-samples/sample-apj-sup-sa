@@ -411,6 +411,9 @@ class DeployConfig:
     monthly_budget_usd: int = 0  # 0: no AWS Budget
     reserved_concurrency: bool = False
     backup_plan: bool = False
+    # An upgrade from 1.0: keep its DynamoDB graph table (same logical ID, unchanged) so the seed can
+    # import it into Neptune. deploy.sh sets it when the stack has the table.
+    legacy_graph_table: bool = False
     # Validation stacks: create the first admin without an email.
     suppress_invitation: bool = False
     # The e2e suite signs test users in with SRP on the MCP client; off, both clients allow only the
@@ -466,6 +469,9 @@ class DeployConfig:
     # An IAM OIDC provider for mcp_issuer the account already has (IAM allows one per URL per account):
     # used instead of creating one. Its client id list must hold mcp_audience; that is set where it lives.
     mcp_provider_arn: str | None = None
+    # mcpIssuer may differ from oidcIssuer only when the operator states that its sub is the same user id the
+    # web app's provider gives the same person (mcpIssuerSharesUsers=true).
+    mcp_issuer_shares_users: bool = False
     # Digest delivery to Slack and email (context ``digestDelivery``); all off by default.
     digest: DigestDelivery = field(default_factory=DigestDelivery)
 
@@ -522,6 +528,7 @@ class DeployConfig:
                 "monthlyBudgetUsd": str(self.monthly_budget_usd),
                 "reservedConcurrency": str(self.reserved_concurrency).lower(),
                 "backupPlan": str(self.backup_plan).lower(),
+                "legacyGraphTable": str(self.legacy_graph_table).lower(),
                 "suppressInvitation": str(self.suppress_invitation).lower(),
                 "e2eSignIn": str(self.e2e_sign_in).lower(),
                 **({"seed": self.seed} if self.seed else {}),
@@ -560,6 +567,9 @@ class DeployConfig:
                         "mcpIssuer": self.mcp_issuer or "",
                         "mcpAudience": self.mcp_audience or "",
                         "mcpProviderArn": self.mcp_provider_arn or "",
+                        "mcpIssuerSharesUsers": str(
+                            self.mcp_issuer_shares_users
+                        ).lower(),
                     }
                     if self.mcp_web_identity
                     else {}
@@ -772,10 +782,16 @@ class DeployConfig:
                 )
             # The account an MCP session acts as is named after the token's sub (<oidcProviderName>_<sub>), and
             # a sub is only an id at the issuer that set it: a token from another issuer could name another user.
-            if issuer is None or mcp_issuer != issuer.removesuffix("/"):
+            # An operator whose second issuer gives each person the same id as the web app's provider (one
+            # company directory behind both) says so with mcpIssuerSharesUsers=true.
+            shares_users = _flag(get, "mcpIssuerSharesUsers", False)
+            if issuer is None or (
+                mcp_issuer != issuer.removesuffix("/") and not shares_users
+            ):
                 raise ValueError(
                     "mcpIssuer must be oidcIssuer (without a trailing slash): the MCP session acts as the account"
-                    " named after the token's sub, which identifies a user only at the web app's own provider"
+                    " named after the token's sub, which identifies a user only at the web app's own provider."
+                    " Set mcpIssuerSharesUsers=true only if mcpIssuer gives each person the same id as oidcIssuer"
                 )
             if mcp_audience is None or not _OIDC_CLIENT.fullmatch(mcp_audience):
                 raise ValueError(
@@ -810,6 +826,7 @@ class DeployConfig:
             monthly_budget_usd=int(budget_raw),
             reserved_concurrency=_flag(get, "reservedConcurrency", False),
             backup_plan=_flag(get, "backupPlan", False),
+            legacy_graph_table=_flag(get, "legacyGraphTable", False),
             suppress_invitation=_flag(get, "suppressInvitation", False),
             e2e_sign_in=_flag(get, "e2eSignIn", False),
             deletion_protection=None
@@ -832,5 +849,7 @@ class DeployConfig:
             mcp_issuer=mcp_issuer,
             mcp_audience=mcp_audience,
             mcp_provider_arn=mcp_provider,
+            mcp_issuer_shares_users=bool(mcp_issuer)
+            and _flag(get, "mcpIssuerSharesUsers", False),
             digest=DigestDelivery.parse(get("digestDelivery")),
         )

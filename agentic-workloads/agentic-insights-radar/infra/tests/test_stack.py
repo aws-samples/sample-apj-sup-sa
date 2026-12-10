@@ -84,6 +84,54 @@ def test_every_lambda_function_carries_the_shared_lambda_skips(
     assert functions <= checkov["CKV_AWS_117"]
 
 
+def test_every_function_that_reaches_the_graph_or_search_runs_in_the_vpc(
+    default: Synth,
+) -> None:
+    """Neptune and the OpenSearch Serverless VPC endpoint accept connections from the VPC's client security
+    group only: a function granted either outside the VPC fails every call once deployed."""
+    # Each role's statements, from every policy attached to it.
+    by_role: dict[str, str] = {}
+    for policy in default.props("AWS::IAM::Policy"):
+        for role in policy.get("Roles", []):
+            if isinstance(role, dict) and "Ref" in role:
+                by_role[role["Ref"]] = by_role.get(role["Ref"], "") + json.dumps(
+                    policy["PolicyDocument"]
+                )
+    reaching = []
+    for lid, fn in default.resources("AWS::Lambda::Function").items():
+        role = fn["Properties"].get("Role", {})
+        role_id = role.get("Fn::GetAtt", [""])[0] if isinstance(role, dict) else ""
+        granted = by_role.get(role_id, "")
+        if "neptune-db:" in granted or "aoss:APIAccessAll" in granted:
+            reaching.append(lid)
+            assert fn["Properties"].get("VpcConfig"), lid
+    # Lambda refuses to create a VPC function whose role may not create its network interfaces (the first
+    # real deploy of the VPC failed at SearchIndexCreator): every one has the VPC access policy on its role.
+    roles = default.resources("AWS::IAM::Role")
+    for lid, fn in default.resources("AWS::Lambda::Function").items():
+        if not fn["Properties"].get("VpcConfig"):
+            continue
+        role = roles[fn["Properties"]["Role"]["Fn::GetAtt"][0]]
+        assert "AWSLambdaVPCAccessExecutionRole" in json.dumps(
+            role["Properties"].get("ManagedPolicyArns")
+        ), lid
+    # The two functions that fetch web pages stay outside it: a fetch past UrlGuard has no private
+    # address to reach (threat model T7, T23).
+    for lid, fn in default.resources("AWS::Lambda::Function").items():
+        if lid.startswith(("BackendCrawler", "BackendWatch")) and "Role" not in lid:
+            assert "VpcConfig" not in fn["Properties"], lid
+            assert lid not in reaching, lid
+    names = {lid.rstrip("0123456789ABCDEF") for lid in reaching}
+    assert {
+        "BackendApiHandler",
+        "BackendAgentTools",
+        "BackendFinalize",
+        "BackendSweep",
+        "BackendIndexer",
+        "BackendSeed",
+    } <= names, names
+
+
 def test_description_names_the_sample(default: Synth) -> None:
     assert default.template.to_json()["Description"] == DESCRIPTION
     assert DESCRIPTION.startswith("Agentic Insights Radar on AWS (sample) v")
@@ -184,7 +232,7 @@ def test_buckets_are_encrypted_private_and_tls_only(default: Synth) -> None:
 
 def test_tables_use_kms_and_point_in_time_recovery(default: Synth) -> None:
     tables = default.props("AWS::DynamoDB::GlobalTable")
-    assert len(tables) == 2
+    assert len(tables) == 1  # the operational records; the graph is in Neptune
     for t in tables:
         assert t["SSESpecification"] == {"SSEEnabled": True, "SSEType": "KMS"}
         assert all(
@@ -351,8 +399,8 @@ def test_asynchronous_failures_are_kept_and_alarmed(default: Synth) -> None:
     ]
     assert crawler["DeadLetterConfig"]["TargetArn"]
     rules = default.props("AWS::Events::Rule")
-    # The sweep and the source watcher: both keep their failed events.
-    assert len(rules) == 2 and all(
+    # The sweep, the source watcher and the search indexer: all keep their failed events.
+    assert len(rules) == 3 and all(
         r["Targets"][0]["DeadLetterConfig"]["Arn"] for r in rules
     )
     (watch,) = [
@@ -367,6 +415,64 @@ def test_asynchronous_failures_are_kept_and_alarmed(default: Synth) -> None:
     assert (
         "A documentation crawl or a scheduled sweep failed after its retries" in alarms
     )
+
+
+def test_the_knowledge_base_can_write_only_its_own_index(default: Synth) -> None:
+    import json
+
+    roles = default.resources("AWS::IAM::Role")
+    (kb_role,) = [k for k in roles if k.startswith("SearchKnowledgeBaseRole")]
+    (policy,) = default.props("AWS::OpenSearchServerless::AccessPolicy")
+    # The policy is a Fn::Join of literal JSON and role ARN tokens; resolve the tokens to their logical ids.
+    parts = policy["Policy"]["Fn::Join"][1]
+    text = "".join(
+        p if isinstance(p, str) else f"<{p['Fn::GetAtt'][0]}>" for p in parts
+    )
+    rules = json.loads(text)
+    holding = [r for r in rules if f"<{kb_role}>" in r["Principal"]]
+    assert len(holding) == 1
+    (index_rule,) = [x for x in holding[0]["Rules"] if x["ResourceType"] == "index"]
+    (resource,) = index_rule["Resource"]
+    assert resource.endswith(
+        "/knowledge"
+    )  # not index/<collection>/*, which holds the graph's nodes
+    assert "aoss:CreateIndex" not in index_rule["Permission"]
+    # The readers (the API, the agent tools) query the graph's index only (security review 1af13d3).
+    (reading,) = [
+        r
+        for r in rules
+        if r["Rules"][0]["Permission"] == ["aoss:DescribeIndex", "aoss:ReadDocument"]
+    ]
+    assert [
+        r["Resource"] for r in reading["Rules"] if r["ResourceType"] == "index"
+    ] == [[resource.removesuffix("/knowledge") + "/nodes"]]
+    # The indexing functions write the graph's index only, and make no index (code review 72418f2 #3).
+    (writing,) = [
+        r
+        for r in rules
+        if r["Rules"][0]["Permission"]
+        == ["aoss:DescribeIndex", "aoss:ReadDocument", "aoss:WriteDocument"]
+    ]
+    assert [
+        r["Resource"] for r in writing["Rules"] if r["ResourceType"] == "index"
+    ] == [[resource.removesuffix("/knowledge") + "/nodes"]]
+    wildcard = [
+        r
+        for r in rules
+        if any(x["Resource"][0].endswith("/*") for x in r["Rules"]) and r is not writing
+    ]
+    assert len(wildcard) == 1 and len(wildcard[0]["Principal"]) == 1
+    assert not set(wildcard[0]["Principal"]) & set(writing["Principal"])
+
+
+def test_a_silent_indexer_raises_the_backlog_alarm(default: Synth) -> None:
+    # Every drain publishes OutboxAgeSeconds (0 when idle), so missing data means the indexer stopped.
+    by_metric = {
+        a.get("MetricName"): a for a in default.props("AWS::CloudWatch::Alarm")
+    }
+    assert by_metric["OutboxAgeSeconds"]["TreatMissingData"] == "breaching"
+    others = [a for m, a in by_metric.items() if m != "OutboxAgeSeconds"]
+    assert others and all(a["TreatMissingData"] == "notBreaching" for a in others)
 
 
 def test_state_machine_logs_everything_and_traces(default: Synth) -> None:
@@ -1565,3 +1671,93 @@ def test_api_answers_keep_their_own_security_headers(default: Synth) -> None:
     assert dist["DistributionConfig"]["DefaultCacheBehavior"][
         "ResponseHeadersPolicyId"
     ] == {"Ref": spa_id}
+
+
+def test_an_upgrade_from_1_0_keeps_its_graph_table_for_the_seed_to_import(
+    default: Synth, bundles: None
+) -> None:
+    """deploy.sh passes legacyGraphTable=true when the stack has release 1.0's graph table: the table
+    stays under its logical ID, unchanged, and only the Seed may read it (graph/legacy.py)."""
+    from tests.conftest import synth
+
+    assert not [
+        lid
+        for lid in default.resources("AWS::DynamoDB::GlobalTable")
+        if lid.startswith("DataGraphTable")
+    ]
+    upgrade = synth(legacyGraphTable="true")
+    ((lid, table),) = [
+        (lid, t)
+        for lid, t in upgrade.resources("AWS::DynamoDB::GlobalTable").items()
+        if lid.startswith("DataGraphTable")
+    ]
+    props = table["Properties"]
+    assert props["StreamSpecification"] == {
+        "StreamViewType": "NEW_AND_OLD_IMAGES"
+    }  # as 1.0 had it
+    assert [k["AttributeName"] for k in props["KeySchema"]] == ["pk", "sk"]
+    assert table["UpdateReplacePolicy"] == "Retain"
+    assert (
+        table["DeletionPolicy"] == "RetainExceptOnCreate"
+    )  # as 1.0 had it (retainData=true)
+    # The Seed knows its name and may scan it; no other function is granted it.
+    readers = []
+    for fid, fn in upgrade.resources("AWS::Lambda::Function").items():
+        env = fn["Properties"].get("Environment", {}).get("Variables", {})
+        if "AIR_LEGACY_GRAPH_TABLE" in env:
+            readers.append(fid)
+            assert env["AIR_LEGACY_GRAPH_TABLE"] == {"Ref": lid}
+    assert [r.rstrip("0123456789ABCDEF") for r in readers] == ["BackendSeed"]
+    granted = [
+        s
+        for p in upgrade.props("AWS::IAM::Policy")
+        for s in p["PolicyDocument"]["Statement"]
+        if lid in json.dumps(s.get("Resource"))
+    ]
+    assert granted and all(
+        set(s["Action"] if isinstance(s["Action"], list) else [s["Action"]])
+        <= {"dynamodb:Scan", "dynamodb:DescribeTable"}
+        for s in granted
+    )
+
+
+def test_search_access_refuses_a_second_seal_and_a_function_without_a_role() -> None:
+    """The data access policy is written once, after every grant; a grant to a function with no role
+    (an imported one) would leave it out of the policy, so it is refused."""
+    import aws_cdk as cdk
+    from aws_cdk import aws_ec2 as ec2
+    from aws_cdk import aws_kms as kms
+    from aws_cdk import aws_lambda as lambda_
+    from aws_cdk import aws_s3 as s3
+
+    from insights_radar_infra.search import Search
+
+    stack = cdk.Stack(
+        cdk.App(), "S", env=cdk.Environment(account="111122223333", region="us-east-1")
+    )
+    vpc = ec2.Vpc(stack, "V", max_azs=2, nat_gateways=0)
+    sg = ec2.SecurityGroup(stack, "G", vpc=vpc)
+    search = Search(
+        stack,
+        "Search",
+        "p",
+        kms.Key(stack, "K"),
+        s3.Bucket(stack, "B"),
+        vpc,
+        ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_ISOLATED),
+        sg,
+    )
+    imported = lambda_.Function.from_function_attributes(
+        stack,
+        "F",
+        function_arn="arn:aws:lambda:us-east-1:111122223333:function:f",
+        same_environment=True,
+    )
+    for grant in (search.grant_read, search.grant_write):
+        with pytest.raises(ValueError, match="no role"):
+            grant(imported)  # type: ignore[arg-type]
+    search.seal()  # no readers: the writers' rule and the knowledge base's own index
+    rules = json.loads(search.access.policy)  # type: ignore[union-attr]
+    assert len(rules) == 2
+    with pytest.raises(RuntimeError, match="already sealed"):
+        search.seal()

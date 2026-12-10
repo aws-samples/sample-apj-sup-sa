@@ -44,7 +44,7 @@ from insights_radar.core.ratelimit import DailyQuota, RateLimiter
 from insights_radar.core.urls import UrlGuard
 from insights_radar.graph.ask import GraphAsk
 from insights_radar.graph.model import node_type_of
-from insights_radar.graph.moderation import MAX_DELETE_EDGES, NodeRemoval
+from insights_radar.graph.moderation import MAX_DELETE_EDGES, MAX_MERGE_EDGES, MAX_SYNC_DRAFTS, NodeRemoval
 from insights_radar.graph.registry import ENTITIES, NodeType, Registry
 from insights_radar.graph.sample import RADAR_SLUG, SampleData
 from insights_radar.identity.policy import Action, Policy
@@ -494,8 +494,10 @@ def build_router(ctx: Any) -> Router:
             raise NoAccountError("sign in to the web app once before using this client") from err
         except ClientError as err:
             # As LiveRoles does: Cognito throttling keeps the last confirmed answer for a bounded grace
-            # period, as a viewer only (a role that cannot be confirmed is not trusted). A disabled
-            # account is never cached, so it is never softened.
+            # period, as a viewer only (a role that cannot be confirmed is not trusted). An account found
+            # disabled is never cached; one disabled after its last confirmation keeps viewer access for at
+            # most LIVE_ROLE_TTL + THROTTLE_GRACE_SECONDS while Cognito throttles, the browser path's bound
+            # too (code review ddb340c #6, accepted).
             code = err.response.get("Error", {}).get("Code")
             if code not in ("TooManyRequestsException", "ThrottlingException") or hit is None:
                 raise
@@ -1474,16 +1476,21 @@ def build_router(ctx: Any) -> Router:
         node_type_of(into)
         apply = b.flag("apply", required=False, default=False)
         node = ctx.graph.get(node_id)
-        if node.degree > MAX_DELETE_EDGES:
-            # Moving every edge must finish within one request, like a delete.
+        # Moving every edge must finish within one request (code review a30a66e #2); only the rerun that finishes a
+        # merge whose names have moved is never refused for its size (code review 0158793 #2).
+        if node.degree > MAX_MERGE_EDGES and not ctx.graph.resumes_merge(node_id, into):
             raise ConflictError(
-                f"this entity has more than {MAX_DELETE_EDGES} links; unlink some or merge the other way round",
-                {"limit": MAX_DELETE_EDGES},
+                f"this entity has more than {MAX_MERGE_EDGES} links; unlink some or merge the other way round",
+                {"limit": MAX_MERGE_EDGES},
             )
         # A duplicate hidden from viewers (a legacy unstamped node from a private writer too) makes the kept entity
         # private (security review r66).
         hidden = private_hider(ctx.modules.private_writer_slugs())(node)
-        report = ctx.graph.merge_entity(node_id, into, p.email or p.actor, apply=apply, private=hidden)
+        # Its votes and working-on marks (with emails) go before the node does, as with a delete, so none outlive
+        # it even if the request is cut short (code review c71b334 #4, 83214ad #1).
+        report = ctx.graph.merge_entity(
+            node_id, into, p.email or p.actor, apply=apply, private=hidden, before_delete=ctx.insights.purge
+        )
         if apply:
             audit(
                 p,
@@ -1495,6 +1502,10 @@ def build_router(ctx: Any) -> Router:
                     "dropped": len(report["dropped"]),
                     # Edges taken on to a half-merged neighbour's kept entity (code review r72).
                     "redirected": len(report["redirected"]),
+                    "into_not_filled": report.get("into_not_filled"),  # code review 5f2c465 #1
+                    "resumed": bool(report.get("resumed")),  # a rerun of a part-done merge (code review 13fe7df #4)
+                    # Nodes left linking the deleted duplicate (code review 02686e3 #4).
+                    "descriptions_kept": report.get("descriptions_kept", []),
                 },
             )
         return ok(report)
@@ -1506,7 +1517,8 @@ def build_router(ctx: Any) -> Router:
         node_id = _node_id(req.path_params)
         node = ctx.graph.get(node_id)
         removal = NodeRemoval.of(ctx)
-        if node.degree > MAX_DELETE_EDGES:
+        many_drafts = node.type is NodeType.CONTENT_IDEA and removal.has_drafts(node_id, MAX_SYNC_DRAFTS)
+        if node.degree > MAX_DELETE_EDGES or many_drafts:  # an idea's many drafts too (code review c71b334 #1)
             # Too many links to take apart within one request: queued, and the sweep prunes it a batch at a
             # time. A 409 asking to "unlink some first" left an entity any evidence-writing module had
             # linked 501 times undeletable (B3-069).

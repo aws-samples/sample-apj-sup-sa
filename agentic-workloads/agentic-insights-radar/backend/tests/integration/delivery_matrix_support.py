@@ -228,8 +228,8 @@ class Person:
 class MatrixContext(TestContext):
     __test__ = False
 
-    def __init__(self, graph_table: Any, ops_table: Any, clock: FixedClock, mode: Mode) -> None:
-        super().__init__(graph_table, ops_table, clock)
+    def __init__(self, cypher: Any, ops_table: Any, clock: FixedClock, mode: Mode) -> None:
+        super().__init__(cypher, ops_table, clock)
         self.sqs = FakeSqs()
         self.settings = replace(self.settings, digest=mode.config, identity_provider=PROVIDER)
         self.delivery_outlets = MatrixOutlets(self)
@@ -427,14 +427,14 @@ class World:
 
 
 def build_world(
-    graph_table: Any,
+    cypher: Any,
     ops_table: Any,
     clock: FixedClock,
     monkeypatch: pytest.MonkeyPatch,
     mode: str = "full",
     channels: tuple[tuple[str, str], ...] = ((CHANNEL, CHANNEL_LABEL),),
 ) -> World:
-    ctx = MatrixContext(graph_table, ops_table, clock, MODES[mode])
+    ctx = MatrixContext(cypher, ops_table, clock, MODES[mode])
     people: dict[str, Person] = {}
     for i, role in enumerate(("viewer", "editor", "admin", "disabled")):
         pool_role = {"editor": Role.EDITOR, "admin": Role.ADMIN}.get(role, Role.VIEWER)

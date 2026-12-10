@@ -13,8 +13,8 @@ from tests.integration.harness import CALLER_ARN, CHAT_CALLER_ARN, Client, TestC
 
 
 @pytest.fixture
-def api(graph_table: Any, ops_table: Any, clock: FixedClock) -> Client:
-    return Client(Application(TestContext(graph_table, ops_table, clock)))
+def api(cypher: Any, ops_table: Any, clock: FixedClock) -> Client:
+    return Client(Application(TestContext(cypher, ops_table, clock)))
 
 
 def _report(api: Client, arn: str | None, **usage: Any) -> tuple[int, Any]:

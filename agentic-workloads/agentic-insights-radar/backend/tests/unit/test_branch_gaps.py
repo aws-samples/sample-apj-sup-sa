@@ -13,7 +13,7 @@ import pytest
 from insights_radar.api import workers
 from insights_radar.api.app import Application
 from insights_radar.core.clock import FixedClock
-from insights_radar.core.errors import ConflictError
+from insights_radar.core.errors import ConflictError, RateLimitedError
 from insights_radar.core.html import HtmlSanitizer
 from insights_radar.graph.model import Node
 from insights_radar.graph.registry import EdgeType, NodeType
@@ -55,12 +55,64 @@ def test_group_listings_follow_pages(aws: Any) -> None:
         users.set_enabled(b.username, False)  # b is now the only admin
 
 
+class _NoEmailsLeft:
+    """Cognito with its daily invitation email quota used up (or, given a message, another limit)."""
+
+    def __init__(self, real: Any, message: str = "Exceeded daily email limit") -> None:
+        self._real = real
+        self._message = message
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "admin_create_user":
+
+            def refuse(**kw: Any) -> Any:
+                raise self._real.exceptions.LimitExceededException(
+                    {"Error": {"Code": "LimitExceededException", "Message": self._message}},
+                    "AdminCreateUser",
+                )
+
+            return refuse
+        return getattr(self._real, name)
+
+
+def test_an_invite_past_the_daily_email_limit_is_a_429(aws: Any) -> None:
+    # e2e 796c837: the quota came back as a bare 500.
+    c = boto3.client("cognito-idp", region_name="us-east-1")
+    pool = c.create_user_pool(PoolName="p")["UserPool"]["Id"]
+    with pytest.raises(RateLimitedError, match="daily allowance") as err:
+        UserAdmin(_NoEmailsLeft(c), pool).invite("late@example.com", Role.VIEWER)
+    assert err.value.status == 429 and err.value.details["code"] == "email_limit"
+    # Code review a30a66e #1, 9129496 #4: an hour's wait, not a minute, and not a guessed reset time.
+    from insights_radar.api.http import error_response
+
+    assert error_response(err.value).headers["Retry-After"] == "3600"
+
+
+def test_an_other_limit_that_names_the_email_attribute_is_not_the_email_quota(aws: Any) -> None:
+    # Code review 9129496 #5: "email" anywhere in the exception text was taken for the daily quota.
+    c = boto3.client("cognito-idp", region_name="us-east-1")
+    pool = c.create_user_pool(PoolName="p")["UserPool"]["Id"]
+    with pytest.raises(RateLimitedError, match="one of its limits"):
+        UserAdmin(_NoEmailsLeft(c, "Too many updates to the email attribute"), pool).invite(
+            "y@example.com", Role.VIEWER
+        )
+
+
+def test_an_invite_past_another_cognito_limit_is_not_called_the_email_quota(aws: Any) -> None:
+    # Code review a30a66e #4: "try again tomorrow, or set up SES" fixed nothing for any other limit.
+    c = boto3.client("cognito-idp", region_name="us-east-1")
+    pool = c.create_user_pool(PoolName="p")["UserPool"]["Id"]
+    with pytest.raises(RateLimitedError, match="one of its limits") as err:
+        UserAdmin(_NoEmailsLeft(c, "Too many requests for this resource"), pool).invite("x@example.com", Role.VIEWER)
+    assert err.value.details == {"code": "user_pool_limit"}
+
+
 def test_sanitizer_ignores_self_closing_non_br() -> None:
     assert HtmlSanitizer.sanitize("a<img src=x />b<br/>c") == "ab<br>c"
 
 
-def test_graph_branch_cases(graph_table: Any, clock: FixedClock) -> None:
-    repo = GraphRepository(graph_table, clock)
+def test_graph_branch_cases(cypher: Any, clock: FixedClock) -> None:
+    repo = GraphRepository(cypher, clock)
     a, _ = repo.upsert_entity(Node(id="", type=NodeType.TOPIC, title="Desks", attributes={"k": "v"}), "u")
     same, created = repo.upsert_entity(Node(id="", type=NodeType.TOPIC, title="desks", attributes={"k": "w"}), "u")
     assert not created and same.attributes == {"k": "v"} and same.version == 1
@@ -73,8 +125,8 @@ def test_graph_branch_cases(graph_table: Any, clock: FixedClock) -> None:
 
 
 @pytest.fixture
-def ctx(graph_table: Any, ops_table: Any, clock: FixedClock) -> TestContext:
-    return TestContext(graph_table, ops_table, clock)
+def ctx(cypher: Any, ops_table: Any, clock: FixedClock) -> TestContext:
+    return TestContext(cypher, ops_table, clock)
 
 
 def test_sweep_without_knowledge_base_or_finished_ingestion(ctx: TestContext) -> None:

@@ -87,8 +87,8 @@ class DigestContext(TestContext):
 
 
 @pytest.fixture
-def ctx(graph_table: Any, ops_table: Any, clock: FixedClock) -> DigestContext:
-    return DigestContext(graph_table, ops_table, clock)
+def ctx(cypher: Any, ops_table: Any, clock: FixedClock) -> DigestContext:
+    return DigestContext(cypher, ops_table, clock)
 
 
 @pytest.fixture(autouse=True)
@@ -163,8 +163,8 @@ def send(ctx: DigestContext, subject: str, delivery_id: str, count: int = 1) -> 
 # ---- off by default -------------------------------------------------------------------------------------------
 
 
-def test_everything_is_off_by_default(graph_table: Any, ops_table: Any, clock: FixedClock) -> None:
-    ctx = TestContext(graph_table, ops_table, clock)
+def test_everything_is_off_by_default(cypher: Any, ops_table: Any, clock: FixedClock) -> None:
+    ctx = TestContext(cypher, ops_table, clock)
     api = Client(Application(ctx))
     s, b, _ = api.call("GET", "/api/me/deliveries", role="viewer")
     assert s == 200 and b == {
@@ -1141,7 +1141,15 @@ def test_c5_a_directory_api_key_stored_later_is_picked_up_warm() -> None:
 def test_app_context_wires_delivery(monkeypatch: pytest.MonkeyPatch) -> None:
     from insights_radar.api.context import AppContext
 
-    settings = Settings.from_env({"DIGEST_SLACK_MODE": "bot", "DIGEST_SLACK_SECRET_ARN": "arn", "AIR_OPS_TABLE": "t"})
+    settings = Settings.from_env(
+        {
+            "DIGEST_SLACK_MODE": "bot",
+            "DIGEST_SLACK_SECRET_ARN": "arn",
+            "AIR_OPS_TABLE": "t",
+            "AIR_NEPTUNE_ENDPOINT": "db.example",
+            "AIR_SEARCH_ENDPOINT": "https://search.example",
+        }
+    )
     assert settings.digest.slack_channel
     app = AppContext(settings, request_scoped=True)
     assert app.request_scoped is True
@@ -1699,7 +1707,7 @@ def test_c18_a_test_send_that_fails_any_other_way_is_still_audited(
         rows.append((action, details))
 
     def broken(self: DeliveryRunner, dd: Any) -> Any:
-        raise RuntimeError("the graph table is down")
+        raise RuntimeError("the graph is down")
 
     monkeypatch.setattr(ctx.audit, "record", record)
     monkeypatch.setattr(DeliveryRunner, "prepare", broken)

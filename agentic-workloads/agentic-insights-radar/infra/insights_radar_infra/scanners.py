@@ -20,8 +20,10 @@ from constructs import IConstruct
 Skip = tuple[str, str, str]  # (tool, rule id, reason)
 
 _NO_VPC = (
-    "No VPC: the functions reach only AWS service endpoints and, for the crawler and the source watcher, the "
-    "public internet; there is nothing private to reach, and a VPC would add NAT cost and no isolation."
+    "Functions that read or write the graph or search run in the VPC's private subnets (the rule passes on "
+    "them); the rest (chat usage, run start, crawler, source watcher, digest scheduler and feedback) reach "
+    "only AWS service endpoints and, for the crawler and the watcher, the public internet, so a VPC adds "
+    "nothing private to reach."
 )
 _NO_RESERVED = (
     "No reserved concurrency by default: new accounts have a 10-execution regional quota, and reserving any "
@@ -46,9 +48,8 @@ SYNCHRONOUS: list[Skip] = [
         "checkov",
         "CKV_AWS_116",
         (
-            "Invoked synchronously (API Gateway, a function URL, Step Functions, a deploy-time trigger) or from a "
-            "DynamoDB stream with its own on-failure queue; the caller receives the error, so a "
-            "function-level DLQ would never receive anything."
+            "Invoked synchronously (API Gateway, a function URL, Step Functions, Cognito, a deploy-time trigger); "
+            "the caller receives the error, so a function-level DLQ would never receive anything."
         ),
     ),
 ]
@@ -114,14 +115,14 @@ LOG_BUCKET: list[Skip] = [
         ),
     ),
 ]
-# Synchronous or stream-driven solution functions (the asynchronous Crawler, Sweep, source Watch and
-# digest scheduler and feedback have DLQs; the digest sender's queue has its own).
+# Synchronous solution functions (the asynchronous Crawler, Indexer, Sweep, source Watch and digest
+# scheduler and feedback have DLQs; the digest sender's queue has its own).
 _SYNCHRONOUS_FUNCTIONS = (
     "BackendApiHandler",
     "BackendInvoke",
     "BackendFinalize",
-    "BackendIndexer",
     "BackendSeed",
+    "SearchIndexCreator",  # a deploy-time custom resource: CloudFormation waits for it
     "BackendAgentTools",
     "BackendChatUsage",
     "AuthPreToken",  # Cognito waits for it at every sign-in
@@ -131,6 +132,7 @@ _CDK_HELPERS = (
     "AWSCDKTriggerCustomResourceProvider",
     "CustomS3AutoDeleteObjectsCustomResourceProvider",
     "AWSCDKCfnUtilsProvider",
+    "CustomVpcRestrictDefaultSGCustomResourceProvider",  # ec2.Vpc(restrict_default_security_group)
     "AWS679f53fac002430cb0da5b7982bd2287",  # AwsCustomResource: the runtime log groups (agents.py)
 )
 # The exact policies that hold a Resource '*' statement or more than ten statements. A prefix such as
@@ -178,6 +180,7 @@ class ScannerSkips:
                 lambda lid: lid.startswith(
                     (
                         "BackendCrawler",
+                        "BackendIndexer",
                         "BackendSweep",
                         "BackendWatch",
                         "BackendDigestSchedule",

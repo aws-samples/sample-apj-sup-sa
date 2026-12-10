@@ -150,6 +150,7 @@ OPTIONS=(
   "mcpIssuer|AIR_MCP_ISSUER|"
   "mcpAudience|AIR_MCP_AUDIENCE|"
   "mcpProviderArn|AIR_MCP_PROVIDER_ARN|"
+  "mcpIssuerSharesUsers|AIR_MCP_ISSUER_SHARES_USERS|false"
   "digestDelivery|AIR_DIGEST_DELIVERY|"
 )
 DEPLOYED=""
@@ -226,7 +227,7 @@ for spec in "${OPTIONS[@]}"; do
   # Switches take only true or false, in any case: 0, no and yes used to mean different things for
   # different options, so AIR_WEB_SEARCH=0 left web search on while AIR_BACKUP=0 turned it off (P2-050).
   case "$key" in
-    retainData|webSearch|reservedConcurrency|backupPlan|suppressInvitation|oidcTrustEmail)
+    retainData|webSearch|reservedConcurrency|backupPlan|suppressInvitation|oidcTrustEmail|mcpIssuerSharesUsers)
       value="$(lower "$value")"
       [[ "$value" == true || "$value" == false ]] \
         || air_die "$key must be true or false, not '${!var:-$value}' (set $var=true or $var=false)" ;;
@@ -481,6 +482,21 @@ if [[ "$EXISTING" == true && -z "$(deployed webSearch)" && "$WEB_SEARCH_FROM_ENV
     SUMMARY=("${SUMMARY[@]/webSearch=true/webSearch=false}")
   fi
 fi
+# An upgrade from 1.0 keeps its DynamoDB graph table, unchanged, so the Seed can import it into Neptune;
+# without legacyGraphTable=true the new template would drop it (and with retainData=false delete it).
+# The stack's own resources decide, so it can never be lost by a missing variable. A failed lookup stops
+# the deploy for the same reason.
+LEGACY_GRAPH=false
+if [[ "$EXISTING" == true ]]; then
+  GRAPH_TABLE="$(aws cloudformation list-stack-resources --stack-name "$STACK" \
+                 --query "StackResourceSummaries[?starts_with(LogicalResourceId, 'DataGraphTable')].LogicalResourceId" \
+                 --output text)" || air_die "cannot list the resources of $STACK"
+  if [[ "$GRAPH_TABLE" == DataGraphTable* ]]; then
+    LEGACY_GRAPH=true
+    echo "Keeping the 1.0 graph table ($GRAPH_TABLE): the Seed imports it into Neptune (see Upgrading)."
+  fi
+fi
+ARGS+=(-c "legacyGraphTable=$LEGACY_GRAPH")
 
 # ---- Web-search gateways a failed delete left behind (r3 P3-002) ----------------------------------------
 # When AgentCore cannot delete a gateway, CloudFormation gives up on it and forgets it, but the gateway
@@ -555,13 +571,14 @@ printf '  %s\n' "${SUMMARY[@]}"
 if [[ "${OPT_retainData}" == false ]]; then
   echo "Data protection: OFF (retainData=false): deleting the stack deletes every table, bucket and document."
 else
-  echo "Data protection: on (retainData=true): tables and the user pool have deletion protection and are kept on delete."
+  echo "Data protection: on (retainData=true): tables, the user pool and the graph cluster have deletion protection; tables and the user pool are kept on delete, the graph as a final snapshot."
 fi
 
 # ---- Preflight: services and models in this Region ---------------------------------------------------
 if [[ "${AIR_SKIP_PREFLIGHT:-false}" != true ]]; then
   for check in "bedrock-agentcore-control list-agent-runtimes --max-results 1|Amazon Bedrock AgentCore" \
-               "s3vectors list-vector-buckets --max-results 1|Amazon S3 Vectors"; do
+               "neptune describe-db-clusters --max-records 20|Amazon Neptune" \
+               "opensearchserverless list-collections --max-results 1|Amazon OpenSearch Serverless"; do
     IFS='|' read -r cmd service <<<"$check"
     # shellcheck disable=SC2086  # the command is several words on purpose
     if ! ERR="$(aws $cmd 2>&1 >/dev/null)"; then

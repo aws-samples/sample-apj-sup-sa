@@ -2,28 +2,32 @@
 
 You are responsible for the cost of the AWS services used while running this sample. As of
 October 2026, the cost for running this sample with the default settings in the US East
-(N. Virginia) Region is approximately USD 300 per month for the
+(N. Virginia) Region is approximately USD 670 per month for the
 [typical deployment](#the-typical-deployment) below: 10 users and the six scheduled built-in
-modules turned on. About USD 16 of that is fixed; the rest scales with use and is capped by the
-token budgets. To check the estimate for your own workload, enter the dimensions in the tables
+modules turned on. About USD 350 of that is fixed, most of it the always-on floors of Amazon Neptune
+Serverless and Amazon OpenSearch Serverless; the rest scales with use and is capped by the token
+budgets. To check the estimate for your own workload, enter the dimensions in the tables
 below into the [AWS Pricing Calculator](https://calculator.aws/#/); model and AgentCore usage
 depend on your sources and questions more than on any setting.
 
 Prices below are AWS public list prices for US East (N. Virginia) `us-east-1`, read from the AWS Price List
-API in October 2026, before any Free Tier, credits or discounts. They change over time; check each
+API in October 2026 (Amazon Neptune, Amazon OpenSearch Serverless and Amazon VPC in December 2026), before
+any Free Tier, credits or discounts. They change over time; check each
 service's pricing page.
 
 ## Summary
 
 | Scenario | What it assumes | Monthly cost (USD) |
 |---|---|---|
-| Idle | Deployed, no modules enabled, nobody signed in | about 16 |
-| Light | Six scheduled modules at 10% of their budgets, 300 chat turns, 3 web searches per run | about 130 |
-| **Typical** | Six scheduled modules at 25% of their budgets, 1,100 chat turns, 10 drafts, 10 web searches per run | **about 300** |
-| At the default caps | Every module, drafts and chat spend their full daily budgets every day, 20 web searches per run | about 1,100 |
+| Idle | Deployed, no modules enabled, nobody signed in | about 350 |
+| Light | Six scheduled modules at 10% of their budgets, 300 chat turns, 3 web searches per run | about 480 |
+| **Typical** | Six scheduled modules at 25% of their budgets, 1,100 chat turns, 10 drafts, 10 web searches per run | **about 670** |
+| At the default caps | Every module, drafts and chat spend their full daily budgets every day, 20 web searches per run | about 1,500 |
 
-Amazon Bedrock model tokens are most of the bill. They are capped by the per-module and chat
-budgets; see [Controlling cost](#controlling-cost).
+Two lines make up most of the bill. The data layer's floors (Neptune Serverless at 1 NCU, OpenSearch
+Serverless at 1 OCU, the NAT gateway and the search VPC endpoint) cost about USD 335 a month whatever
+the use; Amazon Bedrock model tokens are the rest, capped by the per-module and chat budgets. See
+[Controlling cost](#controlling-cost).
 
 ## The typical deployment
 
@@ -46,12 +50,16 @@ budgets; see [Controlling cost](#controlling-cost).
 | AWS WAF | 1 web ACL | $5.00 per web ACL per month | 5.00 |
 | AWS WAF | 4 rules: the rate-based rule and 3 AWS managed rule groups (each counts as one rule) | $1.00 per rule per month | 4.00 |
 | AWS KMS | 2 customer managed keys (data key, run-token HMAC key) | $1.00 per key per month | 2.00 |
-| Amazon CloudWatch | 44 standard-resolution alarms (2 for each of 9 functions, 8 for runs, queues, the indexer, the API and the workspace rate ceiling, 4 for the two agent tool gates' function URLs, 10 for the two runtimes, 1 for the account's AgentCore sessions, 1 for the web-search gateway, 2 for the edge in a `us-east-1` deployment) reading 48 metrics: the four rate alarms (the HTTP API's and the two tool gates' 4xx rates, CloudFront's 5xx rate) each read two; and 1 dashboard | $0.10 per alarm metric per month; the first 3 dashboards in an account are free | 4.80 |
-| AWS Lambda | `Sweep` every 5 minutes: 8,640 invocations at 1 GB for about 2 s | $0.0000133334 per GB-second (arm64), $0.20 per million requests | 0.25 |
+| Amazon CloudWatch | 45 standard-resolution alarms (2 for each of 9 functions, 9 for runs, queues, the indexer's backlog and failures, the API and the workspace rate ceiling, 4 for the two agent tool gates' function URLs, 10 for the two runtimes, 1 for the account's AgentCore sessions, 1 for the web-search gateway, 2 for the edge in a `us-east-1` deployment) reading 49 metrics: the four rate alarms (the HTTP API's and the two tool gates' 4xx rates, CloudFront's 5xx rate) each read two; and 1 dashboard | $0.10 per alarm metric per month; the first 3 dashboards in an account are free | 4.90 |
+| AWS Lambda | `Sweep` every 5 minutes: 8,640 invocations at 1 GB for about 2 s; `Indexer` every minute: 43,200 invocations at 1 GB for about 1 s | $0.0000133334 per GB-second (arm64), $0.20 per million requests | 0.84 |
 | Amazon DynamoDB, CloudWatch Logs | The sweep's reads and log lines | see below | 0.05 |
-| **Fixed total** | | | **about 16** |
+| Amazon Neptune Serverless | The knowledge graph's floor: 1 NCU (about 2 GiB) x 720 hours. The cluster scales up to 16 NCU for module runs and back | $0.1608 per NCU-hour | 115.78 |
+| Amazon OpenSearch Serverless | The search collection's floor with standby replicas off: 0.5 OCU indexing and 0.5 OCU search x 720 hours | $0.24 per OCU-hour | 172.80 |
+| Amazon VPC | 1 NAT gateway (the VPC functions' egress to AWS APIs) x 720 hours | $0.045 per hour | 32.40 |
+| Amazon VPC | The OpenSearch Serverless VPC endpoint, in 2 Availability Zones x 720 hours | $0.01 per endpoint-hour per Availability Zone | 14.40 |
+| **Fixed total** | | | **about 352** |
 
-Amazon Cognito, AgentCore, Step Functions, API Gateway and S3 Vectors have no charge while idle.
+Amazon Cognito, AgentCore, Step Functions and API Gateway have no charge while idle.
 Outside `us-east-1` the edge stack adds one more KMS key for its WAF log ($1.00 a month).
 
 ### Usage costs
@@ -78,23 +86,29 @@ Outside `us-east-1` the edge stack adds one more KMS key for its WAF log ($1.00 
 | AWS Step Functions | 730 runs x 5 state transitions | $0.000025 per transition | 0.09 |
 | Amazon DynamoDB | 300,000 write and 3 million read request units; about 1 GB stored with point-in-time recovery | $0.625 per million writes, $0.125 per million reads, $0.20 per GB-month for PITR; first 25 GB of storage free | 0.80 |
 | Amazon S3 | About 2 GB (documents, crawled pages, versions, site, access logs); 50,000 PUT/LIST and 200,000 GET requests | $0.023 per GB-month, $0.005 per 1,000 PUT/LIST, $0.0004 per 1,000 GET | 0.40 |
-| Amazon S3 Vectors | About 0.3 GB stored, 0.2 GB written, 30,000 queries | $0.06 per GB-month, $0.20 per GB written, $0.0000025 per query plus processed bytes | 0.15 |
+| Amazon Neptune Serverless, above the floor | Module runs, chat and search lift the cluster above 1 NCU; the estimate assumes 0.25 NCU on average over the month (180 NCU-hours) | $0.1608 per NCU-hour | 28.94 |
+| Amazon Neptune storage and I/O | About 1 GB stored; 5 million I/O requests (most reads are served from the buffer cache) | $0.10 per GB-month, $0.20 per million I/O requests | 1.10 |
+| Amazon OpenSearch Serverless, above the floor | Indexing bursts while the knowledge base ingests a weekly re-crawl: about 20 OCU-hours; under 1 GB stored | $0.24 per OCU-hour, $0.024 per GB-month | 4.82 |
+| Amazon VPC, NAT data | About 5 GB processed (Bedrock, KMS and other AWS API calls from the VPC functions) | $0.045 per GB | 0.23 |
 | Amazon CloudWatch Logs | About 2.3 GB ingested (including about 0.3 GB of WAF request logs), 10 GB stored | $0.50 per GB ingested, $0.03 per GB-month | 1.45 |
 | AWS X-Ray | About 160,000 traces, first 100,000 free | $5.00 per million traces stored | 0.30 |
 | Amazon Cognito | 10 monthly active users, Essentials plan | Free for the first 10,000 MAUs; then $0.015 per MAU | 0.00 |
 | Amazon CloudFront | 10 users of a single-page app | Within the always-free allowance (1 TB out and 10 million requests per month); then from $0.0075 per 10,000 requests | 0.00 |
-| Amazon SNS, Amazon SQS, Amazon EventBridge | Alarm notifications, dead-letter queues, one schedule rule | First 1 million SNS requests free; SQS $0.40 per million | 0.01 |
+| Amazon SNS, Amazon SQS, Amazon EventBridge | Alarm notifications, dead-letter queues, three schedule rules | First 1 million SNS requests free; SQS $0.40 per million | 0.01 |
 
 Rounded by group, the typical month is:
 
 | Group | Monthly (USD) |
 |---|---|
 | Amazon Bedrock models and embeddings | 239 |
+| Amazon OpenSearch Serverless | 178 |
+| Amazon Neptune Serverless | 146 |
+| Amazon VPC (NAT gateway, search VPC endpoint) | 47 |
 | Amazon Bedrock AgentCore (Runtime, web search, Gateway, Memory, Browser, Code Interpreter) | 31 |
 | AWS WAF | 9 |
 | Amazon Bedrock Guardrails | 8 |
-| Everything else (KMS, alarms, Lambda, API Gateway, Step Functions, DynamoDB, S3, S3 Vectors, logs, X-Ray, Cognito, CloudFront, SNS, SQS) | 12 |
-| **Total** | **about 300** |
+| Everything else (KMS, alarms, Lambda, API Gateway, Step Functions, DynamoDB, S3, logs, X-Ray, Cognito, CloudFront, SNS, SQS) | 13 |
+| **Total** | **about 670** |
 
 ## Assumptions and uncertainty
 
@@ -129,8 +143,15 @@ Rounded by group, the typical month is:
   budget (`<prefix>-insights-radar-<region>-account`, the one that sees model and tool spend) alerts, and watch the **AgentCore web search** line in Cost Explorer with the
   `deployment` cost allocation tag. There is no per-day tool ceiling to configure.
 - **Bedrock Knowledge Bases.** The estimate assumes no separate charge for `Retrieve` and ingestion
-  on a knowledge base with your own S3 Vectors store, so you pay for embeddings and the vector
-  store. Verify this in the Pricing Calculator.
+  on a knowledge base whose vector store is your own OpenSearch Serverless collection, so you pay for
+  embeddings and the collection's OCUs (shared with the graph search index: one collection, one data
+  key). Verify this in the Pricing Calculator.
+- **Neptune above its floor.** Neptune Serverless scales in steps of 0.5 NCU on CPU and memory use.
+  How far module runs lift it depends on how many run at once and how much of the graph they read;
+  0.25 NCU on average is an assumption (0.1 light, 0.5 at the caps).
+- **OpenSearch Serverless floor.** The collection runs with standby replicas off, which halves the
+  OCU floor (the internal radar's dev and staging choice). Turning them on for production
+  availability doubles the floor to about USD 346 a month.
 - **Free Tier.** Line items do not deduct the Lambda, DynamoDB, CloudWatch, SNS or other Free Tier
   allowances your account may have, except where noted (Cognito, CloudFront, X-Ray).
 
@@ -144,13 +165,16 @@ Rounded by group, the typical month is:
 | AgentCore web search | 5 (3 per run) | 17 | 34 (20 per run) |
 | AgentCore Runtime, Memory, Gateway, tools | 9 | 14 | 30 |
 | Guardrails (content and sensitive information filters) | 4 | 8 | 20 |
-| Fixed costs | 16 | 16 | 16 |
+| Fixed costs (Neptune, OpenSearch Serverless and VPC floors included) | 352 | 352 | 352 |
+| Neptune and OpenSearch Serverless above their floors | 15 (0.1 NCU, 10 OCU-hours) | 35 | 69 (0.5 NCU, 40 OCU-hours) |
 | Other usage | 5 | 7 | 16 |
-| **Total (rounded)** | **about 130** | **about 300** | **about 1,100** |
+| **Total (rounded)** | **about 480** | **about 670** | **about 1,500** |
 
 ## Controlling cost
 
-Model tokens dominate, and every model call in this sample goes through a budget. The budgets
+The data layer's floors are fixed while the stack exists: destroy a deployment you are not using
+(`deployment/destroy.sh`; with the default `AIR_RETAIN_DATA=true` the graph is kept as a final
+Neptune snapshot). Beyond that, model tokens dominate, and every model call in this sample goes through a budget. The budgets
 count model tokens only: web search (per query), Browser and Code Interpreter (per minute) and
 AgentCore Runtime session time are billed outside them, capped by the per-run call limits above and
 by how often modules run. Search and product questions embed or retrieve on every request outside
@@ -200,7 +224,7 @@ additional 2,000,000 weighted tokens per day.
 
 | Option | What it adds | Monthly (USD) |
 |---|---|---|
-| `AIR_BACKUP=true` | AWS Backup: daily recovery points of both tables and the assets bucket, kept 120 days | about 1 for the typical data (DynamoDB backup $0.10 per GB-month, S3 backup $0.05 per GB-month) |
+| `AIR_BACKUP=true` | AWS Backup: daily recovery points of the Neptune cluster, the operations table and the assets bucket, kept 120 days | about 1 for the typical data (Neptune and DynamoDB backup $0.10 per GB-month, S3 backup $0.05 per GB-month) |
 | `AIR_MONTHLY_BUDGET_USD` | Two AWS Budgets (account-wide and deployment-tagged) with two alerts each | 0 for the first two budgets in the account |
 | `AIR_PRICE_CLASS=200` or `All` | More CloudFront edge locations | Data transfer is billed at the price of the edge that serves it |
-| `AIR_RESERVED_CONCURRENCY=true` | Reserved Lambda concurrency for the run bookkeeping functions | 0 |
+| `AIR_RESERVED_CONCURRENCY=true` | Reserved Lambda concurrency for the run bookkeeping functions, the sweep, the source watcher and the indexer | 0 |

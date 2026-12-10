@@ -30,12 +30,11 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 from insights_radar.core.clock import Clock, SystemClock, iso, parse_iso
-from insights_radar.core.dynamo import Query
+from insights_radar.core.dynamo import TABLE_KEYS, Query, _from_ddb, _to_ddb, decode_cursor, encode_cursor
 from insights_radar.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from insights_radar.core.ids import IdGenerator
 from insights_radar.core.names import NameNormalizer
 from insights_radar.core.urls import UrlGuard
-from insights_radar.graph.repository import TABLE_KEYS, _from_ddb, _to_ddb, decode_cursor, encode_cursor
 from insights_radar.identity.principal import Principal, Role
 from insights_radar.identity.users import EMAIL_RE
 from insights_radar.radars.codecs import EntryCodec, RadarDiff

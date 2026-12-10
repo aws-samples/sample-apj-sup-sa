@@ -546,6 +546,16 @@ export interface MergeReport {
   redirected: { from: string; type: string; to: string; via: string }[];
   aliases_added: string[];
   descriptions_rewritten: string[];
+  /** Nodes whose description kept the old link: too long with the new one, invalid, or edited meanwhile. */
+  descriptions_kept?: string[];
+  /** Why the duplicate's text and names were not copied onto the kept entity (the merged fields fail validation). */
+  into_not_filled?: string | null;
+  /** The duplicate's text that was not copied, handed back as the duplicate is gone (code review 3f5f402 #1). */
+  into_not_filled_text?: { summary: string; description: string; attributes?: Record<string, unknown> } | null;
+  /** The duplicate's names that were not added to the kept entity (over the limit, or nothing was copied). */
+  aliases_dropped?: string[];
+  /** A rerun of a merge that stopped part way: its rewrite list covers this run only. */
+  resumed?: boolean;
 }
 
 /** An entry found on a radar by GET /api/radars/entries (which radars place something). */

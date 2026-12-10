@@ -16,9 +16,9 @@ from typing import Any
 from boto3.dynamodb.conditions import Key
 
 from insights_radar.core.clock import Clock, SystemClock, iso
+from insights_radar.core.dynamo import TABLE_KEYS, decode_cursor, encode_cursor
 from insights_radar.core.errors import ValidationError
 from insights_radar.core.ids import IdGenerator
-from insights_radar.graph.repository import TABLE_KEYS, decode_cursor, encode_cursor
 from insights_radar.identity.principal import Principal
 
 DETAILS_MAX = 2000

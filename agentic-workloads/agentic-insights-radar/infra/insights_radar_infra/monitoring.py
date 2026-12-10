@@ -34,9 +34,9 @@ from insights_radar_infra.config import DeployConfig
 NAMESPACE = "AgenticInsightsRadar"
 # Functions whose single failure leaves a run unrecorded or unstarted: alarm on the first error.
 BOOKKEEPING = ("Invoke", "Finalize")
-INDEXER_ITERATOR_AGE_MS = (
-    3_600_000  # an hour behind; the graph stream keeps records for 24 hours
-)
+# The search index is 15 minutes behind the graph: a drain runs every minute and takes seconds, so this is
+# a drain that keeps failing, stopped running, or cannot keep up. The outbox keeps every change meanwhile.
+INDEXER_BACKLOG_SECONDS = 900
 # AgentCore Runtime concurrent sessions. Two alarms, because they answer different questions:
 # - per runtime (``Sessions`` with the runtime's Name/Operation/Resource): this deployment's own load,
 #   which other agents in a shared account neither trip nor hide (P2-025). AgentCore publishes no
@@ -214,7 +214,12 @@ class Monitoring(Construct):
         )
 
     def _alarm(
-        self, cid: str, metric: cw.IMetric, description: str, threshold: float = 1
+        self,
+        cid: str,
+        metric: cw.IMetric,
+        description: str,
+        threshold: float = 1,
+        missing: cw.TreatMissingData = cw.TreatMissingData.NOT_BREACHING,
     ) -> cw.Alarm:
         alarm = cw.Alarm(
             self,
@@ -223,11 +228,20 @@ class Monitoring(Construct):
             threshold=threshold,
             evaluation_periods=1,
             comparison_operator=cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-            treat_missing_data=cw.TreatMissingData.NOT_BREACHING,
+            treat_missing_data=missing,
             alarm_description=description,
         )
         alarm.add_alarm_action(self._action)
         return alarm
+
+    def _backlog(self, period: Duration) -> cw.Metric:
+        """The indexer's ``OutboxAgeSeconds``: how old the oldest graph change still to index is."""
+        return cw.Metric(
+            namespace=f"{NAMESPACE}/{self._prefix}",
+            metric_name="OutboxAgeSeconds",
+            period=period,
+            statistic="Maximum",
+        )
 
     def watch(self, w: Watched) -> None:
         five = Duration.minutes(5)
@@ -293,13 +307,35 @@ class Monitoring(Construct):
             w.dlq.metric_approximate_number_of_messages_visible(
                 period=five, statistic="Max"
             ),
-            "Graph changes failed to index into vector search",
+            "An indexer run failed after Lambda's retries: the outbox still holds its changes",
         )
         self._alarm(
-            "IndexerIteratorAge",
-            w.indexer.metric("IteratorAge", period=five, statistic="Maximum"),
-            "The indexer is over an hour behind the graph stream, which keeps changes for 24 hours",
-            threshold=INDEXER_ITERATOR_AGE_MS,
+            "IndexerBacklog",
+            self._backlog(five),
+            "The search index is 15 minutes or more behind the graph: the outbox keeps the changes until a drain "
+            "applies them, or the indexer has stopped publishing its backlog (schedule off, every drain failing)",
+            threshold=INDEXER_BACKLOG_SECONDS,
+            # Every drain publishes OutboxAgeSeconds, idle ones too (0), so no data means the indexer is not running.
+            missing=cw.TreatMissingData.BREACHING,
+        )
+        # A node the drain could not index is recorded for {"reindex": "failed"} and its change acknowledged, so
+        # neither the backlog nor the function's errors show it: its log line does, and so does the line of each
+        # retry that fails again, so the alarm stays raised while the node stays out of search (code review
+        # 91ec5f0 #2).
+        failures = logs.MetricFilter(
+            self,
+            "IndexFailuresFilter",
+            log_group=w.indexer.log_group,
+            metric_namespace=f"{NAMESPACE}/{self._prefix}",
+            metric_name="IndexFailures",
+            filter_pattern=logs.FilterPattern.any_term("index failure for", "reindex failed for"),
+            metric_value="1",
+        )
+        self._alarm(
+            "IndexFailures",
+            failures.metric(period=Duration.minutes(15), statistic="Sum"),
+            "A graph node could not be indexed into search: fix the cause, then invoke the indexer with "
+            '{"reindex": "failed"}',
         )
         self._alarm(
             "FailedEvents",
@@ -711,9 +747,7 @@ class Monitoring(Construct):
             cw.GraphWidget(
                 title="API",
                 left=[api_5xx, self._api_metric(w, "4xx")],
-                right=[
-                    w.indexer.metric("IteratorAge", period=five, statistic="Maximum")
-                ],
+                right=[self._backlog(five)],
             ),
             cw.GraphWidget(
                 title="Agent tool gates (function URLs)",
