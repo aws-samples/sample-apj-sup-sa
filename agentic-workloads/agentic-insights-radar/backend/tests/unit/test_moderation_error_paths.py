@@ -63,6 +63,7 @@ class _Graph:
         self.deleting = deleting
         self.drafts: list[Edge] = []
         self.get_error: dict[str, Exception] = {}
+        self.read: list[str] = []
 
     def mark_deleting(self, node_id: str) -> None:
         if self.flag is not None:
@@ -72,6 +73,7 @@ class _Graph:
         return self.deleting
 
     def get(self, node_id: str) -> Node:
+        self.read.append(node_id)
         if node_id in self.get_error:
             raise self.get_error[node_id]
         if node_id == self.node.id:
@@ -128,16 +130,23 @@ def test_sweep_leaves_a_large_node_it_cannot_flag(
     clock: FixedClock, refusal: Exception, caplog: pytest.LogCaptureFixture
 ) -> None:
     graph = _Graph(BIG, flag=refusal)
+    item = {**ITEM, "sk": BIG.id}
+    ops = _Ops()
+    ops.items[BIG.id] = item
     with caplog.at_level(logging.WARNING, logger="insights_radar.graph.moderation"):
-        assert _removal(graph, _Ops(), clock)._sweep_one({**ITEM, "sk": BIG.id}, None) == 0
+        assert _removal(graph, ops, clock)._sweep_one(item, None) == 0
+    assert ops.items[BIG.id] == item  # still queued, for the next sweep
     if isinstance(refusal, ConflictError):
         assert "waits for a merge" in caplog.text
 
 
 def test_sweep_leaves_a_small_node_whose_remove_is_refused(clock: FixedClock, caplog: pytest.LogCaptureFixture) -> None:
     graph = _Graph(ORG, flag=ConflictError("the graph is busy"))
+    ops = _Ops()
+    ops.items[ORG.id] = ITEM
     with caplog.at_level(logging.WARNING, logger="insights_radar.graph.moderation"):
-        assert _removal(graph, _Ops(), clock)._sweep_one(ITEM, None) == 0
+        assert _removal(graph, ops, clock)._sweep_one(ITEM, None) == 0
+    assert ops.items[ORG.id] == ITEM  # still queued, for the next sweep
     assert "left for the next sweep" in caplog.text
 
 
@@ -146,7 +155,8 @@ def test_take_drafts_stops_when_the_sweep_is_out_of_time(clock: FixedClock) -> N
     graph = _Graph(idea)
     graph.drafts = [Edge(idea.id, EdgeType.HAS_DRAFT, "content_draft/1")]
     removal = _removal(graph, _Ops(), clock)
-    removal._take_drafts(idea.id, ITEM, None, stop=time.monotonic() - 1)  # nothing read, nothing removed
+    removal._take_drafts(idea.id, ITEM, None, stop=time.monotonic() - 1)
+    assert graph.read == []  # no draft read, so none removed: the drafts wait for the next sweep
 
 
 def test_take_drafts_logs_the_remove_error_when_the_check_read_fails(

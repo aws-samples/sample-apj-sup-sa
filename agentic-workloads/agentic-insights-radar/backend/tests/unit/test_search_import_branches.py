@@ -25,10 +25,14 @@ def _index() -> OpenSearchIndex:
 
 def test_drain_runs_when_settling_itself_fails(caplog: pytest.LogCaptureFixture) -> None:
     class _Repo:
+        drained = 0
+
         def pending_changes(self, batch: int) -> list[Any]:
+            self.drained += 1
             return []
 
-    ix = OutboxIndexer(_Repo(), index=None, embedder=None)  # type: ignore[arg-type]
+    repo = _Repo()
+    ix = OutboxIndexer(repo, index=None, embedder=None)  # type: ignore[arg-type]
 
     def broken() -> int:
         raise RuntimeError("checks table down")
@@ -37,6 +41,7 @@ def test_drain_runs_when_settling_itself_fails(caplog: pytest.LogCaptureFixture)
     with caplog.at_level(logging.ERROR, logger="insights_radar.graph.indexer"):
         report = ix.drain()
     assert report.settled == 0
+    assert repo.drained >= 1  # the outbox was still read after settling failed
     assert "could not settle the search documents" in caplog.text
 
 
