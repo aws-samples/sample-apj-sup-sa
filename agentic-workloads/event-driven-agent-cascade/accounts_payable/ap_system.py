@@ -122,14 +122,16 @@ class APSystem(ABC):
         """Every recorded action in this run, in order."""
         return self._list("calls")
 
-    def begin_event(self, event_id: str, event_type: str | None = None) -> None:
+    def begin_event(self, event_id: str, event_type: str | None = None, invoice_ids=()) -> None:
         """Mark which event is being handled, so recorded actions are attributed to it.
 
-        The event type matters for one rule: only while a manager decision is handled may an invoice that
-        fails the match, or is above the approval limit, be approved (see ``approve``).
+        The event type and its invoice IDs matter for one rule: only while a manager decision is handled, and
+        only for the invoices that decision names, may an invoice that fails the match, or is above the
+        approval limit, be approved (see ``_by_manager``).
         """
         self._put("event", event_id)
         self._put("event_type", event_type)
+        self._put("event_invoices", list(invoice_ids))
 
     # ------------------------------------------------------------------ lookups by ID (code layer)
 
@@ -180,7 +182,7 @@ class APSystem(ABC):
             if sku not in po_price:
                 issues.append(f"line {sku}: not on purchase order {inv['po']} (${price * qty:.2f})")
                 continue
-            if abs(price - po_price[sku]) > 0.005:
+            if price > po_price[sku] + 0.005:  # only overcharges: a cheaper line must not offset a dearer one
                 priced.append((sku, price, po_price[sku], qty))
             if received.get(sku, 0) < qty:
                 issues.append(f"quantity {sku}: invoiced {qty}, received {received.get(sku, 0)}")
@@ -207,6 +209,17 @@ class APSystem(ABC):
 
     # ------------------------------------------------------------------ actions (shared by code and Claude)
 
+    def _by_manager(self, invoice_id: str, by: str) -> bool:
+        """Is this action the manager's decision on this invoice?
+
+        True for the manager themselves, or for code or Claude applying a manager decision event, but only
+        for the invoices that event names: a decision about INV-4471 does not cover any other invoice.
+        """
+        if by == "manager":
+            return True
+        return (self._get("event_type") == "manager_decision"
+                and invoice_id in (self._get("event_invoices") or []))
+
     def _final(self, invoice_id: str, by: str) -> dict | None:
         """Business rule: an approved or rejected invoice changes only through a manager decision."""
         if self.status(invoice_id) in ("approved", "rejected") and by != "manager":
@@ -224,7 +237,7 @@ class APSystem(ABC):
         if refused := self._final(invoice_id, by):
             return refused
         self._put(f"status#{invoice_id}", "on_hold")
-        if by == "manager" or self._get("event_type") == "manager_decision":  # code or Claude applying it
+        if self._by_manager(invoice_id, by):  # the manager, or code or Claude applying their decision
             self._put(f"basis#{invoice_id}", f"{MANAGER_HOLD}: {reason}")
             self._put(f"release_asked#{invoice_id}", False)
         return {"invoice": invoice_id, "status": "on_hold"}
@@ -248,12 +261,17 @@ class APSystem(ABC):
         """Business rule: without a manager decision, approve only a matched invoice within the approval limit.
 
         Applies to code and to Claude alike, and a manager's hold (``manager_hold``) can be lifted only by a
-        manager decision. Claude may approve such an invoice only while it handles a manager decision event,
-        which is how the manager's approval reaches it.
+        manager decision. Claude may approve such an invoice only while it handles a manager decision event
+        that names it (``_by_manager``), which is how the manager's approval reaches it. An invoice the AP
+        system has not received is never approved.
         """
-        if by == "manager" or self._get("event_type") == "manager_decision":
+        if self._ref("invoices", invoice_id) is None:
+            return {"error": f"{invoice_id} cannot be approved: the AP system has not received it"}
+        if self._by_manager(invoice_id, by):
             return None
         result = self.match(invoice_id)
+        if "error" in result:
+            return {"error": f"{invoice_id} cannot be approved: {result['error']}"}
         total = self.ref["invoices"][invoice_id]["total"]
         reasons = list(result.get("issues", [])) if not result.get("matched") else []
         if total > approval_limit():

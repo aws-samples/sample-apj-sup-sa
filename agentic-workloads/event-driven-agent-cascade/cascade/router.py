@@ -80,7 +80,9 @@ class CascadeRouter:
         """Route one event and return what happened. Called once per event, in time order."""
         # "Now" is the event's time: records received later (e.g. tomorrow's email) stay invisible.
         self.ap.set_clock(event["at"])
-        self.ap.begin_event(event["id"], event["type"])
+        # A manager decision may override the approval checks, but only for the invoices it names.
+        scope = self._invoices(event) if event["type"] == "manager_decision" else ()
+        self.ap.begin_event(event["id"], event["type"], scope)
         out = RoutingOutcome(event_id=event["id"])
 
         route = self.policy["routes"].get(event["type"])

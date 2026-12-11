@@ -112,7 +112,7 @@ def run_local(stream: dict, mode: str, run_no: int) -> dict:
                 answers.append(out.reply or "; ".join(out.actions))
             else:
                 ap.set_clock(event["at"])
-                ap.begin_event(event["id"], event["type"])
+                ap.begin_event(event["id"], event["type"], event.get("invoice_ids", ()))
                 answers.append(str(claude("all")(f"EVENT {event['at']} {event['type']}: {event['text']}")))
         except Exception as exc:  # a failed event fails its checks
             answers.append(f"ERROR {exc!r}"[:300])

@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Event-driven agent cascade: reference architecture</title>
+<!-- Drawn with the "AWS Reference Architecture Diagram" skill. Render: node render.mjs "$PWD/docs/diagram/architecture.html" "$PWD/docs/architecture.png" -->
+<style>
+  :root { --ink: #16191f; --muted: #545b64; --panel: #f2f3f3; --teal: #01a88d; --region: #00a4a6; --orange: #ec7211; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Amazon Ember", "Helvetica Neue", Helvetica, Arial, sans-serif; color: var(--ink); }
+  #page { position: relative; width: 1920px; height: 1080px; background: #fff; overflow: hidden; }
+
+  h1 { position: absolute; left: 18px; top: 16px; width: 1310px; margin: 0; font-size: 37px; line-height: 44px; font-weight: 700; }
+  .intro { position: absolute; left: 18px; top: 72px; width: 1300px; margin: 0; font-size: 19.5px; line-height: 27px; }
+  .rule { position: absolute; left: 14px; top: 166px; width: 1316px; border-top: 3px solid #545b64; }
+
+  .box { position: absolute; border: 1.5px solid #232f3e; }
+  .box.region { border: 1.5px dashed var(--region); }
+  .box.ap { border: 1.5px dashed var(--muted); border-radius: 6px; background: rgba(84, 91, 100, 0.03); }
+  .grp { position: absolute; display: flex; align-items: center; gap: 12px; font-size: 20px; }
+  .grp img { width: 50px; height: 50px; }
+  .tag { position: absolute; font-size: 15px; font-weight: 700; padding: 0 6px; background: #fff; }
+
+  .node { position: absolute; width: 190px; margin-left: -95px; text-align: center; font-size: 16px; line-height: 19px; }
+  .node img { width: 64px; height: 64px; display: block; margin: 0 auto 6px; }
+  .node small { display: block; color: var(--muted); font-size: 13px; line-height: 16px; margin-top: 1px; }
+
+  .badge { position: absolute; width: 34px; height: 34px; border-radius: 50%; background: #16191f; color: #fff; font-weight: 700;
+    font-size: 17px; display: flex; align-items: center; justify-content: center; z-index: 3; }
+  svg#wires { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
+
+  #panel { position: absolute; left: 1350px; top: 0; width: 570px; height: 1080px; background: var(--panel);
+    padding: 24px 26px 24px 22px; display: flex; flex-direction: column; justify-content: space-between; }
+  .step { display: grid; grid-template-columns: 48px 1fr; gap: 12px; align-items: start; font-size: 18px; line-height: 23.5px; }
+  .step .badge { position: static; width: 40px; height: 40px; font-size: 19px; }
+
+  #footer { position: absolute; left: 18px; top: 1040px; width: 1312px; display: flex; align-items: center; gap: 20px; }
+  #footer img { height: 34px; }
+  #footer .meta { font-size: 15px; color: var(--muted); font-style: italic; }
+  #footer .ref { margin-left: auto; font-size: 26px; font-weight: 700; color: var(--orange); }
+</style>
+</head>
+<body>
+<div id="page">
+  <h1>Guidance for an Event-Driven Agent Cascade on AWS</h1>
+  <p class="intro">An accounts payable exceptions agent that sends each event to the cheapest layer that can handle it: code for identity
+    and deterministic steps, Strands Decider on Amazon SageMaker AI for routine judgments on short text, and Anthropic Claude on
+    Amazon Bedrock only for reasoning. In the sample week, 22 of 31 events never reached Claude.</p>
+  <div class="rule"></div>
+
+  <!-- AWS Cloud / Region -->
+  <div class="box" style="left:198px; top:184px; width:1132px; height:846px"></div>
+  <div class="grp" style="left:198px; top:184px; width:58px; height:58px; background:#232f3e; justify-content:center">
+    <img src="icons/AWSCloudlogo.svg" alt="" style="width:58px;height:58px" /></div>
+  <div class="grp" style="left:268px; top:196px">AWS Cloud</div>
+  <div class="box region" style="left:216px; top:256px; width:1096px; height:764px"></div>
+  <div class="grp" style="left:216px; top:256px"><img src="icons/Region.svg" alt="" /> Region</div>
+
+  <!-- AP system: the system of record both layers act on -->
+  <div class="box ap" style="left:470px; top:806px; width:450px; height:196px"></div>
+  <div class="tag" style="left:704px; top:796px; color:var(--muted)">AP system (system of record)</div>
+
+  <!-- Client (left = icon centre x, top = icon centre y - 32) -->
+  <div class="node" id="client" style="left:96px; top:368px"><img src="icons/Client.svg" alt="" />Event source<small>your ERP, or the eval / notebook</small></div>
+
+  <!-- Row 1: queue, router, Decider -->
+  <div class="node" id="sqs" style="left:340px; top:368px"><img src="icons/AmazonSimpleQueueService.svg" alt="" />Amazon SQS<small>FIFO event queue, one group per run</small></div>
+  <div class="node" id="router" style="left:680px; top:368px"><img src="icons/AWSLambda.svg" alt="" />AWS Lambda<small>router: code + routing policy</small></div>
+  <div class="node" id="decider" style="left:1080px; top:368px"><img src="icons/AmazonSageMakerAI.svg" alt="" />Amazon SageMaker AI<small>Strands Decider endpoint</small></div>
+
+  <!-- Row 2: DLQ, agent, model -->
+  <div class="node" id="dlq" style="left:340px; top:608px"><img src="icons/AmazonSimpleQueueService.svg" alt="" />Amazon SQS<small>dead-letter queue</small></div>
+  <div class="node" id="agent" style="left:680px; top:608px"><img src="icons/AmazonBedrockAgentCore.svg" alt="" />AgentCore Runtime<small>Claude agent (Strands Agents + AP tools)</small></div>
+  <div class="node" id="bedrock" style="left:1080px; top:608px"><img src="icons/AmazonBedrock.svg" alt="" />Amazon Bedrock<small>Claude, prompt caching</small></div>
+
+  <!-- Row 3: AP system data, logs -->
+  <div class="node" id="ddb" style="left:580px; top:846px"><img src="icons/AmazonDynamoDB.svg" alt="" />Amazon DynamoDB<small>run state + activity log (TTL)</small></div>
+  <div class="node" id="s3" style="left:800px; top:846px"><img src="icons/AmazonSimpleStorageService.svg" alt="" />Amazon S3<small>reference data: POs, invoices, contracts</small></div>
+  <div class="node" id="cw" style="left:1080px; top:846px"><img src="icons/AmazonCloudWatch.svg" alt="" />Amazon CloudWatch<small>logs and traces</small></div>
+
+  <svg id="wires"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+    <path d="M0,0 L10,5 L0,10 z" fill="#16191f" /></marker></defs></svg>
+
+  <div id="panel">
+    <div class="step"><div class="badge">1</div><div>Your system sends AP events (invoices, goods receipts, vendor emails, manager decisions) that carry only IDs to an <b>Amazon SQS</b> FIFO queue, in order per run.</div></div>
+    <div class="step"><div class="badge">2</div><div>The <b>AWS Lambda</b> router resolves identity from the IDs in code, runs the 3-way match and follows the routing policy. Deterministic events end here (18 of 31).</div></div>
+    <div class="step"><div class="badge">3</div><div>For a routine judgment on short text, the router asks <b>Strands Decider</b> on an <b>Amazon SageMaker AI</b> endpoint closed questions. At confidence 0.9 or above, code acts on the answer (4 of 31).</div></div>
+    <div class="step"><div class="badge">4</div><div>Anything else escalates to the Claude agent on <b>Amazon Bedrock AgentCore Runtime</b>, one session per run and vendor, with the resolved IDs, the reason and a digest of recent actions (9 of 31).</div></div>
+    <div class="step"><div class="badge">5</div><div>The agent calls Claude on <b>Amazon Bedrock</b> with prompt caching to read contracts and emails, then acts through the AP tools or asks the manager.</div></div>
+    <div class="step"><div class="badge">6</div><div>The router and the agent act on the same AP system: reference data in <b>Amazon S3</b>, run state in <b>Amazon DynamoDB</b>. Money rules are enforced there for both layers, not in prompts.</div></div>
+    <div class="step"><div class="badge">7</div><div>An event that fails twice goes to an <b>Amazon SQS</b> dead-letter queue for review.</div></div>
+    <div class="step"><div class="badge">8</div><div>The router and the agent send logs and traces to <b>Amazon CloudWatch</b>. All calls use IAM credentials; the stack creates no public endpoints.</div></div>
+  </div>
+
+  <div id="footer">
+    <img src="icons/aws-logo.svg" alt="AWS" />
+    <div class="meta">Event-driven agent cascade sample · Architecture v1 · December 2026</div>
+    <div class="ref">Reference Architecture</div>
+  </div>
+</div>
+
+<script>
+  const page = document.getElementById('page').getBoundingClientRect();
+  const svg = document.getElementById('wires');
+  svg.setAttribute('width', 1920); svg.setAttribute('height', 1080);
+  const rel = (r) => ({ l: r.left - page.left, r: r.right - page.left, t: r.top - page.top, b: r.bottom - page.top, cx: (r.left + r.right) / 2 - page.left, cy: (r.top + r.bottom) / 2 - page.top });
+  const I = (id) => rel(document.querySelector(`#${id} img`).getBoundingClientRect());  // icon box
+  const N = (id) => rel(document.getElementById(id).getBoundingClientRect());          // icon + caption
+  const el = (tag, attrs) => { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const k in attrs) e.setAttribute(k, attrs[k]); svg.appendChild(e); return e; };
+  const html = (cls, text, x, y) => { const d = document.createElement('div'); d.className = cls; d.textContent = text; d.style.left = `${x}px`; d.style.top = `${y}px`; document.getElementById('page').appendChild(d); };
+  const wire = (pts, arrow = true) => el('polyline', { points: pts.map((p) => p.join(',')).join(' '), fill: 'none', stroke: '#16191f', 'stroke-width': 2, 'stroke-linejoin': 'round', ...(arrow ? { 'marker-end': 'url(#arrow)' } : {}) });
+  const badge = (n, x, y) => html('badge', n, x - 17, y - 17);
+  const G = 10;
+  const h = (a, b) => wire([[I(a).r + G, I(a).cy], [I(b).l - G, I(b).cy]]);
+  const midBadge = (a, b, n) => badge(n, (I(a).r + I(b).l) / 2, I(a).cy - 22);
+  const two = (line) => line.setAttribute('marker-start', 'url(#arrow)');
+
+  h('client', 'sqs'); badge('1', 262, I('sqs').cy - 22);          // clear of the AWS Cloud and Region borders
+  h('sqs', 'router'); midBadge('sqs', 'router', '2');
+  two(h('router', 'decider')); midBadge('router', 'decider', '3');
+  { const a = I('router'), na = N('router'), b = I('agent');      // 4: escalation, straight down
+    wire([[a.cx, na.b + 4], [a.cx, b.t - G]]); badge('4', a.cx - 30, (na.b + b.t) / 2); }
+  two(h('agent', 'bedrock')); midBadge('agent', 'bedrock', '5');
+
+  const AP_TOP = 806;
+  { const a = I('router'), x = 520, y = a.cy + 22;                // 6: router <-> AP system (elbow, left of the agent)
+    wire([[a.l - G, y], [x, y], [x, AP_TOP - 4]]); badge('6', x - 26, 640); }
+  { const a = I('agent'), na = N('agent');                         // agent <-> AP system, straight down
+    wire([[a.cx, na.b + 4], [a.cx, AP_TOP - 4]]); }
+  { const a = I('sqs'), na = N('sqs'), b = I('dlq');               // 7: failed events
+    wire([[a.cx, na.b + 4], [a.cx, b.t - G]]); badge('7', a.cx - 30, (na.b + b.t) / 2); }
+  { const c = I('cw'); badge('8', c.l - 40, c.cy); }              // telemetry: no wire
+</script>
+</body>
+</html>
