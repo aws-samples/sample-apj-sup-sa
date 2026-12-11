@@ -249,6 +249,25 @@ def test_seed_applies_the_deployment_bundle(ctx: WorkerContext) -> None:
         workers.seed({}, None, ctx)
 
 
+def test_a_seed_bundle_to_retry_is_named_in_the_seed_output(ctx: WorkerContext) -> None:
+    """Code review 9b23a61d: a throttled seed-state read set retry only in the log line, so the deploy looked clean."""
+    import json
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from botocore.exceptions import ClientError
+
+    ctx.s3.put_object(
+        Bucket="example-assets-111122223333-us-east-1", Key="b.json", Body=json.dumps({"version": 1}).encode()
+    )
+    ctx.settings = replace(ctx.settings, seed_bundle_key="b.json")
+    assert "seed_bundle_retry" not in workers.seed({}, None, ctx)
+    throttled = ClientError({"Error": {"Code": "ThrottlingException"}}, "GetItem")
+    with patch("insights_radar.seed.bundle.Seeder._state", side_effect=throttled):
+        out = workers.seed({}, None, ctx)
+    assert out["seed_bundle_retry"] is True
+
+
 def test_seed_bundle_audit_failure_is_logged(ctx: WorkerContext, caplog: pytest.LogCaptureFixture) -> None:
     import json
     from dataclasses import replace

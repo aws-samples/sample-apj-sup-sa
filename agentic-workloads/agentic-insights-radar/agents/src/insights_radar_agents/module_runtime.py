@@ -467,6 +467,11 @@ class ModuleRunner:
         # Set here, not at each return of _run: every outcome, an early stop or a crash included, reports them.
         outcome.created_entities = ledger.unreferenced  # created and named by no later write
         metrics["created_entities"] = len(ledger.created)
+        # Whatever else the status: a cancel that lands in the last model turn leaves no refused call to notice it
+        # by, and the backend removes nothing unless the run is recorded cancelled (security review of this fix #2).
+        # A run that succeeded keeps what it made (r54), so it has nothing to report.
+        if outcome.created_entities and outcome.status != "succeeded":
+            metrics["cleaned_entities"] = self._report_cleanup(payload, outcome.created_entities, outcome.status)
         module = payload.get("module") or {}
         log.info(
             json.dumps(
@@ -482,6 +487,27 @@ class ModuleRunner:
             )
         )
         return outcome
+
+    def _report_cleanup(self, payload: dict[str, Any], created: list[str], status: str) -> int:
+        """A run that did not succeed reports the entities it left unused, with its own ending, to the backend: a
+        cancelled run's outcome never reaches finalize (Cancel stopped the execution), so the backend removes them
+        if the run is recorded cancelled, and otherwise leaves them to finalize (airup probe 2026-12-11). Best
+        effort: a failure leaves them, as before. Returns how many went."""
+        try:
+            api = self._api_factory(str(payload.get("run_token", "")))
+        except Exception as err:
+            log.warning("run_cleanup failed: %s", type(err).__name__)
+            return 0
+        try:
+            # The run's own ending goes with it: one that succeeded keeps what it made, even if a Cancel landed
+            # after its last turn (code review r54; review of this fix round 2 #1).
+            result = api.call("run_cleanup", {"created_entities": created[:MAX_CREATED_ENTITIES], "status": status})
+            return len(result.get("removed") or []) if isinstance(result, dict) else 0
+        except Exception as err:
+            log.warning("run_cleanup failed: %s", type(err).__name__)
+            return 0
+        finally:
+            api.close()
 
     def _run(self, payload: dict[str, Any], metrics: dict[str, Any], ledger: WriteLedger | None = None) -> RunOutcome:
         module = payload.get("module") or {}

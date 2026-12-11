@@ -658,24 +658,83 @@ class GraphRepository:
 
     # ---- delete and merge -----------------------------------------------------------
 
-    def _mark_gone(self, node_id: str) -> None:
+    def _mark_gone(self, node_id: str) -> bool:
         """While a 1.0 import is unfinished, a node deleted here leaves a mark, written before the delete, so a
         rerun of the import's node pass does not bring it back (code review c71b334 #3). The marks go when the
-        import finishes."""
-        self._run(
-            "MATCH (m:V:ImportMark) WHERE m.pending = true WITH m LIMIT 1 MERGE (:V:Gone {`~id`: $g})",
-            g=f"GONE#{node_id}",
-        )
+        import finishes. The pending mark is read by a query of its own: on Neptune, a MERGE behind
+        ``MATCH ... WHERE ... WITH`` can create nothing without an error (the 1.0 import, 10 Dec 2026). A node the
+        import made that has a mark is deleted by the import; ``delete_if_unlinked`` never touches such a node and
+        a failed ``delete`` marks the node checked, so a mark on an unchecked node means a delete, unless the
+        failed delete could not even do that (code review 6cbfefc #1, aa54c2e #1, 8a84470 #1-#2; security review
+        aa54c2e #2). A checked node can keep a mark that ``delete_if_unlinked`` or a failed ``delete`` wrote; the
+        import leaves checked nodes alone. Marks are never taken back: one ``GONE#id`` serves every deleter.
+        Returns whether an import is pending."""
+        if self._run("MATCH (m:V:ImportMark) WHERE m.pending = true RETURN 1 AS ok LIMIT 1"):
+            self._run("MERGE (:V:Gone {`~id`: $g})", g=f"GONE#{node_id}")
+            return True
+        return False
 
     def delete(self, node_id: str) -> int:
         """Hard-delete a node and every edge touching it. Returns edges removed."""
-        node = self.get(node_id)
-        self._mark_gone(node_id)
-        self._run(
-            f"MATCH (n:V:Node {{`~id`: $id}}) DETACH DELETE n {_CHANGE}",
-            id=node_id,
-            **self._change(node_id, "delete"),
-        )
+        node_type_of(node_id)
+        rows = self._run("MATCH (n:V:Node {`~id`: $id})" + _DEG, id=node_id)
+        if not rows:
+            raise NotFoundError(f"node {node_id} not found", {"id": node_id})
+        node = _node(rows[0])
+        # The creation token of the node read here (the same read), if the 1.0 import made it and has not checked
+        # it yet. Every write below names it, so none can land on a copy the import makes after another delete
+        # went through (code review 87eface #1, 90f3a6e #1a).
+        tok = rows[0]["n"].get("_unchecked")
+        # A mark already there means another delete of this node came first: this one may be looking at the
+        # copy the import made after it. Such a node is not stamped, so whatever happens here the import's check
+        # still deletes it; both deletes asked for it gone (code review 90f3a6e #1b). Its own query (Neptune).
+        marked = tok is not None and bool(self._run("MATCH (g:V:Gone {`~id`: $g}) RETURN 1 AS ok", g=f"GONE#{node_id}"))
+        pending = self._mark_gone(node_id)
+        change = self._change(node_id, "delete")
+        stamped = pending and tok is not None and not marked
+        if stamped:
+            # This delete's own stamp on that node, so a failure below can tell it from a copy the import makes
+            # again after the delete went through (security review d29bee0 #1).
+            try:
+                self._run(
+                    "MATCH (n:V:Node {`~id`: $id}) WHERE n._unchecked = $tok SET n._del = $cid",
+                    id=node_id,
+                    tok=tok,
+                    cid=change["cid"],
+                )
+            except Exception:
+                # The delete was never sent: mark that node checked, or the import's check would delete a node the
+                # caller was told is still there (code review 7470fd9 #1).
+                try:
+                    self._run(
+                        "MATCH (n:V:Node {`~id`: $id}) WHERE n._unchecked = $tok REMOVE n._unchecked, n._del",
+                        id=node_id,
+                        tok=tok,
+                    )
+                except Exception:
+                    log.exception("could not mark %s checked after its delete failed", node_id)
+                raise
+        try:
+            self._run(f"MATCH (n:V:Node {{`~id`: $id}}) DETACH DELETE n {_CHANGE}", id=node_id, **change)
+        except Exception:
+            # The caller sees an error and may go on using the node, so it must not be deleted by the import's
+            # check with the links made since (code review aa54c2e #1). The mark stays: the delete may still have
+            # happened (a client timeout) or another delete of the node may be running, and the mark is what keeps
+            # the import from bringing it back (code review 8a84470 #1, security review 8a84470 #1). The node is
+            # marked checked instead, so the import leaves it alone, but only while it carries this delete's stamp:
+            # a copy the import made again after the delete went through has none, and its check deletes it
+            # (security review d29bee0 #1). Plain queries (the Neptune note above); if this fails too (an outage),
+            # the original error is raised and the node may go on the rerun (8a84470 #2, accepted).
+            if stamped:
+                try:
+                    self._run(
+                        "MATCH (n:V:Node {`~id`: $id}) WHERE n._del = $cid REMOVE n._unchecked, n._del",
+                        id=node_id,
+                        cid=change["cid"],
+                    )
+                except Exception:
+                    log.exception("could not mark %s checked after its delete failed", node_id)
+            raise
         if node.category is Category.ENTITY:
             # The name key goes only while it is still this entity's: after a merge the name resolves to
             # the kept entity, and deleting that key would let the name be created again as a duplicate
@@ -694,11 +753,16 @@ class GraphRepository:
         succeed (code review r51). Never an entity a merge holds. Returns whether it was deleted."""
         if node.category is not Category.ENTITY:
             raise ValidationError("delete_if_unlinked only deletes entities")
-        # A mark on a node that stays changes nothing: the import creates no node that is there, and keeps the
-        # keys of a node that is there (code review 83214ad #2).
+        # Never a node the 1.0 import made and has not checked yet (``_unchecked``), and no mark on one: the
+        # import's check alone decides those, and it deletes any of them with a mark (code review 6fefba4 #1,
+        # 6cbfefc #1). The flag is set only when the import creates the node, so a node read here without it
+        # cannot gain it later; the delete below checks it again. The import keeps the keys of a node that is
+        # there (code review 83214ad #2).
+        if self._run("MATCH (n:V:Node {`~id`: $id}) WHERE n._unchecked IS NOT NULL RETURN 1 AS ok", id=node.id):
+            return False
         self._mark_gone(node.id)
         rows = self._run(
-            "MATCH (n:V:Node {`~id`: $id}) WHERE n.merge_into IS NULL "
+            "MATCH (n:V:Node {`~id`: $id}) WHERE n.merge_into IS NULL AND n._unchecked IS NULL "
             "OPTIONAL MATCH (n)-[r]-() WITH n, count(r) AS links WHERE links = 0 "
             "OPTIONAL MATCH (d:V:Node {merge_into: $id}) WITH n, count(d) AS held WHERE held = 0 "
             f"DETACH DELETE n {_CHANGE} RETURN 1 AS gone",

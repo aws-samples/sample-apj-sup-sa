@@ -713,3 +713,279 @@ def test_a_failed_read_and_a_codeless_5xx_are_tried_again(
     with patch.object(profile, "put", side_effect=bare):
         assert seeder.apply(parse_bundle(BUNDLE)).to_public()["errors"] == ["profile: error"]
     assert seeder.apply(parse_bundle(BUNDLE)).to_public()["profile"] == "applied"
+
+
+def _aws_errors() -> dict[str, Exception]:
+    from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
+
+    return {
+        "ReadTimeoutError": ReadTimeoutError(endpoint_url="https://dynamodb"),
+        "InternalServerError": ClientError(
+            {"Error": {"Code": "InternalServerError"}, "ResponseMetadata": {"HTTPStatusCode": 500}}, "PutItem"
+        ),
+        "EndpointConnectionError": EndpointConnectionError(endpoint_url="https://dynamodb"),
+    }
+
+
+def test_a_refused_read_of_the_seed_state_skips_the_bundle_and_asks_for_a_retry(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A throttled seed-state read no longer fails the deploy, so its later steps run."""
+    from botocore.exceptions import ClientError
+
+    seeder, _, _ = parts
+
+    def refused(**kwargs: Any) -> Any:
+        raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException"}}, "GetItem")
+
+    monkeypatch.setattr(seeder._t, "get_item", refused)
+    result = seeder.apply(parse_bundle(BUNDLE))
+    assert result.errors == ["reading the seed state: ProvisionedThroughputExceededException"]
+    assert result.retry and not result.complete
+    assert result.to_public()["retry"] is True
+
+
+def test_an_unchanged_bundle_counts_as_complete(parts: tuple[Seeder, ModuleRepository, ProfileRepository]) -> None:
+    seeder, _, _ = parts
+    bundle = parse_bundle(BUNDLE)
+    assert seeder.apply(bundle).complete
+    again = seeder.apply(bundle)
+    assert again.profile == "unchanged" and again.complete and not again.retry
+
+
+@pytest.mark.parametrize(
+    ("landed", "error", "readable", "applied"),
+    [
+        (True, "ReadTimeoutError", True, True),  # the put landed, its reply timed out
+        (True, "InternalServerError", True, True),  # a 5xx after a put that landed
+        (False, "EndpointConnectionError", True, False),  # never sent
+        (True, "ReadTimeoutError", False, False),  # landed, but the read-back fails too: not claimed
+    ],
+)
+def test_an_unanswered_save_of_the_seed_state_is_settled_by_reading_it_back(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository],
+    monkeypatch: pytest.MonkeyPatch,
+    landed: bool,
+    error: str,
+    readable: bool,
+    applied: bool,
+) -> None:
+    """Neither the error's type nor its status says whether the put landed, so the stored
+    digest decides; applied in full is claimed only when it is read back."""
+    from botocore.exceptions import ReadTimeoutError
+
+    seeder, _, _ = parts
+    real_put, real_get = seeder._t.put_item, seeder._t.get_item
+    errors = _aws_errors()
+    saving = {"final": False}
+
+    def put(**kwargs: Any) -> Any:
+        final = kwargs["Item"].get("pk") == "SEED" and "digest" in kwargs["Item"]
+        saving["final"] = saving["final"] or final
+        if final and not landed:
+            raise errors[error]
+        out = real_put(**kwargs)
+        if final:
+            raise errors[error]
+        return out
+
+    def get(**kwargs: Any) -> Any:
+        if not readable and saving["final"] and kwargs["Key"] == {"pk": "SEED", "sk": "STATE"}:
+            raise ReadTimeoutError(endpoint_url="https://dynamodb")
+        return real_get(**kwargs)
+
+    monkeypatch.setattr(seeder._t, "put_item", put)
+    monkeypatch.setattr(seeder._t, "get_item", get)
+    result = seeder.apply(parse_bundle(BUNDLE))
+    if applied:
+        assert result.errors[-1] == f"saving the seed state (saved; the call reported {error})"
+        assert result.complete and not result.retry
+    else:
+        assert result.errors[-1].startswith(f"saving the seed state: {error}")
+        assert result.retry and not result.complete
+    if not readable:
+        assert "the read-back failed: ReadTimeoutError" in result.errors[-1]
+
+
+def test_a_partly_applied_bundle_whose_save_fails_is_retried_without_a_read_back(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seeder, _, _ = parts
+    errors = _aws_errors()
+    real_put = seeder._t.put_item
+
+    def broken(bundle: Any, state: Any, result: Any) -> None:
+        raise RuntimeError("a step failed")
+
+    saves: list[str] = []
+
+    def put(**kwargs: Any) -> Any:
+        if kwargs["Item"].get("pk") == "SEED" and "digest" in kwargs["Item"]:
+            saves.append(kwargs["Item"]["digest"])
+            raise errors["InternalServerError"]
+        return real_put(**kwargs)
+
+    monkeypatch.setattr(seeder._t, "put_item", put)
+    monkeypatch.setattr(seeder, "_apply", broken)
+    monkeypatch.setattr(seeder, "_stored_digest", lambda: pytest.fail("no read-back for a partly applied bundle"))
+    with pytest.raises(RuntimeError, match="a step failed"):
+        seeder.apply(parse_bundle(BUNDLE))
+    # The state was still saved, without the digest, so the next Seed applies the bundle again.
+    assert saves == [""]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"Error": {"Code": "AccessDeniedException"}, "ResponseMetadata": {"HTTPStatusCode": 400}},
+        {"Error": {"Code": "ValidationException"}, "ResponseMetadata": {"HTTPStatusCode": 400}},
+    ],
+)
+def test_a_permanent_seed_state_error_fails_the_deploy(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], monkeypatch: pytest.MonkeyPatch, response: Any
+) -> None:
+    """Code review 9b23a61d: AccessDenied or a state item past 400 KB was swallowed as a retry the deploy never
+    showed, and the next Seed read the bundle's own writes as an administrator's edits. Both now fail the deploy."""
+    from botocore.exceptions import ClientError
+
+    seeder, _, _ = parts
+    real_put = seeder._t.put_item
+    err = ClientError(response, "PutItem")
+
+    def put(**kwargs: Any) -> Any:
+        if kwargs["Item"].get("pk") == "SEED":
+            raise err
+        return real_put(**kwargs)
+
+    monkeypatch.setattr(seeder._t, "put_item", put)
+    with pytest.raises(ClientError) as raised:
+        seeder.apply(parse_bundle(BUNDLE))
+    assert raised.value is err
+
+    def read(**kwargs: Any) -> Any:
+        raise ClientError(response, "GetItem")
+
+    monkeypatch.setattr(seeder._t, "get_item", read)
+    with pytest.raises(ClientError):
+        seeder.apply(parse_bundle(BUNDLE))
+
+
+def test_a_permanent_save_error_after_a_failed_step_names_both(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Code review 532d3e40: the save's AccessDenied replaced the step failure, so the operator fixed the grant and
+    only then met the step that broke. The save error now carries the step failure as its cause."""
+    from botocore.exceptions import ClientError
+
+    seeder, _, _ = parts
+    real_put = seeder._t.put_item
+    denied = ClientError(
+        {"Error": {"Code": "AccessDeniedException"}, "ResponseMetadata": {"HTTPStatusCode": 400}}, "PutItem"
+    )
+    step = RuntimeError("a step failed")
+
+    def put(**kwargs: Any) -> Any:
+        if kwargs["Item"].get("pk") == "SEED":
+            raise denied
+        return real_put(**kwargs)
+
+    def broken(bundle: Any, state: Any, result: Any) -> None:
+        raise step
+
+    monkeypatch.setattr(seeder._t, "put_item", put)
+    monkeypatch.setattr(seeder, "_apply", broken)
+    with pytest.raises(ClientError) as raised:
+        seeder.apply(parse_bundle(BUNDLE))
+    assert raised.value is denied and raised.value.__cause__ is step
+    assert any("after a failed step: RuntimeError: a step failed" in n for n in getattr(raised.value, "__notes__", []))
+    # Lambda reports only the outermost error, so the step failure is in the log with its traceback.
+    logged = [r for r in caplog.records if r.exc_info and r.exc_info[1] is step]
+    assert logged and logged[0].levelname == "ERROR"
+
+
+def test_a_step_failure_survives_a_throttled_save(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Code review 7ada2148: a throttled save after a failed step must not swallow the step failure."""
+    from botocore.exceptions import ClientError
+
+    seeder, _, _ = parts
+    real_put = seeder._t.put_item
+    step = RuntimeError("a step failed")
+
+    saves: list[int] = []
+
+    def put(**kwargs: Any) -> Any:
+        if kwargs["Item"].get("pk") == "SEED":
+            saves.append(1)
+            raise ClientError(
+                {"Error": {"Code": "ThrottlingException"}, "ResponseMetadata": {"HTTPStatusCode": 400}}, "PutItem"
+            )
+        return real_put(**kwargs)
+
+    def broken(bundle: Any, state: Any, result: Any) -> None:
+        raise step
+
+    monkeypatch.setattr(seeder._t, "put_item", put)
+    monkeypatch.setattr(seeder, "_apply", broken)
+    with pytest.raises(RuntimeError) as raised:
+        seeder.apply(parse_bundle(BUNDLE))
+    assert raised.value is step
+    assert saves == [1]  # the save was tried
+    assert not getattr(step, "__notes__", None)  # a transient save adds nothing to the step failure
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+def test_an_interrupt_stays_an_interrupt_when_the_save_is_refused(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Code review 8d71fb11: a refused save after a KeyboardInterrupt turned the interrupt into a ClientError."""
+    from botocore.exceptions import ClientError
+
+    seeder, _, _ = parts
+    real_put = seeder._t.put_item
+    denied = ClientError(
+        {"Error": {"Code": "AccessDeniedException"}, "ResponseMetadata": {"HTTPStatusCode": 400}}, "PutItem"
+    )
+
+    def put(**kwargs: Any) -> Any:
+        if kwargs["Item"].get("pk") == "SEED":
+            raise denied
+        return real_put(**kwargs)
+
+    def interrupted(bundle: Any, state: Any, result: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(seeder._t, "put_item", put)
+    monkeypatch.setattr(seeder, "_apply", interrupted)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        seeder.apply(parse_bundle(BUNDLE))
+    assert raised.value.__cause__ is denied
+
+
+def test_a_transaction_conflict_on_the_seed_state_save_is_retried(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DynamoDB returns TransactionConflictException on a write to an item in a running transaction: the save of
+    the seed state is settled like a throttle, not failed (code review 8d71fb11: GetItem never returns it)."""
+    from botocore.exceptions import ClientError
+
+    seeder, _, _ = parts
+    real_put = seeder._t.put_item
+
+    def put(**kwargs: Any) -> Any:
+        if kwargs["Item"].get("pk") == "SEED":
+            raise ClientError(
+                {"Error": {"Code": "TransactionConflictException"}, "ResponseMetadata": {"HTTPStatusCode": 400}},
+                "PutItem",
+            )
+        return real_put(**kwargs)
+
+    monkeypatch.setattr(seeder._t, "put_item", put)
+    result = seeder.apply(parse_bundle(BUNDLE))  # the save conflicts and nothing landed, so the read-back misses
+    assert result.retry and not result.complete
+    assert result.errors[-1] == "saving the seed state: TransactionConflictException"

@@ -1190,9 +1190,10 @@ def test_p3001_the_gateway_is_deleted_before_its_key_access(default: Synth) -> N
     actions = _actions(resources[access]["Properties"]["PolicyDocument"]["Statement"])
     assert {
         "kms:Decrypt",
-        "kms:GenerateDataKey*",
+        "kms:GenerateDataKey",
         "bedrock-agentcore:InvokeWebSearch",
     } <= actions
+    assert not any(a.endswith("*") for a in actions)  # named one by one
     assert gateway in _waits_for(resources, target)
     (module,) = [
         k
@@ -1495,6 +1496,81 @@ def test_r14_the_crawler_touches_only_product_rows_and_the_owed_ingestion(
             "PRODUCT#*",
             "KB#INGESTION",
         ]
+    assert [
+        st
+        for st in statements
+        if st["Effect"] == "Deny" and st.get("Action") == "dynamodb:Scan"
+    ]
+
+
+def test_the_tool_gate_touches_only_the_ops_partitions_its_tools_use(
+    default: Synth,
+) -> None:
+    """ProtoShield: the gate had read-write on every ops row (chat ledgers, delivery
+    subscriptions, digest state and the rest). Its graph grant stays whole (node-id keys). Module definitions,
+    with their grants and MCP servers, sit in MODULE#* and stay writable."""
+    statements = _statements(default, "BackendAgentTools")
+    ops = [
+        st
+        for st in statements
+        if st["Effect"] == "Allow"
+        and "dynamodb:" in json.dumps(st.get("Action"))
+        and "OpsTable" in json.dumps(st["Resource"])
+    ]
+    assert ops, "no ops-table statement found"
+    by_keys = {
+        tuple(st["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"]): st[
+            "Action"
+        ]
+        for st in ops
+    }
+    writes = (
+        "MODULE#*",
+        "BUDGET#*",
+        "METER#*",
+        "PROBE#*",
+        "LINKS#*",
+        "AUDITED#*",
+        "WATCH#*",
+        "RADAR#*",
+    )
+    reads = (
+        "ANDON",
+        "MODULES",
+        "SKILL",
+        "PROFILE",
+        "PRODUCT#*",
+        "PRODUCTS",
+        "RADARS",
+        "FEEDBACK#*",
+        "WORKING#*",
+    )
+    assert set(by_keys) == {writes, reads, ("AUDIT#*",), ("GRAPHDELETE",)}
+    # The Neptune graph's delete queue: read, add and update, no delete.
+    assert by_keys[("GRAPHDELETE",)] == ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"]
+    assert "dynamodb:PutItem" in by_keys[writes]
+    # Audit rows: PutItem only, no update, delete or batch write.
+    assert by_keys[("AUDIT#*",)] == "dynamodb:PutItem"
+    assert not {"dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"} & set(
+        by_keys[reads]
+    )
+    # No user, delivery, chat-turn, grant-list or digest rows.
+    # The chat ledgers match BUDGET#* but are denied.
+    (deny,) = [
+        st
+        for st in statements
+        if st["Effect"] == "Deny"
+        and "ForAnyValue:StringLike" in st.get("Condition", {})
+    ]
+    assert deny["Condition"]["ForAnyValue:StringLike"]["dynamodb:LeadingKeys"] == [
+        "BUDGET#chat",
+        "BUDGET#chat-*",
+    ]
+    assert "dynamodb:UpdateItem" in deny["Action"] and "OpsTable" in json.dumps(
+        deny["Resource"]
+    )
+    flat = {k for keys in by_keys for k in keys}
+    assert not {"USER#*", "CHAT", "CHATTURN#*", "DIGEST", "QUOTA#*", "SEED"} & flat
     assert [
         st
         for st in statements
@@ -1918,3 +1994,32 @@ def test_finalize_and_the_sweep_may_delete_graph_nodes(default: Synth) -> None:
             "neptune-db:WriteDataViaQuery",
             "neptune-db:DeleteDataViaQuery",
         } <= _actions(graph), role
+
+
+def test_r65_the_crawler_has_only_the_object_actions_it_calls(default: Synth) -> None:
+    """ProtoShield and code review: CDK's read-write and delete grants add the ACL,
+    tagging and version variants and an unconditioned listing; the crawler, which parses untrusted pages, gets
+    GetObject, PutObject and DeleteObject on docs/* and ListBucket for the docs/ prefix only."""
+    resources = default.template.to_json()["Resources"]
+    statements = [
+        st
+        for k, p in default.resources("AWS::IAM::Policy").items()
+        if "BackendCrawler" in json.dumps(p["Properties"]["Roles"])
+        for st in p["Properties"]["PolicyDocument"]["Statement"]
+        if st.get("Effect") == "Allow"
+    ]
+    s3 = set()
+    for st in statements:
+        acts = st["Action"] if isinstance(st["Action"], list) else [st["Action"]]
+        s3 |= {a for a in acts if a.startswith("s3:")}
+    assert s3 == {"s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"}, s3
+    (listing,) = [st for st in statements if st["Action"] == "s3:ListBucket"]
+    assert listing["Condition"] == {"StringLike": {"s3:prefix": ["docs/*"]}}
+    assert resources  # the template synthesised
+
+
+def test_r72_the_watch_sweep_is_not_retried_by_lambda(default: Synth) -> None:
+    """Code review: a failed sweep goes to the DLQ at once, not through two more full sweeps."""
+    configs = default.resources("AWS::Lambda::EventInvokeConfig")
+    watch = [c for c in configs.values() if "BackendWatch" in json.dumps(c["Properties"]["FunctionName"])]
+    assert watch and watch[0]["Properties"]["MaximumRetryAttempts"] == 0

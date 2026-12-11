@@ -109,7 +109,7 @@ def module_actor(slug: str) -> str:
     return f"module:{slug}"
 
 
-ALWAYS_TOOLS = frozenset({"progress_update", "budget_status", "run_context", "run_definition"})
+ALWAYS_TOOLS = frozenset({"progress_update", "budget_status", "run_context", "run_definition", "run_cleanup"})
 
 # Only these templates may hold the special grants.
 SPECIAL_GRANTS: dict[ToolGrant, frozenset[ModuleTemplate]] = {

@@ -25,7 +25,6 @@ from __future__ import annotations
 import functools
 import json
 import logging
-import re
 import sys
 from collections.abc import Callable
 from datetime import datetime
@@ -49,9 +48,9 @@ from insights_radar.graph.indexer import (
     Reindexer,
 )
 from insights_radar.graph.legacy import run_import
-from insights_radar.graph.model import Node, node_type_of
-from insights_radar.graph.moderation import MAX_RUN_ORPHANS, SWEEP_SECONDS, NodeRemoval
-from insights_radar.graph.registry import CONCLUSIONS, ENTITIES, EVIDENCE, EdgeType
+from insights_radar.graph.model import Node
+from insights_radar.graph.moderation import SWEEP_SECONDS, NodeRemoval, run_entity_ids
+from insights_radar.graph.registry import CONCLUSIONS, EVIDENCE, EdgeType
 from insights_radar.graph.sample import SampleData
 from insights_radar.graph.search import TitanEmbedder
 from insights_radar.insights.delivery_runner import MAX_REQUEUES, Feedback, Queued, parse_message
@@ -348,25 +347,8 @@ def finalize(event: dict[str, Any], context: Any, ctx: Any = None) -> dict[str, 
     return run.to_public()
 
 
-_NODE_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,40}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-
-
-def _created_entities(value: Any) -> list[str]:
-    """The entity ids a runtime report lists as created by the run: strings in the node id form whose type is an
-    entity, without repeats, at most ``MAX_RUN_ORPHANS``. Anything else, or no list at all (a runtime from before
-    the field), is no ids: finalize then removes nothing."""
-    if not isinstance(value, list):
-        return []
-    ids: list[str] = []
-    for item in value[: MAX_RUN_ORPHANS * 2]:
-        if isinstance(item, str) and _NODE_ID_RE.fullmatch(item) and item not in ids:
-            try:
-                entity = node_type_of(item) in ENTITIES
-            except ValidationError:  # an unknown type prefix
-                continue
-            if entity:
-                ids.append(item)
-    return ids[:MAX_RUN_ORPHANS]
+# The runtime report's entity ids, validated as the cancel path's report is (``run_cleanup``).
+_created_entities = run_entity_ids
 
 
 def _count(value: Any) -> int | None:
@@ -633,6 +615,10 @@ def seed(event: dict[str, Any], context: Any, ctx: Any = None) -> dict[str, Any]
         "failed": sorted(report.failed),
         "warnings": sorted(report.warnings),
     }
+    if bundle is not None and bundle.get("retry"):
+        # The bundle's seed state could not be read or saved (throttled, a 5xx or a network failure): it is
+        # applied again when the Seed next runs, which the deploy output now says instead of only the log.
+        out["seed_bundle_retry"] = True
     if imported is not None:
         # An import that ran out of time resumes when the Seed runs again: the next deploy that changes it,
         # or `aws lambda invoke` by hand (see Upgrading in the implementation guide).

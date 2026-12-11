@@ -1552,3 +1552,74 @@ def test_the_payload_always_carries_the_created_entities_capped() -> None:
     assert RunOutcome("succeeded").to_payload()["created_entities"] == []
     many = RunOutcome("cancelled", created_entities=[ENTITY_IDS[0]] * (MAX_CREATED_ENTITIES + 1))
     assert len(many.to_payload()["created_entities"]) == MAX_CREATED_ENTITIES
+
+
+def _cancelled_mid_run(backend: FakeBackend) -> RunOutcome:
+    backend.handlers["kg_add_evidence"] = lambda body: (409, {"code": "run_finished", "message": "run has ended"})
+    model = ScriptedModel(
+        [
+            use("kg_upsert_entity", {"type": "regulation", "name": "Example regulation"}, "u1"),
+            use("kg_add_evidence", {"type": "evidence", "title": "t"}, "e1"),
+            say("never"),
+        ]
+    )
+    return runner(backend, model).run(payload())
+
+
+def test_a_cancelled_run_reports_its_unused_entities_to_the_backend() -> None:
+    """airup probe 2026-12-11: Cancel stops the execution, so the outcome never reaches finalize; the runtime
+    reports the entities it left unused through run_cleanup instead."""
+    backend = _upserting_backend()
+    sent: list[dict[str, Any]] = []
+    backend.handlers["run_cleanup"] = lambda body: (sent.append(body), (200, {"removed": ENTITY_IDS[:1]}))[1]
+    out = _cancelled_mid_run(backend)
+    assert out.status == "cancelled" and sent == [{"created_entities": ENTITY_IDS[:1], "status": "cancelled"}]
+
+
+def test_a_failed_run_cleanup_leaves_the_outcome_as_it_was() -> None:
+    backend = _upserting_backend()
+    backend.handlers["run_cleanup"] = lambda body: (500, {"code": "internal", "message": "down"})
+    out = _cancelled_mid_run(backend)
+    assert out.status == "cancelled" and out.created_entities == ENTITY_IDS[:1]
+    # The cleanup was asked for and failed; it did not simply go unsent (code review 9b23a61d).
+    assert any(path.endswith("/run_cleanup") for _, path, _, _ in backend.requests)
+
+
+def test_every_run_with_unused_entities_reports_them_and_others_do_not() -> None:
+    """A cancel in the last model turn leaves no refused call to notice it by, so the runtime always reports; the
+    backend removes nothing unless the run is recorded cancelled (security review of the cancel fix #2)."""
+    backend = _upserting_backend()
+    backend.handlers["kg_add_evidence"] = lambda body: (409, {"code": "budget_exhausted", "message": "spent"})
+    model = ScriptedModel(
+        [
+            use("kg_upsert_entity", {"type": "regulation", "name": "x"}, "u1"),
+            use("kg_add_evidence", {"type": "evidence", "title": "t"}, "e1"),
+            say("never"),
+        ]
+    )
+    assert runner(backend, model).run(payload()).status == "budget_exhausted"
+    sent = [body for _, path, body, _ in backend.requests if path.endswith("/run_cleanup")]
+    assert sent and sent[0]["status"] == "budget_exhausted"
+    quiet = FakeBackend(tools=["kg_add_evidence"])
+    quiet.handlers["kg_add_evidence"] = lambda body: (409, {"code": "run_finished", "message": "run has ended"})
+    model = ScriptedModel([use("kg_add_evidence", {"type": "evidence", "title": "t"}, "e1"), say("never")])
+    assert runner(quiet, model).run(payload()).status == "cancelled"
+    assert not any(path.endswith("/run_cleanup") for _, path, _, _ in quiet.requests)
+
+
+def test_a_run_cleanup_whose_client_cannot_be_made_is_skipped() -> None:
+    def broken(token: str) -> Any:
+        raise RuntimeError("no client")
+
+    rt = runner(_upserting_backend(), ScriptedModel([say("never")]))
+    rt._api_factory = broken
+    assert rt._report_cleanup({"run_token": "t"}, ENTITY_IDS[:1], "cancelled") == 0
+
+
+def test_a_run_that_succeeded_reports_nothing_to_run_cleanup() -> None:
+    """It keeps what it made (r54); the call would only cost a round trip (review of the cancel fix round 3 #2)."""
+    backend = _upserting_backend()
+    model = ScriptedModel([use("kg_upsert_entity", {"type": "regulation", "name": "x"}, "u1"), say("done")])
+    out = runner(backend, model).run(payload())
+    assert out.status == "succeeded" and out.created_entities == ENTITY_IDS[:1]
+    assert not any(path.endswith("/run_cleanup") for _, path, _, _ in backend.requests)

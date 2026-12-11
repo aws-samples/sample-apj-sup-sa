@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -32,6 +33,8 @@ from insights_radar.modules.repository import ModuleRepository
 from insights_radar.modules.templates import builtin_modules
 from insights_radar.profile.model import parse_profile
 from insights_radar.profile.repository import READ_ERRORS, ProfileRepository
+
+log = logging.getLogger(__name__)
 
 BUNDLE_VERSION = 1
 MAX_MODULES = 30
@@ -77,6 +80,8 @@ class SeedResult:
     errors: list[str] = field(default_factory=list)
     # Every step ran (with or without per-item errors); False when one raised.
     complete: bool = False
+    # A read or save of the seed state the table refused: the bundle is left to be tried again next deploy.
+    retry: bool = False
 
     def to_public(self) -> dict[str, Any]:
         return {
@@ -86,6 +91,8 @@ class SeedResult:
             "sources_skipped": self.sources_skipped,
             "sources_retired": self.sources_retired,
             "errors": self.errors,
+            # True: a read or save of the seed state failed, so the next deploy applies the bundle again.
+            "retry": self.retry,
         }
 
 
@@ -236,6 +243,33 @@ def parse_bundle(raw: Any) -> Bundle:
     )
 
 
+def _error_code(err: Exception) -> str:
+    """The AWS error code of a refused call, or the exception's type when there is none."""
+    code = err.response.get("Error", {}).get("Code") if isinstance(err, ClientError) else None
+    return str(code or type(err).__name__)
+
+
+_THROTTLED = frozenset(
+    {
+        "ThrottlingException",
+        "ProvisionedThroughputExceededException",
+        "RequestLimitExceeded",
+        "TransactionConflictException",
+        "InternalServerError",
+    }
+)
+
+
+def _transient(err: Exception) -> bool:
+    """A throttle, a 5xx or a network failure: worth trying again next deploy. Anything else (AccessDenied, a
+    ValidationException such as a state item past 400 KB) is a fault the operator must see, so it fails the deploy."""
+    if not isinstance(err, ClientError):
+        return True  # READ_ERRORS holds only ClientError and network errors
+    code = err.response.get("Error", {}).get("Code")
+    status = err.response.get("ResponseMetadata", {}).get("HTTPStatusCode") or 0
+    return code in _THROTTLED or int(status) >= 500
+
+
 class Seeder:
     def __init__(self, ops_table: Any, modules: ModuleRepository, profile: ProfileRepository) -> None:
         self._t = ops_table
@@ -261,34 +295,91 @@ class Seeder:
         }
 
     def apply(self, bundle: Bundle) -> SeedResult:
-        state = self._state()
         result = SeedResult()
+        try:
+            state = self._state()
+        except READ_ERRORS as err:
+            # A throttled read of the seed state skips the bundle this deploy, so the deploy's later steps
+            # (migrations, the 1.0 graph import) still run; the bundle is tried again when the Seed next runs.
+            # A refusal is not transient and fails the deploy.
+            if not _transient(err):
+                raise
+            result.errors.append(f"reading the seed state: {_error_code(err)}")
+            result.retry = True
+            return result
         if state["digest"] == bundle.digest:
             # Applied in full before and unchanged since: writing it again would only bump versions, and an
             # administrator with an editor open would then get a conflict on save.
             result.profile = "unchanged"
+            result.complete = True  # applied in full before: nothing is left to apply
             return result
+        failure: BaseException | None = None
         try:
             self._apply(bundle, state, result)
+        except BaseException as err:
+            failure = err
+            raise
         finally:
             # What was written is recorded even when a later step fails, or the next deploy would read the
             # bundle's own writes as an administrator's edits and never update them again. The digest only
             # marks a bundle applied in full, so a failed one is tried again.
-            self._t.put_item(
-                Item={
-                    **_STATE_KEY,
-                    # Applied in full, per-item errors included (they are reported, and retrying them
-                    # unchanged would only bump versions on every deploy): marked done.
-                    "digest": bundle.digest if result.complete else "",
-                    "profile_version": state["profile_version"],
-                    "modules": state["modules"],
-                    "created": state["created"],
-                    "sources": state["sources"],
-                    "retired": state["retired"],
-                    "existing": state["existing"],
-                }
-            )
+            try:
+                self._save_state(bundle, state, done=result.complete)
+            except READ_ERRORS as err:
+                # A throttle, a 5xx or a lost reply does not say whether the put landed, so for a bundle applied
+                # in full the stored digest is read back to settle it; a partly applied one is retried without it.
+                # Any other error (AccessDenied, a state item past 400 KB) fails the deploy so the operator sees it.
+                if not _transient(err):
+                    if failure is not None and not isinstance(failure, Exception):
+                        # An interrupt or exit stays one: the refused save is logged, the signal goes on.
+                        log.error("could not save the seed state while stopping", exc_info=err)
+                        raise failure from err
+                    if failure is not None:
+                        # Name the step that broke too, or the operator fixes the grant and only then meets it.
+                        # Lambda reports only the outermost error, so the step failure is logged with its traceback
+                        # and named in the note as well as chained.
+                        log.error("seed bundle step failed before the seed state save", exc_info=failure)
+                        detail = f"{type(failure).__name__}: {failure}" if str(failure) else type(failure).__name__
+                        err.add_note(f"raised while saving the seed state after a failed step: {detail}")
+                        raise err from failure
+                    raise
+                code = _error_code(err)
+                stored: str | None = None
+                if result.complete:
+                    try:
+                        stored = self._stored_digest()
+                    except READ_ERRORS as read_err:
+                        code = f"{code}; unknown whether it was saved, the read-back failed: {_error_code(read_err)}"
+                if result.complete and stored == bundle.digest:
+                    result.errors.append(f"saving the seed state (saved; the call reported {code})")
+                else:
+                    result.errors.append(f"saving the seed state: {code}")
+                    result.complete = False
+                    result.retry = True
         return result
+
+    def _stored_digest(self) -> str | None:
+        """The digest the seed state holds now, read consistently."""
+        item = self._t.get_item(Key=_STATE_KEY, ConsistentRead=True).get("Item") or {}
+        digest = item.get("digest")
+        return digest if isinstance(digest, str) else None
+
+    def _save_state(self, bundle: Bundle, state: dict[str, Any], *, done: bool) -> None:
+        """Save what was written; the digest only when the bundle was applied in full."""
+        self._t.put_item(
+            Item={
+                **_STATE_KEY,
+                # Applied in full, per-item errors included (they are reported, and retrying them
+                # unchanged would only bump versions on every deploy): marked done.
+                "digest": bundle.digest if done else "",
+                "profile_version": state["profile_version"],
+                "modules": state["modules"],
+                "created": state["created"],
+                "sources": state["sources"],
+                "retired": state["retired"],
+                "existing": state["existing"],
+            }
+        )
 
     def _apply(self, bundle: Bundle, state: dict[str, Any], result: SeedResult) -> None:
         # A profile save that failed for a passing reason leaves the bundle not applied in full, so the next

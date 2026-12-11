@@ -207,6 +207,60 @@ def test_an_import_that_runs_out_of_time_resumes_where_it_stopped(
     assert legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph") is None
 
 
+_LEASE = {"pk": "MIGRATION#import_graph_lease:air-1-0-graph", "sk": "LEASE"}
+
+
+def test_a_seed_run_that_finds_the_import_lease_held_imports_nothing(ctx: TestContext) -> None:
+    # Code and security review 15ed8a77: two Seed runs never import at once.
+    from insights_radar.core.dynamo import MigrationLedger
+
+    now = int(ctx.legacy_import.now().timestamp())
+    ctx.ops_table.put_item(Item={**_LEASE, "owner": "L#other", "expires": now + 60})
+    ledger = MigrationLedger(ctx.ops_table)
+    out = legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph")
+    assert out is not None and out["busy"] and not out["finished"] and out["nodes"] == 0
+    assert ctx.cypher.run("MATCH (n:V:Node) RETURN count(n) AS c")[0]["c"] == 0
+    assert ctx.ops_table.get_item(Key=_LEASE)["Item"]["owner"] == "L#other"  # not released by this run
+    # A lease past its expiry belongs to a run that died: the next run takes it, imports and frees it.
+    ctx.ops_table.put_item(Item={**_LEASE, "owner": "L#other", "expires": now - 1})
+    out = legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph")
+    assert out is not None and out["finished"] and out["nodes"] == 3
+    assert "Item" not in ctx.ops_table.get_item(Key=_LEASE)
+
+
+def test_a_run_whose_lease_was_taken_stops_after_its_page(ctx: TestContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    from insights_radar.core.dynamo import MigrationLedger
+
+    monkeypatch.setattr(legacy, "PAGE", 2)
+    ledger = MigrationLedger(ctx.ops_table)
+    pages: list[int] = []
+
+    def other_run_takes_it() -> bool:
+        pages.append(1)
+        if len(pages) == 2:  # after the first page
+            ctx.ops_table.put_item(Item={**_LEASE, "owner": "L#other", "expires": 2**40})
+        return True
+
+    out = legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, other_run_takes_it, "air-1-0-graph")
+    assert out is not None and not out["finished"] and len(pages) == 2  # before the pass, then after its first page
+    assert ledger.cursor("import_graph_nodes:air-1-0-graph:v1") is not None
+    assert ctx.ops_table.get_item(Key=_LEASE)["Item"]["owner"] == "L#other"
+
+
+def test_the_import_lease_is_freed_when_a_pass_raises(ctx: TestContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    from insights_radar.core.dynamo import MigrationLedger
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("neptune busy")
+
+    monkeypatch.setattr(ctx.legacy_import, "nodes", boom)
+    with pytest.raises(RuntimeError):
+        legacy.run_import(
+            ctx.ops_table, MigrationLedger(ctx.ops_table), ctx.legacy_import, lambda: True, "air-1-0-graph"
+        )
+    assert "Item" not in ctx.ops_table.get_item(Key=_LEASE)
+
+
 def test_a_pass_that_raises_part_way_still_counts_the_pages_it_wrote(
     ctx: TestContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -453,6 +507,365 @@ def test_a_node_deleted_while_the_import_is_unfinished_is_not_brought_back(ctx: 
     assert not ctx.cypher.run("MATCH (k:V:NameKey) WHERE k.node_id = $id RETURN 1 AS ok", {"id": BOLT})
     ctx.legacy_import.mark_finished("air-1-0-graph")
     assert not ctx.cypher.run("MATCH (g:V:Gone) RETURN 1 AS ok", {})  # the marks go with the import
+
+
+def test_delete_if_unlinked_leaves_a_node_the_import_has_not_checked_and_marks_nothing(ctx: TestContext) -> None:
+    # Code review 6fefba4 #1, 6cbfefc #1: a page failed before its check, so ACME keeps its flag. Run cleanup
+    # must neither delete it nor mark it, or the rerun's check would delete a node the app may have linked.
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) SET n._unchecked = true", {"id": ACME})
+    assert not ctx.graph.delete_if_unlinked(ctx.graph.get(ACME))
+    assert not ctx.cypher.run("MATCH (g:V:Gone {`~id`: $g}) RETURN 1 AS ok", {"g": f"GONE#{ACME}"})
+    ctx.legacy_import.nodes(legacy.ImportReport())  # the rerun checks it: no mark, so it stays and is checked
+    assert ctx.graph.get(ACME).id == ACME
+    assert not ctx.cypher.run(
+        "MATCH (n:V:Node {`~id`: $id}) WHERE n._unchecked IS NOT NULL RETURN 1 AS ok", {"id": ACME}
+    )
+    assert ctx.graph.delete_if_unlinked(ctx.graph.get(ACME))  # checked and unlinked here, so now it goes
+
+
+def test_a_node_made_by_a_failed_page_and_deleted_since_goes_on_the_rerun(ctx: TestContext) -> None:
+    # Security review 1d6b7b9 #1: the MERGE made the node again after a delete, and the page failed before its
+    # check. The mark is there, so the rerun deletes it.
+    from insights_radar.core.errors import NotFoundError
+
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) SET n._unchecked = true", {"id": BOLT})
+    ctx.graph._mark_gone(BOLT)
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    with pytest.raises(NotFoundError):
+        ctx.graph.get(BOLT)
+
+
+def test_a_node_deleted_by_the_app_stays_gone_with_its_key_on_the_rerun(ctx: TestContext) -> None:
+    # Code review aa54c2e #5, 8a84470 #4: a real delete(), then a rerun, which skips the marked node.
+    from insights_radar.core.errors import NotFoundError
+
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.graph.delete(ACME)
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    with pytest.raises(NotFoundError):
+        ctx.graph.get(ACME)
+    assert ctx.graph.find_entity(NodeType.ORGANIZATION, "Acme Motors") is None
+
+
+def _fail_the_delete(ctx: TestContext, monkeypatch: Any, *, after_it_ran: bool) -> list[str]:
+    """Make delete()'s DETACH DELETE raise, before it runs or after it ran (a client timeout)."""
+    real = ctx.graph._run
+    failed: list[str] = []
+
+    def failing(query: str, **params: Any) -> Any:
+        if " DETACH DELETE n " in query and "merge_into" not in query and "UNWIND" not in query:
+            failed.append(query)
+            if after_it_ran:
+                real(query, **params)
+            raise RuntimeError("delete failed")
+        return real(query, **params)
+
+    monkeypatch.setattr(ctx.graph, "_run", failing)
+    return failed
+
+
+def _gone_mark(ctx: TestContext, node_id: str) -> bool:
+    return bool(ctx.cypher.run("MATCH (g:V:Gone {`~id`: $g}) RETURN 1 AS ok", {"g": f"GONE#{node_id}"}))
+
+
+def test_a_failed_delete_of_an_unchecked_node_keeps_the_node_through_the_rerun(
+    ctx: TestContext, monkeypatch: Any
+) -> None:
+    # Code review aa54c2e #1, 8a84470 #1: the delete raised, so the node stays in use and the rerun must not
+    # delete it; the mark stays, and the node is marked checked instead.
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) SET n._unchecked = true", {"id": BOLT})
+    failed = _fail_the_delete(ctx, monkeypatch, after_it_ran=False)
+    with pytest.raises(RuntimeError):
+        ctx.graph.delete(BOLT)
+    assert len(failed) == 1
+    monkeypatch.undo()
+    assert _gone_mark(ctx, BOLT)
+    assert not ctx.cypher.run(
+        "MATCH (n:V:Node {`~id`: $id}) WHERE n._unchecked IS NOT NULL OR n._del IS NOT NULL RETURN 1 AS ok",
+        {"id": BOLT},
+    )
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    assert ctx.graph.get(BOLT).id == BOLT
+
+
+def test_a_delete_that_raised_after_it_ran_is_not_undone_by_the_rerun(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 8a84470 #1, security review 8a84470 #1(a): a client timeout after the server deleted the node.
+    from insights_radar.core.errors import NotFoundError
+
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    failed = _fail_the_delete(ctx, monkeypatch, after_it_ran=True)
+    with pytest.raises(RuntimeError):
+        ctx.graph.delete(BOLT)
+    assert len(failed) == 1
+    monkeypatch.undo()
+    assert _gone_mark(ctx, BOLT)
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    with pytest.raises(NotFoundError):
+        ctx.graph.get(BOLT)
+
+
+def test_the_import_leaves_a_node_another_run_checked_after_this_one_read_it(
+    ctx: TestContext, monkeypatch: Any
+) -> None:
+    # Security review aa54c2e #1, code review 8a84470 #3: the delete query itself rechecks _unchecked.
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) SET n._unchecked = true", {"id": BOLT})
+    ctx.graph._mark_gone(BOLT)
+    real = ctx.legacy_import._batched
+    seen: list[str] = []
+
+    def other_run_checks_first(query: str, rows: Any, *args: Any, **kwargs: Any) -> Any:
+        if "DETACH DELETE n" in query and rows:
+            seen.append(query)
+            ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) REMOVE n._unchecked", {"id": BOLT})
+        return real(query, rows, *args, **kwargs)
+
+    monkeypatch.setattr(ctx.legacy_import, "_batched", other_run_checks_first)
+    report = ctx.legacy_import.nodes(legacy.ImportReport())
+    assert seen
+    assert report.nodes == 0  # security review d29bee0 #5: nothing made, nothing deleted
+    assert ctx.graph.get(BOLT).id == BOLT
+
+
+def test_a_copy_the_import_made_after_a_timed_out_delete_still_goes(ctx: TestContext, monkeypatch: Any) -> None:
+    # Security review d29bee0 #1: the delete went through, the import's MERGE made the node again (unchecked),
+    # then the client timed out. The failed delete must not mark that copy checked; the import's check deletes it.
+    from insights_radar.core.errors import NotFoundError
+
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) SET n._unchecked = true", {"id": BOLT})
+    real = ctx.graph._run
+
+    def deleted_then_made_again(query: str, **params: Any) -> Any:
+        if " DETACH DELETE n " in query and "merge_into" not in query:
+            real(query, **params)
+            ctx.cypher.run("CREATE (:V:Node {`~id`: $id, _unchecked: 'C#copy'})", {"id": BOLT})  # the import's MERGE
+            raise RuntimeError("delete failed")
+        return real(query, **params)
+
+    monkeypatch.setattr(ctx.graph, "_run", deleted_then_made_again)
+    with pytest.raises(RuntimeError):
+        ctx.graph.delete(BOLT)
+    monkeypatch.undo()
+    assert ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) WHERE n._unchecked IS NOT NULL RETURN 1 AS ok", {"id": BOLT})
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    with pytest.raises(NotFoundError):
+        ctx.graph.get(BOLT)
+
+
+def test_a_copy_another_run_made_after_this_run_read_the_page_still_goes(ctx: TestContext, monkeypatch: Any) -> None:
+    # Security review c47a32f6 #1: run A reads the node unmarked; a delete then removes it and run B's MERGE makes
+    # a copy with its own token, and B dies before its check. A's token-gated REMOVE misses the copy, so A must
+    # check the page again before it moves the cursor on.
+    from insights_radar.core.errors import NotFoundError
+
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) SET n._unchecked = 'C#first'", {"id": BOLT})
+    real = ctx.legacy_import._batched
+    done: list[str] = []
+
+    def deleted_and_copied_before_the_remove(query: str, rows: Any, *args: Any, **kwargs: Any) -> Any:
+        if not done and "REMOVE n._unchecked" in query and any(r["id"] == BOLT for r in rows):
+            done.append(query)
+            ctx.graph._mark_gone(BOLT)
+            ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) DETACH DELETE n", {"id": BOLT})
+            ctx.cypher.run("CREATE (:V:Node {`~id`: $id, _unchecked: 'C#copy'})", {"id": BOLT})  # run B's MERGE
+        return real(query, rows, *args, **kwargs)
+
+    monkeypatch.setattr(ctx.legacy_import, "_batched", deleted_and_copied_before_the_remove)
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    assert done and "_del IS NOT NULL" not in done[0]
+    with pytest.raises(NotFoundError):
+        ctx.graph.get(BOLT)
+
+
+def test_a_page_whose_copies_keep_changing_raises_so_it_runs_again(ctx: TestContext, monkeypatch: Any) -> None:
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    calls: list[int] = []
+
+    def always_a_new_copy(ids: list[str]) -> dict[str, Any]:
+        calls.append(1)
+        return {BOLT: f"C#copy{len(calls)}"}
+
+    monkeypatch.setattr(ctx.legacy_import, "_unchecked", always_a_new_copy)
+    with pytest.raises(RuntimeError, match="still unchecked"):
+        ctx.legacy_import.nodes(legacy.ImportReport())
+    assert len(calls) == legacy.CHECKS
+
+
+def test_a_failed_delete_whose_cleanup_fails_too_raises_the_delete_error(
+    ctx: TestContext, monkeypatch: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Security review d29bee0 #4: the original error is raised, and the cleanup's failure is logged.
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) SET n._unchecked = true", {"id": BOLT})
+    real = ctx.graph._run
+
+    def both_fail(query: str, **params: Any) -> Any:
+        if " DETACH DELETE n " in query and "merge_into" not in query:
+            raise RuntimeError("delete failed")
+        if "REMOVE n._unchecked, n._del" in query:
+            raise ConnectionError("cleanup failed")
+        return real(query, **params)
+
+    monkeypatch.setattr(ctx.graph, "_run", both_fail)
+    with pytest.raises(RuntimeError, match="delete failed"):
+        ctx.graph.delete(BOLT)
+    assert f"could not mark {BOLT} checked" in caplog.text
+    monkeypatch.undo()
+    # The accepted end state (code review 7470fd9 #5): still unchecked with its mark, so it goes on the rerun.
+    assert _gone_mark(ctx, BOLT)
+    assert ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) WHERE n._unchecked IS NOT NULL RETURN 1 AS ok", {"id": BOLT})
+
+
+def test_the_import_leaves_a_node_a_delete_stamped_to_that_delete(ctx: TestContext) -> None:
+    # Security review 7470fd9 #1: a delete stamped the node and died (or has not run its cleanup yet) before the
+    # import's check. The import must not delete a node the delete may have left in use; it marks it checked.
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) SET n._unchecked = true, n._del = 'C#stamp'", {"id": BOLT})
+    ctx.graph._mark_gone(BOLT)
+    report = ctx.legacy_import.nodes(legacy.ImportReport())
+    assert report.nodes == 0
+    assert ctx.graph.get(BOLT).id == BOLT
+    assert not ctx.cypher.run(
+        "MATCH (n:V:Node {`~id`: $id}) WHERE n._unchecked IS NOT NULL OR n._del IS NOT NULL RETURN 1 AS ok",
+        {"id": BOLT},
+    )
+
+
+def test_a_second_delete_cannot_stamp_the_copy_made_after_the_first_went_through(
+    ctx: TestContext, monkeypatch: Any
+) -> None:
+    # Code review 87eface #1: D2 read the node, D1 deleted it, the import made a copy; D2's stamp and cleanup
+    # name the token of the node D2 read, so they miss the copy, and the import's check deletes it.
+    from insights_radar.core.errors import NotFoundError
+
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) SET n._unchecked = 'C#first'", {"id": BOLT})
+    real = ctx.graph._run
+
+    def first_delete_and_copy_in_between(query: str, **params: Any) -> Any:
+        out = real(query, **params)
+        if query.startswith("MATCH (g:V:Gone"):  # D2's reads are done
+            ctx.cypher.run("MERGE (:V:Gone {`~id`: $g})", {"g": f"GONE#{BOLT}"})  # D1's mark
+            ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) DETACH DELETE n", {"id": BOLT})  # D1's delete
+            ctx.cypher.run("CREATE (:V:Node {`~id`: $id, _unchecked: 'C#copy'})", {"id": BOLT})  # the MERGE
+        return out
+
+    def d2_fails(query: str, **params: Any) -> Any:
+        if " DETACH DELETE n " in query and "merge_into" not in query:
+            raise RuntimeError("delete failed")
+        return first_delete_and_copy_in_between(query, **params)
+
+    monkeypatch.setattr(ctx.graph, "_run", d2_fails)
+    with pytest.raises(RuntimeError):
+        ctx.graph.delete(BOLT)
+    monkeypatch.undo()
+    assert ctx.cypher.run(
+        "MATCH (n:V:Node {`~id`: $id}) WHERE n._unchecked = 'C#copy' AND n._del IS NULL RETURN 1 AS ok", {"id": BOLT}
+    )
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    with pytest.raises(NotFoundError):
+        ctx.graph.get(BOLT)
+
+
+def test_a_failed_delete_of_the_copy_made_after_a_delete_leaves_it_to_the_import(
+    ctx: TestContext, monkeypatch: Any
+) -> None:
+    # Code review 90f3a6e #1: D1 deleted the node, the import made a copy, D2 read the copy and failed. The copy
+    # carries D1's mark, so D2 does not stamp it or mark it checked; the import's check deletes it.
+    from insights_radar.core.errors import NotFoundError
+
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.graph._mark_gone(BOLT)  # D1's mark; D1's delete and the copy:
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) SET n._unchecked = 'C#copy'", {"id": BOLT})
+    failed = _fail_the_delete(ctx, monkeypatch, after_it_ran=False)
+    with pytest.raises(RuntimeError):
+        ctx.graph.delete(BOLT)
+    assert len(failed) == 1
+    monkeypatch.undo()
+    assert ctx.cypher.run(
+        "MATCH (n:V:Node {`~id`: $id}) WHERE n._unchecked = 'C#copy' AND n._del IS NULL RETURN 1 AS ok", {"id": BOLT}
+    )
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    with pytest.raises(NotFoundError):
+        ctx.graph.get(BOLT)
+
+
+def test_a_delete_whose_stamp_fails_leaves_the_node_checked(ctx: TestContext, monkeypatch: Any) -> None:
+    # Code review 7470fd9 #1: the stamp itself raised, so the delete was never sent and the node must stay.
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) SET n._unchecked = true", {"id": BOLT})
+    real = ctx.graph._run
+
+    def stamp_fails(query: str, **params: Any) -> Any:
+        if "SET n._del" in query:
+            raise RuntimeError("stamp failed")
+        return real(query, **params)
+
+    monkeypatch.setattr(ctx.graph, "_run", stamp_fails)
+    with pytest.raises(RuntimeError, match="stamp failed"):
+        ctx.graph.delete(BOLT)
+    monkeypatch.undo()
+    assert not ctx.cypher.run(
+        "MATCH (n:V:Node {`~id`: $id}) WHERE n._unchecked IS NOT NULL OR n._del IS NOT NULL RETURN 1 AS ok",
+        {"id": BOLT},
+    )
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    assert ctx.graph.get(BOLT).id == BOLT
+
+
+def test_a_delete_whose_stamp_and_cleanup_both_fail_logs_and_raises(
+    ctx: TestContext, monkeypatch: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The node stays unchecked (the import's check then decides it), and the stamp's error reaches the caller.
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $id}) SET n._unchecked = true", {"id": BOLT})
+    real = ctx.graph._run
+
+    def both_fail(query: str, **params: Any) -> Any:
+        if "SET n._del" in query or "REMOVE n._unchecked, n._del" in query:
+            raise RuntimeError("graph down")
+        return real(query, **params)
+
+    monkeypatch.setattr(ctx.graph, "_run", both_fail)
+    with pytest.raises(RuntimeError, match="graph down"):
+        ctx.graph.delete(BOLT)
+    assert f"could not mark {BOLT} checked" in caplog.text
+
+
+def test_a_lease_release_that_fails_is_logged(ctx: TestContext, caplog: pytest.LogCaptureFixture) -> None:
+    # The lease expires by itself, so a failed release never stops the Seed.
+    lease = legacy._Lease(ctx.ops_table, "air-1-0-graph", ctx.legacy_import)
+    assert lease.take()
+
+    class Down:
+        meta = ctx.ops_table.meta
+
+        def delete_item(self, **kwargs: Any) -> None:
+            raise RuntimeError("table down")
+
+    lease._t = Down()
+    lease.release()
+    assert "could not release the import lease" in caplog.text
 
 
 def test_a_delete_with_no_import_running_leaves_no_mark(ctx: TestContext) -> None:
