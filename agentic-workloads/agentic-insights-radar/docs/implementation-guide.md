@@ -454,7 +454,10 @@ and input types to the template (see [Upgrading](#upgrading)). All ship **turned
 | Radar curator (`curator`) | Proposes radar entry changes following each radar's mode | entities, signals, trends, insights | radar suggestions | `kg_read`, `radar_suggest` | every 6 hours |
 
 Tool grants map to agent tools (`backend/src/insights_radar/modules/model.py`). Every module also has
-`run_context`, `budget_status` and `progress_update`.
+`run_context`, `budget_status` and `progress_update`. The runtime itself, never the model, also calls
+`run_definition` (the module as the backend stores it) and `run_cleanup` (at the end of a run that did not
+succeed, the entities it created and left unused; the backend removes those that are still unlinked when the
+run was cancelled).
 
 | Grant | Tools | Notes |
 |---|---|---|
@@ -1221,6 +1224,9 @@ add a CloudFront geographic restriction to the distribution.
    An import that ran out of the Seed's 900 seconds records where it stopped; run the Seed again to
    continue (`aws lambda invoke --cli-read-timeout 0 --function-name <the BackendSeed function> out.json`, until
    `graph_imported.finished` is `true` in `out.json`; a done import returns no `graph_imported`).
+   Only one Seed run imports at a time. A run that finds another one importing returns
+   `graph_imported.busy: true` and changes nothing; if the other run died (a timeout, for example),
+   its hold lapses after 16 minutes, so wait that long before you run the Seed again.
    Not imported: create idempotency keys (they expire within 7 days), output listing items (replaced
    by each node's `created_at`), and merge claims (rerun a merge that stopped). An edge to a node 1.0
    had already deleted is skipped and counted. Keep the AI kill switch on until the import has

@@ -40,7 +40,7 @@ from insights_radar.core.names import NameNormalizer
 from insights_radar.core.tokens import BudgetSnapshot
 from insights_radar.core.urls import UrlGuard
 from insights_radar.graph.model import Node, NodeFactory, node_type_of
-from insights_radar.graph.moderation import QUEUE_PK, NodeRemoval
+from insights_radar.graph.moderation import QUEUE_PK, NodeRemoval, run_entity_ids
 from insights_radar.graph.registry import (
     ENTITIES,
     EVIDENCE,
@@ -56,6 +56,7 @@ from insights_radar.insights.service import lifecycle_ended
 from insights_radar.modules.catalog import ModelCatalog
 from insights_radar.modules.model import PRIVATE_OUTPUT_TYPES, ModuleDefinition, module_actor, private_hider
 from insights_radar.modules.prompts import clean_admin_text
+from insights_radar.modules.repository import RunStatus
 from insights_radar.modules.skills import MAX_SKILL_BYTES
 from insights_radar.profile.model import list_key
 
@@ -102,6 +103,7 @@ BOOKKEEPING_TOOLS = frozenset(
         "run_context",
         "run_definition",
         "budget_status",
+        "run_cleanup",
         "progress_update",
         "source_update_cursor",
         "source_mark_read",
@@ -113,7 +115,8 @@ INBOX_SHOWN = 40
 # Of those, only budget_status survives the end of the run: run_definition returns MCP server
 # addresses (which can embed a credential) and run_context the product profile, and a finished run
 # has no reason to read either for the rest of its token's eight-hour life.
-BOOKKEEPING_AFTER_RUN = frozenset({"budget_status"})
+# run_cleanup exists for the end of the run: a cancelled run's runtime reports the entities it left unused.
+BOOKKEEPING_AFTER_RUN = frozenset({"budget_status", "run_cleanup"})
 # Tools that change stored state; each successful call leaves an audit row naming the module and run.
 AUDITED_TOOLS = frozenset(
     {
@@ -181,6 +184,7 @@ class AgentTools:
             "run_context": self.run_context,
             "run_definition": self.run_definition,
             "budget_status": self.budget_status,
+            "run_cleanup": self.run_cleanup,
             "progress_update": self.progress_update,
             "kg_schema": self.kg_schema,
             "kg_search": self.kg_search,
@@ -478,6 +482,17 @@ class AgentTools:
 
     def _snapshot(self, claims: RunClaims, module: ModuleDefinition) -> BudgetSnapshot:
         return self._allowance(claims, module)[0]
+
+    def run_cleanup(self, claims: RunClaims, module: ModuleDefinition, b: Body) -> Any:
+        """A cancelled run's runtime reports the entities it created and named in no later write
+        (``ModuleService.clean_cancelled``). For any run that is not cancelled it removes nothing."""
+        b.only("created_entities", "status")
+        ids = run_entity_ids(b.raw.get("created_entities"))
+        # The runtime's own ending: a run that succeeded keeps what it made, though a Cancel landed after its
+        # last turn (r54). Any other value, or none, is an early end.
+        if b.raw.get("status") == RunStatus.SUCCEEDED.value:
+            return {"removed": []}
+        return {"removed": self._ctx.module_service.clean_cancelled(claims.module, claims.run_id, ids)}
 
     def budget_status(self, claims: RunClaims, module: ModuleDefinition, b: Body) -> Any:
         """The run's own allowance: the hold it reserved at start. Its own hold does not count against

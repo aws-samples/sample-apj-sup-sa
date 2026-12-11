@@ -83,7 +83,12 @@ PROFILE_OF = dict(zip(MODEL_KEYS, MODEL_PROFILES, strict=True))
 
 def model_resources(profiles: tuple[str, ...] = MODEL_PROFILES) -> list[str]:
     """Each named profile, and the model it routes to in any Region (a global profile may serve a
-    request anywhere) and without a Region, as global cross-Region inference requires."""
+    request anywhere) and without a Region, as global cross-Region inference requires.
+
+    The Region wildcard is on the foundation-model ARN only, never on the profile: Bedrock checks the
+    model in whichever Region the global profile routes to, so naming one Region refuses most requests.
+    Access stays limited to these named models. The foundation-model ARNs are not tied to a profile, so a
+    caller may also invoke a named model directly in a Region that serves it on demand."""
     partition, region, account = Aws.PARTITION, Aws.REGION, Aws.ACCOUNT_ID
     out: list[str] = []
     for profile in profiles:
@@ -301,12 +306,20 @@ class Agents(Construct):
                     ),
                     # The gateway's own data is encrypted with the data key. Stated here rather than
                     # left to the L2's grant, so the access the delete needs does not depend on it.
+                    # Not read-only: the gateway writes its configuration and targets encrypted, so it
+                    # needs to encrypt and re-encrypt as well as decrypt, on this one key only.
                     iam.PolicyStatement(
                         actions=[
                             "kms:Decrypt",
                             "kms:Encrypt",
-                            "kms:GenerateDataKey*",
-                            "kms:ReEncrypt*",
+                            # Named one by one, not the wildcards. Every one
+                            # below is used: the gateway encrypts and re-encrypts its stored configuration, and the
+                            # WithoutPlaintext variant stays as nothing shows its delete never calls it (code review
+                            # r66 #2). Only GenerateDataKeyPair* is unused, so it is not granted.
+                            "kms:GenerateDataKey",
+                            "kms:GenerateDataKeyWithoutPlaintext",
+                            "kms:ReEncryptFrom",
+                            "kms:ReEncryptTo",
                         ],
                         resources=[key.key_arn],
                     ),
@@ -363,6 +376,9 @@ class Agents(Construct):
         other stacks' assets in the shared bootstrap bucket out of reach. Deny with NotResource is the
         narrow form here: a deny never grants anything, so the only read left is the L2's allow, cut down
         to this one object. An allow on the object alone would not remove the L2's bucket-wide allow.
+        The action is the ``s3:GetObject*`` family on purpose: narrowing a deny to ``s3:GetObject``
+        would leave GetObjectVersion, GetObjectAttributes and the other read variants allowed
+        (ProtoShield r107).
         """
         role.add_to_principal_policy(
             iam.PolicyStatement(

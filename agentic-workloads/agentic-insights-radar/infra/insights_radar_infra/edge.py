@@ -231,6 +231,7 @@ def logs_key_statement() -> iam.PolicyStatement:
             "kms:GenerateDataKeyWithoutPlaintext",
             "kms:DescribeKey",
         ],
+        # In a key policy "*" is this key and nothing else (KMS key policy rules); its own ARN cannot be named here.
         resources=["*"],
         conditions={
             "ArnLike": {

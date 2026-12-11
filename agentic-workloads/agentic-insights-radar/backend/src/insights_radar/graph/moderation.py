@@ -15,20 +15,21 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import re
 import secrets
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from botocore.exceptions import ClientError
 
 from insights_radar.core.clock import Clock, iso, parse_iso
 from insights_radar.core.dynamo import Query, from_ddb
-from insights_radar.core.errors import ConflictError, NotFoundError
-from insights_radar.graph.model import Node
-from insights_radar.graph.registry import Category, EdgeType, NodeType
+from insights_radar.core.errors import ConflictError, NotFoundError, ValidationError
+from insights_radar.graph.model import Node, node_type_of
+from insights_radar.graph.registry import ENTITIES, Category, EdgeType, NodeType
 from insights_radar.graph.repository import GraphRepository
 
 log = logging.getLogger(__name__)
@@ -42,6 +43,32 @@ MAX_MERGE_EDGES = MAX_DELETE_EDGES
 QUEUE_PK = "GRAPHDELETE"
 # The most created-entity ids one run's finalize looks at (the module runtime reports at most as many).
 MAX_RUN_ORPHANS = 200
+# How long after a run is finished one of its tool calls may still commit: the tool gate checks the run, then
+# writes, and the API and tool functions' clocks may differ a little.
+RUN_END_GRACE = timedelta(seconds=2)
+# Seconds ``run_cleanup`` spends deleting, inside the AgentTools function's 29 s: once a call has started it may take
+# up to its read timeout, and the audit row is written after the loop (code review of the cancel fix, round 3 #1).
+CLEANUP_SECONDS = 15
+
+_NODE_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,40}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def run_entity_ids(value: Any) -> list[str]:
+    """The entity ids a runtime report lists as created by the run: strings in the node id form whose type is an
+    entity, without repeats, at most ``MAX_RUN_ORPHANS``. Anything else, or no list at all (a runtime from before
+    the field), is no ids: nothing is removed."""
+    if not isinstance(value, list):
+        return []
+    ids: list[str] = []
+    for item in value[: MAX_RUN_ORPHANS * 2]:
+        if isinstance(item, str) and _NODE_ID_RE.fullmatch(item) and item not in ids:
+            try:
+                entity = node_type_of(item) in ENTITIES
+            except ValidationError:  # an unknown type prefix
+                continue
+            if entity:
+                ids.append(item)
+    return ids[:MAX_RUN_ORPHANS]
 
 
 @dataclass(frozen=True, slots=True)
@@ -459,23 +486,38 @@ class RunOrphans:
         return cls(ctx.graph, ctx.audit)
 
     @staticmethod
-    def removable(node: Node, actor: str, since: datetime) -> bool:
+    def removable(node: Node, actor: str, since: datetime, until: datetime | None = None) -> bool:
         if node.category is not Category.ENTITY or node.degree != 0 or node.created_by != actor:
             return False
         try:
-            return parse_iso(node.created_at) >= since
+            created = parse_iso(node.created_at)
+            return created >= since and (until is None or created <= until + RUN_END_GRACE)
         except ValueError:  # no creation time to compare: not provably this run's, so kept
             return False
 
-    def remove(self, module: str, actor: str, run_id: str, since: str, node_ids: Sequence[str]) -> list[str]:
-        """Delete the run's own unlinked entities among ``node_ids``; returns the ids deleted."""
-        start = parse_iso(since)
+    def remove(
+        self,
+        module: str,
+        actor: str,
+        run_id: str,
+        since: str,
+        node_ids: Sequence[str],
+        until: str | None = None,
+        audit_actor: str = "system:finalize",
+        deadline: float | None = None,
+    ) -> list[str]:
+        """Delete the run's own unlinked entities among ``node_ids`` (created from ``since``, and no later than
+        ``until`` plus ``RUN_END_GRACE`` when given); returns the ids deleted."""
+        start, end = parse_iso(since), (parse_iso(until) if until else None)
         removed: list[dict[str, str]] = []
         kept = 0
         for node_id in list(dict.fromkeys(node_ids))[:MAX_RUN_ORPHANS]:
+            if deadline is not None and time.monotonic() > deadline:
+                log.warning("run %s: removing its unlinked entities ran out of time; the rest stay", run_id)
+                break
             try:
                 node = self._graph.get(node_id)
-                if not self.removable(node, actor, start):
+                if not self.removable(node, actor, start, end):
                     kept += 1
                     continue
                 if not self._graph.delete_if_unlinked(node):  # linked since the read: it is in use
@@ -487,6 +529,10 @@ class RunOrphans:
                 log.exception("could not remove run %s's unlinked entity %s", run_id, node_id)
                 continue
             removed.append({"id": node.id, "type": node.type.value, "title": node.title[:200]})
+            if deadline is not None:
+                # Under a deadline the function may be stopped part way, so each delete is audited as it happens
+                # rather than in one row after the loop (code review of the cancel fix, round 4 #2).
+                self._audit_removed(audit_actor, module, run_id, removed[-1:], None)
         if removed:
             log.info(
                 json.dumps(
@@ -499,14 +545,18 @@ class RunOrphans:
                     }
                 )
             )
-            try:
-                self._audit.record_actor(
-                    "system:finalize",
-                    "",
-                    "graph.delete_run_orphans",
-                    f"{module}/{run_id}",
-                    {"module": module, "run_id": run_id, "removed": removed, "kept": kept},
-                )
-            except Exception:
-                log.exception("audit write failed for run %s's removed entities", run_id)
+            if deadline is None:
+                self._audit_removed(audit_actor, module, run_id, removed, kept)
         return [r["id"] for r in removed]
+
+    def _audit_removed(
+        self, audit_actor: str, module: str, run_id: str, removed: list[dict[str, str]], kept: int | None
+    ) -> None:
+        """``kept`` is the run's total, so a per-delete row (``None``) leaves it out (cancel fix round 5 #3)."""
+        details: dict[str, Any] = {"module": module, "run_id": run_id, "removed": removed}
+        if kept is not None:
+            details["kept"] = kept
+        try:
+            self._audit.record_actor(audit_actor, "", "graph.delete_run_orphans", f"{module}/{run_id}", details)
+        except Exception:
+            log.exception("audit write failed for run %s's removed entities", run_id)

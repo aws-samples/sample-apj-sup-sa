@@ -41,6 +41,11 @@ _CORE = ("id", "type", "title", "summary", "description", "created_by", "created
 _OPTIONAL = ("evidence_url", "published_at", "confidence", "insight_kind", "module")
 
 
+# How often one page's new nodes are checked before the page is left to the next run.
+CHECKS = 5
+_NONE = object()
+
+
 def plain(value: Any) -> Any:
     """A DynamoDB value as plain Python: Decimals become int or float."""
     if isinstance(value, Decimal):
@@ -236,43 +241,148 @@ class LegacyGraphImport:
                     keys.append({"key": pk, "node": str(item["node_id"]), "gid": f"GONE#{item['node_id']}"})
                 else:
                     report.skipped.append(pk)
+            # A node deleted in 2.0 since this page was first read stays deleted (code review c71b334 #3). The
+            # delete marks are read by a query of their own: on Neptune, a MERGE behind an OPTIONAL MATCH and
+            # WITH ... WHERE created nothing and reported 0 rows, no error, so a whole 1.0 graph imported as
+            # empty (seen on a live cluster, 10 Dec 2026). Local Neo4j ran the combined query correctly.
+            gone = self._gone([str(n["gid"]) for n in nodes])
+            live = [n for n in nodes if n["gid"] not in gone]
+            # Each node the MERGE creates carries ``_unchecked`` until the check below has run, so the check
+            # covers a node made by an earlier run of this page that failed before its check (security review
+            # 1d6b7b9 #1). ``_node`` maps named fields only, so it never reaches a reader. The flag holds a token
+            # for this creation (the upsert's change id), and every write below names it, so nothing aimed at an
+            # earlier copy of the node can stamp or clear a copy made since (code review 87eface #1, #2).
             report.nodes += self._batched(
-                # A node deleted in 2.0 since this page was first read stays deleted (code review c71b334 #3).
-                "UNWIND $rows AS r OPTIONAL MATCH (g:V:Gone {`~id`: r.gid}) WITH r, g WHERE g IS NULL "
-                "MERGE (n:V:Node {`~id`: r.id}) ON CREATE SET n += r.p, n._new = true "
+                "UNWIND $rows AS r MERGE (n:V:Node {`~id`: r.id}) "
+                "ON CREATE SET n += r.p, n._new = true, n._unchecked = r.cid "
                 "WITH n, r WHERE n._new = true REMOVE n._new "
                 "CREATE (:V:GraphChange {`~id`: r.cid, cid: r.cid, node_id: r.id, op: 'upsert', at: $now}) "
                 "RETURN count(*) AS c",
-                nodes,
+                [{k: v for k, v in n.items() if k != "gid"} for n in live],
             )
+            # A delete writes its mark before it deletes, so a node this import created that has a mark may have
+            # been deleted and brought back by the MERGE (code review 672c0d4 #2, security review e799d3c #1). It
+            # goes again. Only nodes the import created are checked: a node that was there before is left as it
+            # is (code review 1d6b7b9 #2). ``delete_if_unlinked`` never touches a node with ``_unchecked``, so a
+            # mark on one always comes from a delete (code review 6fefba4 #1, 6cbfefc #1; no times: security
+            # review 6724bf4 #1).
+            # Checked again until no copy is left that this run has not read: another run's MERGE can make a
+            # copy after this run read the page, and if that run dies before its check, nothing else visits
+            # the page once this run moves the cursor on (security review c47a32f6 #1). A page whose copies
+            # keep changing raises, so the cursor stays before it and the next run checks it again.
+            seen: dict[str, Any] = {}
+            for _ in range(CHECKS):
+                unchecked = {
+                    i: t for i, t in self._unchecked([str(n["id"]) for n in nodes]).items() if seen.get(i, _NONE) != t
+                }
+                if not unchecked:
+                    break
+                seen.update(unchecked)
+                marked = self._gone([f"GONE#{i}" for i in unchecked])
+                back = {i for i in unchecked if f"GONE#{i}" in marked}
+                # Not capped at this run's count: a node an earlier, failed run made and counted can go here, and
+                # the pass's TOTAL adds this run's difference (code review 6fefba4 #3).
+                # The flag is checked again in the delete itself: two Seed runs can overlap, and the other one may
+                # have checked this node since (security review aa54c2e #1). A node a ``delete()`` has stamped
+                # (``_del``) is that delete's to decide, not the import's: it deletes the node itself or, failing,
+                # leaves it in use, even when it died before its cleanup ran. A copy the MERGE made after a delete has
+                # no stamp, so it still goes (security review 7470fd9 #1). Any marked, unstamped, unchecked copy goes,
+                # whatever its token: one another run made since this one read it is a delete brought back too
+                # (security review 90f3a6e #1). The token gates only the two REMOVE passes below.
+                report.nodes -= self._batched(
+                    "UNWIND $rows AS r MATCH (n:V:Node {`~id`: r.id}) "
+                    "WHERE n._unchecked IS NOT NULL AND n._del IS NULL "
+                    "DETACH DELETE n "
+                    "CREATE (:V:GraphChange {`~id`: r.cid, cid: r.cid, node_id: r.id, op: 'delete', at: $now}) "
+                    "RETURN count(*) AS c",
+                    [{"id": i, "cid": f"C#{self._ids.uuid7()}"} for i in sorted(back)],
+                )
+                # A delete that starts after this check deletes the node itself; the flag can go, with any stamp a
+                # failed delete left (code review 7470fd9 #2). A marked node left above for its stamp is checked too.
+                self._batched(
+                    "UNWIND $rows AS r MATCH (n:V:Node {`~id`: r.id}) WHERE n._unchecked = r.tok "
+                    "REMOVE n._unchecked, n._del RETURN count(*) AS c",
+                    [{"id": i, "tok": unchecked[i]} for i in sorted(unchecked) if i not in back],
+                )
+                self._batched(
+                    "UNWIND $rows AS r MATCH (n:V:Node {`~id`: r.id}) "
+                    "WHERE n._unchecked = r.tok AND n._del IS NOT NULL "
+                    "REMOVE n._unchecked, n._del RETURN count(*) AS c",
+                    [{"id": i, "tok": unchecked[i]} for i in sorted(back)],
+                )
+            else:
+                raise RuntimeError(f"1.0 import: nodes still unchecked after {CHECKS} checks; the page runs again")
+            # From every node of the page, as before: _queue_deletes keeps only those the graph holds flagged.
             self._queue_deletes([str(n["id"]) for n in nodes if n["p"].get("deleting")])
+            # A key is skipped only when its node was deleted: a mark left by a delete that failed keeps the key
+            # (code review 83214ad #2). Filtered here, not in the MERGE query, like the nodes above (672c0d4 #1).
+            key_gone = self._gone([str(k["gid"]) for k in keys])
+            key_nodes = self._present([str(k["node"]) for k in keys])
+            keys = [k for k in keys if k["gid"] not in key_gone or k["node"] in key_nodes]
             report.keys += self._batched(
-                # Skipped only when its node was deleted: a mark left by a delete that failed keeps the key
-                # (code review 83214ad #2).
-                "UNWIND $rows AS r OPTIONAL MATCH (g:V:Gone {`~id`: r.gid}) OPTIONAL MATCH (n:V:Node {`~id`: r.node}) "
-                "WITH r, g, n WHERE g IS NULL OR n IS NOT NULL "
-                "MERGE (k:V:NameKey {`~id`: r.key}) "
+                "UNWIND $rows AS r MERGE (k:V:NameKey {`~id`: r.key}) "
                 "ON CREATE SET k.key = r.key, k.node_id = r.node, k._new = true "
                 "WITH k WHERE k._new = true REMOVE k._new RETURN count(*) AS c",
-                keys,
+                [{"key": k["key"], "node": k["node"]} for k in keys],
             )
+            # A node deleted while its key was merged: its key goes too, so the name is free again (security
+            # review e799d3c #2). Only a key still naming that node, as delete() does. Every key is checked again,
+            # including one kept above for a node whose earlier delete failed: a second delete can run now
+            # (code review 1d6b7b9 #3); ``still`` keeps it while its node is there.
+            late = self._gone([str(k["gid"]) for k in keys])
+            if late:
+                still = self._present([str(k["node"]) for k in keys if k["gid"] in late])
+                self._batched(
+                    "UNWIND $rows AS r MATCH (k:V:NameKey {`~id`: r.key}) WHERE k.node_id = r.node DELETE k "
+                    "RETURN count(*) AS c",
+                    [{"key": k["key"], "node": k["node"]} for k in keys if k["gid"] in late and k["node"] not in still],
+                )
+                keys = [k for k in keys if k["gid"] not in late or k["node"] in still]
             # A name the 2.0 app gave another entity while the import was unfinished keeps that entity: the
             # 1.0 one comes in without its name key, so it is reported for an operator to merge rather than
-            # left as a silent duplicate (code review 16ba76e #2).
+            # left as a silent duplicate (code review 16ba76e #2). A key of a deleted node is not a clash
+            # (code review 83214ad #6): those were dropped from ``keys`` above.
             for clash in self._key_clashes(keys):
                 log.warning("1.0 import: %s", clash)
                 report.skipped.append(clash)
         return report
 
+    def _gone(self, gids: list[str]) -> set[str]:
+        """Which of these delete marks the graph holds."""
+        if not gids:
+            return set()
+        out = self._cypher.run(
+            "UNWIND $ids AS i MATCH (:V:Gone {`~id`: i}) RETURN collect(i) AS gone", {"ids": sorted(set(gids))}
+        )
+        return set(out[0]["gone"]) if out else set()
+
+    def _unchecked(self, ids: list[str]) -> dict[str, Any]:
+        """Which of these nodes the import created and has not yet checked for a delete, each with the token of
+        its creation (code review 87eface #1)."""
+        if not ids:
+            return {}
+        out = self._cypher.run(
+            "UNWIND $ids AS i MATCH (n:V:Node {`~id`: i}) WHERE n._unchecked IS NOT NULL "
+            "RETURN i AS id, n._unchecked AS tok",
+            {"ids": sorted(set(ids))},
+        )
+        # One row per node, no map literal: plain shapes only on Neptune (security review 90f3a6e #3).
+        return {str(r["id"]): r["tok"] for r in out}
+
+    def _present(self, ids: list[str]) -> set[str]:
+        """Which of these nodes the graph holds."""
+        if not ids:
+            return set()
+        out = self._cypher.run(
+            "UNWIND $ids AS i MATCH (:V:Node {`~id`: i}) RETURN collect(i) AS have", {"ids": sorted(set(ids))}
+        )
+        return set(out[0]["have"]) if out else set()
+
     def _key_clashes(self, keys: list[dict[str, Any]]) -> list[str]:
         clashes: list[str] = []
         for i in range(0, len(keys), BATCH):
             rows = self._cypher.run(
-                # A key whose 1.0 node was deleted in 2.0 is not a clash: there is nothing to merge (code
-                # review 83214ad #6).
-                "UNWIND $rows AS r OPTIONAL MATCH (g:V:Gone {`~id`: r.gid}) OPTIONAL MATCH (n:V:Node {`~id`: r.node}) "
-                "WITH r, g, n WHERE g IS NULL OR n IS NOT NULL "
-                "MATCH (k:V:NameKey {`~id`: r.key}) WHERE k.node_id <> r.node "
+                "UNWIND $rows AS r MATCH (k:V:NameKey {`~id`: r.key}) WHERE k.node_id <> r.node "
                 "RETURN r.key AS key, k.node_id AS kept, r.node AS legacy",
                 {"rows": keys[i : i + BATCH]},
             )
@@ -295,41 +405,48 @@ class LegacyGraphImport:
                 eid = f"E#{p['source']}#{edge.value}#{p['target']}"
                 by_type.setdefault(edge, []).append({"s": p["source"], "t": p["target"], "eid": eid, "p": p})
             for edge, rows in by_type.items():
+                # No link to a node being deleted, as link() refuses one: the delete read its links once (code
+                # review 3704886 #2). A merge's duplicate is linked, as before: the merge's rerun moves its edges
+                # (code review 1529b0d #3). The ends are read first and filtered here, not in the MERGE query:
+                # see the node pass for what Neptune did with a filtered MERGE.
+                have, held = self._ends(rows)
+                live = [r for r in rows if r["s"] not in held and r["t"] not in held]
                 # The relationship type comes from the enum, never from the table's text.
                 made = self._batched(
                     "UNWIND $rows AS r MATCH (a:V:Node {`~id`: r.s}), (b:V:Node {`~id`: r.t}) "
-                    # No link to a node being deleted, as link() refuses one: the delete read its links once
-                    # (code review 3704886 #2).
-                    # A merge's duplicate is linked, as before: the merge's rerun moves its edges (code review
-                    # 1529b0d #3).
-                    # coalesce: a missing flag must read as false, not null, or NOT drops every row.
-                    "WHERE NOT (coalesce(a.deleting, false) AND a.merge_into IS NULL) "
-                    "AND NOT (coalesce(b.deleting, false) AND b.merge_into IS NULL) "
                     f"MERGE (a)-[e:`{edge.value}` {{`~id`: r.eid}}]->(b) ON CREATE SET e += r.p, e._new = true "
                     # Only the edges this pass created count: a resumed pass re-reads edges it already made
                     # (code review 3286fc3 #7).
                     "WITH e WHERE e._new = true REMOVE e._new RETURN count(*) AS c",
-                    rows,
+                    live,
                 )
+                # An end flagged for deletion while the batch was merged: the delete read its links before this
+                # one was made, so the link goes now and counts as held (code review 672c0d4 #3).
+                _, held_now = self._ends(live)
+                late = [r for r in live if r["s"] in held_now or r["t"] in held_now]
+                made -= min(
+                    made,
+                    self._batched(
+                        f"UNWIND $rows AS r MATCH (:V:Node {{`~id`: r.s}})-[e:`{edge.value}` {{`~id`: r.eid}}]->"
+                        "(:V:Node {`~id`: r.t}) DELETE e RETURN count(*) AS c",
+                        late,
+                    ),
+                )
+                held |= held_now
                 report.edges += made
-                missing = self._missing_ends(rows)
+                missing = sum(1 for r in rows if r["s"] not in have or r["t"] not in have)
                 if missing:
                     report.skipped.append(f"{missing} {edge.value} edges to missing nodes (page from {rows[0]['eid']})")
                 if edge is EdgeType.HAS_DRAFT:
                     self._drafts_go_with_their_idea(rows)
-                held = self._deleting_ends(rows)
-                if held:
+                # Both ends present, one being deleted; an edge with a missing end counts as missing only (code
+                # review 1529b0d #6).
+                n_held = sum(1 for r in rows if {r["s"], r["t"]} <= have and (r["s"] in held or r["t"] in held))
+                if n_held:
                     report.skipped.append(
-                        f"{held} {edge.value} edges to nodes being deleted (page from {rows[0]['eid']})"
+                        f"{n_held} {edge.value} edges to nodes being deleted (page from {rows[0]['eid']})"
                     )
         return report
-
-    def _missing_ends(self, rows: list[dict[str, Any]]) -> int:
-        """How many of these edges name a node the graph does not have (they are skipped, not imported)."""
-        ids = sorted({r["s"] for r in rows} | {r["t"] for r in rows})
-        out = self._cypher.run("UNWIND $ids AS i MATCH (:V:Node {`~id`: i}) RETURN collect(i) AS have", {"ids": ids})
-        have = set(out[0]["have"]) if out else set()
-        return sum(1 for r in rows if r["s"] not in have or r["t"] not in have)
 
     def _drafts_go_with_their_idea(self, rows: list[dict[str, Any]]) -> None:
         """A 1.0 draft of an idea being deleted is not linked to it (code review 3704886 #2): it is flagged and
@@ -356,9 +473,8 @@ class LegacyGraphImport:
         ids = [*(flagged[0]["ids"] if flagged else []), *(orphaned[0]["ids"] if orphaned else [])]
         self._queue_deletes([str(i) for i in ids])
 
-    def _deleting_ends(self, rows: list[dict[str, Any]]) -> int:
-        """How many of these edges, both ends present, have an end being deleted (skipped, not imported); one
-        with a missing end is counted as missing only (code review 1529b0d #6)."""
+    def _ends(self, rows: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
+        """The ends of these edges the graph has, and those of them being deleted (not a merge's duplicate)."""
         ids = sorted({r["s"] for r in rows} | {r["t"] for r in rows})
         out = self._cypher.run(
             "UNWIND $ids AS i MATCH (n:V:Node {`~id`: i}) "
@@ -369,7 +485,7 @@ class LegacyGraphImport:
         )
         have = set(out[0]["have"]) if out else set()
         held = set(out[0]["held"]) if out else set()
-        return sum(1 for r in rows if {r["s"], r["t"]} <= have and (r["s"] in held or r["t"] in held))
+        return have, held
 
     def now(self) -> Any:
         return self._clock.now()
@@ -429,6 +545,67 @@ def _add_totals(ops_table: Any, mark: dict[str, str], report: ImportReport, befo
     )["Attributes"]
 
 
+# Longer than the Seed can run (Lambda's 900 s maximum), so a live run never loses its lease to another.
+LEASE_SECONDS = 960
+
+
+class _Lease:
+    """The ops-table item that lets one Seed run at a time import the 1.0 graph."""
+
+    def __init__(self, ops_table: Any, table_name: str, legacy: LegacyGraphImport) -> None:
+        self._t = ops_table
+        self._key = {"pk": f"MIGRATION#import_graph_lease:{table_name}", "sk": "LEASE"}
+        self._legacy = legacy
+        self._owner = f"L#{legacy._ids.uuid7()}"
+
+    def _now(self) -> int:
+        return int(self._legacy.now().timestamp())
+
+    def _failed(self) -> type[Exception]:
+        failed: type[Exception] = self._t.meta.client.exceptions.ConditionalCheckFailedException
+        return failed
+
+    def take(self) -> bool:
+        now = self._now()
+        try:
+            self._t.put_item(
+                Item={**self._key, "kind": "migration", "owner": self._owner, "expires": now + LEASE_SECONDS},
+                ConditionExpression="attribute_not_exists(pk) OR expires < :now",
+                ExpressionAttributeValues={":now": now},
+            )
+        except self._failed():
+            return False
+        return True
+
+    def renew(self) -> bool:
+        """False when another run has taken the lease since: this run then stops after the page it is on."""
+        try:
+            self._t.update_item(
+                Key=self._key,
+                UpdateExpression="SET expires = :exp",
+                ConditionExpression="#o = :me",
+                ExpressionAttributeNames={"#o": "owner"},
+                ExpressionAttributeValues={":exp": self._now() + LEASE_SECONDS, ":me": self._owner},
+            )
+        except self._failed():
+            log.warning("1.0 import: the import lease was taken by another Seed run; stopping")
+            return False
+        return True
+
+    def release(self) -> None:
+        try:
+            self._t.delete_item(
+                Key=self._key,
+                ConditionExpression="#o = :me",
+                ExpressionAttributeNames={"#o": "owner"},
+                ExpressionAttributeValues={":me": self._owner},
+            )
+        except self._failed():
+            pass  # another run holds it now
+        except Exception:
+            log.exception("1.0 import: could not release the import lease; it expires by itself")
+
+
 def run_import(
     ops_table: Any, ledger: Any, legacy: LegacyGraphImport, keep_going: Callable[[], bool], table_name: str
 ) -> dict[str, Any] | None:
@@ -442,6 +619,33 @@ def run_import(
     starts the import from the beginning rather than skipping it (code review ddb340c #2)."""
     report = ImportReport()
     out: dict[str, Any] = {"finished": False}
+    # One import at a time: two overlapping Seed runs could each read a page before a delete and MERGE a copy
+    # after the other had checked it, and the shared cursor would leave that copy unchecked for good once the
+    # marks are cleared (code and security review 15ed8a77). A run that finds the lease held does nothing and
+    # says so; the lease outlives the longest Seed run, so one that died frees it once it expires.
+    lease = _Lease(ops_table, table_name, legacy)
+    if not lease.take():
+        log.warning("1.0 import: another Seed run holds the import lease; this run imports nothing")
+        return {**report.to_public(), **out, "busy": True}
+
+    def held() -> bool:
+        return keep_going() and lease.renew()
+
+    try:
+        return _import_passes(ops_table, ledger, legacy, held, table_name, report, out)
+    finally:
+        lease.release()
+
+
+def _import_passes(
+    ops_table: Any,
+    ledger: Any,
+    legacy: LegacyGraphImport,
+    keep_going: Callable[[], bool],
+    table_name: str,
+    report: ImportReport,
+    out: dict[str, Any],
+) -> dict[str, Any] | None:
     if not legacy.graph_marked(table_name):
         for name in ("nodes", "edges"):
             base = f"MIGRATION#import_graph_{name}:{table_name}"

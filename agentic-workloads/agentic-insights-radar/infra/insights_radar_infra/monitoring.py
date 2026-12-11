@@ -114,6 +114,7 @@ class Monitoring(Construct):
                 sid="AllowCloudWatchAlarms",
                 principals=[iam.ServicePrincipal("cloudwatch.amazonaws.com")],
                 actions=["kms:Decrypt", "kms:GenerateDataKey"],
+                # In a key policy "*" is this key and nothing else (KMS key policy rules); its own ARN cannot be named here.
                 resources=["*"],
                 conditions={
                     "StringEquals": {"aws:SourceAccount": Aws.ACCOUNT_ID},
@@ -158,6 +159,7 @@ class Monitoring(Construct):
                 sid="AllowBudgetNotifications",
                 principals=[iam.ServicePrincipal("budgets.amazonaws.com")],
                 actions=["kms:Decrypt", "kms:GenerateDataKey"],
+                # In a key policy "*" is this key and nothing else (KMS key policy rules); its own ARN cannot be named here.
                 resources=["*"],
                 conditions=only_these_budgets,
             )

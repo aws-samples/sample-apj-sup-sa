@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -24,7 +25,7 @@ from typing import Any, Protocol
 
 from botocore.exceptions import ClientError
 
-from insights_radar.core.clock import Clock, SystemClock, iso
+from insights_radar.core.clock import Clock, SystemClock, iso, parse_iso
 from insights_radar.core.errors import (
     BudgetExhaustedError,
     ConflictError,
@@ -33,6 +34,7 @@ from insights_radar.core.errors import (
     ValidationError,
 )
 from insights_radar.core.tokens import BudgetSnapshot, BudgetState, TokenUsage, TokenWeights
+from insights_radar.graph.moderation import CLEANUP_SECONDS
 from insights_radar.identity.run_token import RunTokenService
 from insights_radar.modules.catalog import ModelCatalog
 from insights_radar.modules.model import ModuleDefinition, ModuleTemplate, module_actor
@@ -72,7 +74,24 @@ class RunLauncher(Protocol):
 class OrphanCleaner(Protocol):
     """Removes the entities a finished run created and left unlinked (``graph.moderation.RunOrphans``)."""
 
-    def remove(self, module: str, actor: str, run_id: str, since: str, node_ids: Sequence[str]) -> list[str]: ...
+    def remove(
+        self,
+        module: str,
+        actor: str,
+        run_id: str,
+        since: str,
+        node_ids: Sequence[str],
+        until: str | None = None,
+        audit_actor: str = "system:finalize",
+        deadline: float | None = None,
+    ) -> list[str]: ...
+
+
+# The error a run that could not be started is recorded with (``ModuleService._not_started``).
+NOT_STARTED = "could not start run"
+# The errors of both runs that never ran: this one, and the invoke step's (``workers.invoke``, kill switch or AgentCore
+# refusal, recorded cancelled).
+NOT_STARTED_ERRORS = (NOT_STARTED, "not started")
 
 
 class StepFunctionsLauncher:
@@ -267,7 +286,7 @@ class ModuleService:
             run,
             status=RunStatus.FAILED,
             finished_at=iso(self._clock.now()),
-            error=f"could not start run: {type(err).__name__}",
+            error=f"{NOT_STARTED}: {type(err).__name__}",
         )
 
     @staticmethod
@@ -407,6 +426,66 @@ class ModuleService:
             self._repo.release(slug, run.budget_hold, run.hold_day)
         self._remove_orphans(done, created_entities)
         return done
+
+    def clean_cancelled(self, slug: str, run_id: str, created: Sequence[str]) -> list[str]:
+        """The runtime of a cancelled run reports the entities it created and left unused itself (``run_cleanup``):
+        Cancel stops the run's execution, so its finalize step, which carries that list for every other ending,
+        never runs, and the run's unlinked entities stayed for good (airup probe 2026-12-11). Only the runtime
+        knows which of them it used where that is no graph edge, such as a radar suggestion's evidence (code
+        review r50), so nothing is looked up on the server. Only a CANCELLED run is cleaned this way: a run that
+        succeeded keeps what it made (r54), and any other ending reports its list to finalize (a task or heartbeat
+        timeout reports none, so its entities stay, as before). Each entity is checked
+        again by ``remove`` (this module's, created in the run's own time, still unlinked); returns the ids
+        deleted."""
+        deadline = time.monotonic() + CLEANUP_SECONDS
+        try:
+            run = self._repo.get_run(slug, run_id)
+        except NotFoundError:
+            return []  # the module or run was deleted meanwhile: nothing to clean (round 4 #3)
+        if run.status is not RunStatus.CANCELLED or self._orphans is None or not created:
+            return []
+        try:
+            # Cancel frees the run's slot at once, but its runtime reports only at its next call: a run of the module
+            # that started meanwhile, or ran alongside, may have taken up one of these entities by name where that
+            # is no graph edge (security review of this fix #1), so its entities are kept.
+            if self._overlapping_run(run):
+                log.warning("run %s: another run of %s overlaps it, so its entities are kept", run.run_id, run.module)
+                return []
+            return self._orphans.remove(
+                run.module,
+                module_actor(run.module),
+                run.run_id,
+                run.started_at,
+                created,
+                until=run.finished_at,
+                audit_actor="system:run_cleanup",
+                deadline=deadline,
+            )
+        except Exception:
+            log.exception("removing cancelled run %s's unlinked entities failed", run.run_id)
+            return []
+
+    def _overlapping_run(self, run: ModuleRun) -> bool:
+        """Whether another run of the module was live at any time since ``run`` started. Runs list newest first;
+        none started more than ``RUN_TTL_SECONDS`` before this one can still have been live."""
+        start = run.started_at
+        oldest = iso(parse_iso(start) - timedelta(seconds=RUN_TTL_SECONDS))
+        cursor: str | None = None
+        while True:
+            runs, cursor = self._repo.list_runs(run.module, limit=100, cursor=cursor)
+            for other in runs:
+                if other.run_id == run.run_id:
+                    continue
+                if other.started_at < oldest:
+                    return False
+                if other.status.terminal and (
+                    not other.execution_arn or (other.error or "").startswith(NOT_STARTED_ERRORS)
+                ):
+                    continue  # it never ran (no execution, or refused), so it wrote nothing (rounds 3-5)
+                if other.started_at >= start or not other.status.terminal or (other.finished_at or "") > start:
+                    return True
+            if not cursor:
+                return False
 
     def _remove_orphans(self, run: ModuleRun, created: Sequence[str]) -> None:
         """After the run is finished (its token refuses every further write), so nothing it does can link an

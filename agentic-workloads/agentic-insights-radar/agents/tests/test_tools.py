@@ -20,7 +20,7 @@ from tests.fakes import FakeBackend
 BACKEND_TOOLS = set(AgentTools(None).names)
 LOCAL_TOOLS = {"http_fetch"}  # served by the runtime itself, not the backend
 # The runtime reads these; the model must never get them (MCP URLs, source credentials).
-RUNTIME_ONLY = {"run_definition", "source_address", "source_mark_read", "source_inbox_ack"}
+RUNTIME_ONLY = {"run_definition", "source_address", "source_mark_read", "source_inbox_ack", "run_cleanup"}
 
 
 def test_every_backend_tool_has_a_spec_and_no_extras() -> None:

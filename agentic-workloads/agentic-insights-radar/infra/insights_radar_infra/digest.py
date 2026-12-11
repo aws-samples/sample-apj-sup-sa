@@ -285,6 +285,7 @@ class Digest(Construct):
                 sid="AllowSesDigestFeedback",
                 principals=[iam.ServicePrincipal("ses.amazonaws.com")],
                 actions=["kms:GenerateDataKey", "kms:Decrypt"],
+                # In a key policy "*" is this key and nothing else (KMS key policy rules); its own ARN cannot be named here.
                 resources=["*"],
                 conditions={
                     "StringEquals": {"aws:SourceAccount": Aws.ACCOUNT_ID},

@@ -136,8 +136,46 @@ class _AccessLogs:
         )
 
 
-# Item-level DynamoDB actions, the set CDK's read+write grants use. Paired with a
-# dynamodb:LeadingKeys condition in ``only_partitions``, which is where the limit lives.
+# The ops-table partitions the agent tool gate reaches (P2-029 for the tool gate). Read-write: the
+# module's definition, runs, progress and source cursors (MODULE#), budgets, the per-run meter, probe,
+# link and audit counters, watch-inbox acks and radar suggestions. The audit log (AUDIT#) gets PutItem only.
+# The graph delete queue (GRAPHDELETE) gets GetItem, PutItem and UpdateItem, no DeleteItem or BatchWriteItem:
+# kg_save_output reads it for a same-title twin and queues a node whose delete failed. IAM cannot stop a put
+# or an update changing a queue item. In the tools code enqueue's put is conditional on attribute_not_exists,
+# and its update only takes over an item that is still claimed (attribute_exists(claim)), rewriting who asked
+# and when and dropping the claim.
+# MODULE#* still covers every module's definition (MODULE#<slug>/DEF, with its tool grants and MCP server
+# URLs): IAM cannot split a partition by sort key here, so the tools code, not this grant, keeps a module
+# from writing another's definition.
+AGENT_TOOLS_PARTITIONS = [
+    "MODULE#*",
+    "BUDGET#*",
+    "METER#*",
+    "PROBE#*",
+    "LINKS#*",
+    "AUDITED#*",
+    "WATCH#*",
+    "RADAR#*",
+]
+AGENT_TOOLS_QUEUES = ["GRAPHDELETE"]
+# Read-only: the kill switch, the module list and private tombstones (MODULES, also its gsi1 key),
+# skills, the profile, products and their gsi1 list, the radar list (gsi1) and an idea's feedback and
+# working marks. MODULE#* does not match MODULES, nor PRODUCT#* PRODUCTS, nor RADAR#* RADARS.
+AGENT_TOOLS_READS = [
+    "ANDON",
+    "MODULES",
+    "SKILL",
+    "PROFILE",
+    "PRODUCT#*",
+    "PRODUCTS",
+    "RADARS",
+    "FEEDBACK#*",
+    "WORKING#*",
+]
+AGENT_TOOLS_APPENDS = ["AUDIT#*"]
+# Denied inside BUDGET#*: the chat ledgers, every chat- one as Invoke denies
+# them, since every chat- slug is reserved for chat ledgers.
+AGENT_TOOLS_DENIED = ["BUDGET#chat", "BUDGET#chat-*"]
 OPS_READ_ACTIONS = [
     "dynamodb:BatchGetItem",
     "dynamodb:ConditionCheckItem",
@@ -145,6 +183,8 @@ OPS_READ_ACTIONS = [
     "dynamodb:GetItem",
     "dynamodb:Query",
 ]
+# Item-level DynamoDB actions, the set CDK's read+write grants use. Paired with a
+# dynamodb:LeadingKeys condition in ``only_partitions``, which is where the limit lives.
 OPS_ITEM_ACTIONS = [
     "dynamodb:BatchGetItem",
     "dynamodb:BatchWriteItem",
@@ -344,7 +384,12 @@ class Backend(Construct):
         self._data.key.grant_decrypt(fn)
 
     def only_partitions(
-        self, fn: lambda_.Function, keys: list[str], read_only: list[str] | None = None
+        self,
+        fn: lambda_.Function,
+        keys: list[str],
+        read_only: list[str] | None = None,
+        append_only: list[str] | None = None,
+        no_delete: list[str] | None = None,
     ) -> None:
         """Read and write only the ops-table partitions a function needs (``keys``), and read only those in
         ``read_only``. CDK's ``grant_read_write_data`` carries no condition, so the chat-usage function could
@@ -355,6 +400,17 @@ class Backend(Construct):
         for actions, leading in (
             (OPS_ITEM_ACTIONS, keys),
             (OPS_READ_ACTIONS, read_only or []),
+            # PutItem only: rows a function adds but must not update or delete (the audit log). IAM cannot
+            # stop a PutItem replacing a row with the same key; AuditLog's sort key carries a fresh uuid7,
+            # so the code never writes over an existing row.
+            (["dynamodb:PutItem"], append_only or []),
+            # Read, add and update, no DeleteItem or BatchWriteItem: a queue whose items other callers remove
+            # (the graph delete queue). As with append_only, IAM cannot stop a put or an update changing an
+            # item; see AGENT_TOOLS_QUEUES for what the code does.
+            (
+                ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"],
+                no_delete or [],
+            ),
         ):
             if leading:
                 fn.add_to_role_policy(
@@ -465,7 +521,30 @@ class Backend(Construct):
             vpc=True,
         )
         self._neptune(tools, write=True)
-        data.ops_table.grant_read_write_data(tools)
+        self.only_partitions(
+            tools,
+            AGENT_TOOLS_PARTITIONS,
+            read_only=AGENT_TOOLS_READS,
+            append_only=AGENT_TOOLS_APPENDS,
+            no_delete=AGENT_TOOLS_QUEUES,
+        )
+        # BUDGET#* is every module's budget, and so also the chat ledgers (BUDGET#chat, BUDGET#chat-user-*):
+        # "chat" and "chat-" are reserved slugs, so no module budget is lost by denying them.
+        tools.add_to_role_policy(
+            iam.PolicyStatement(
+                effect=iam.Effect.DENY,
+                actions=OPS_ITEM_ACTIONS,
+                resources=[
+                    data.ops_table.table_arn,
+                    f"{data.ops_table.table_arn}/index/*",
+                ],
+                conditions={
+                    "ForAnyValue:StringLike": {
+                        "dynamodb:LeadingKeys": AGENT_TOOLS_DENIED
+                    }
+                },
+            )
+        )
         data.assets.grant_read(tools, "radars/*")  # radar_get reads radar versions
         data.assets.grant_put(tools, "drafts/*")  # draft_save writes the Markdown
         self._list_only_prefixes(tools, ["radars", "drafts"])
@@ -726,9 +805,21 @@ class Backend(Construct):
         )
         # It parses untrusted documentation pages: its product's rows and the owed-ingestion marker only.
         self.only_partitions(crawler, ["PRODUCT#*", "KB#INGESTION"])
-        # The crawler only writes and prunes crawled pages under docs/.
-        data.assets.grant_read_write(crawler, f"{DOCS_PREFIX}*")
-        data.assets.grant_delete(crawler, f"{DOCS_PREFIX}*")
+        # The crawler only writes and prunes crawled pages under docs/: the object actions it calls, named one by
+        # one (CDK's grants add the ACL, tagging and version variants of each), and the listing of docs/ only.
+        # The data key comes with only_partitions above.
+        self._allow(
+            crawler,
+            ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+            [data.assets.arn_for_objects(f"{DOCS_PREFIX}*")],
+        )
+        crawler.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["s3:ListBucket"],
+                resources=[data.assets.bucket_arn],
+                conditions={"StringLike": {"s3:prefix": [f"{DOCS_PREFIX}*"]}},
+            )
+        )
         self._no_version_deletes(crawler, f"{DOCS_PREFIX}*")
         self._allow(crawler, ["bedrock:StartIngestionJob"], [kb_arn])
         crawler_env = {"AIR_CRAWLER_FUNCTION": crawler.function_name}
@@ -743,6 +834,9 @@ class Backend(Construct):
             dlq=self.failed_events,
             reserved=1,
         )
+        # A failed sweep goes to the dead-letter queue (and its alarm) at once: Lambda's two default async retries
+        # would fetch every public source again for a refusal the next run meets the same way (code review r72 #1).
+        watch.configure_async_invoke(retry_attempts=0)
         # The modules index and definitions with their sources (read) and the watch checkpoints (read and write):
         # it parses untrusted pages, so it cannot change a definition (whose grants and MCP addresses it can read)
         # and cannot touch the kill switch, budgets or audit rows.
@@ -1009,6 +1103,7 @@ class Backend(Construct):
                 sid="AllowSweepRuleDeadLetters",
                 principals=[iam.ServicePrincipal("events.amazonaws.com")],
                 actions=["kms:GenerateDataKey", "kms:Decrypt"],
+                # In a key policy "*" is this key and nothing else (KMS key policy rules); its own ARN cannot be named here.
                 resources=["*"],
                 # A literal ARN: referencing the rule would make the key depend on the function it encrypts.
                 conditions={

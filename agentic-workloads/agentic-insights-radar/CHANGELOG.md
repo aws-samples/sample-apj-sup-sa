@@ -13,8 +13,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ver
 The stack description and the `DeployOptions` output (`solutionVersion`) say which release a stack
 runs (it said v1.0.0 after every upgrade so far).
 
+Upgrade note: a module run already in flight during the upgrade holds a token without `run_cleanup`,
+so cancelling it during the rollout leaves its entities in place, as in 1.0.
+
 ### Changed permissions
 
+- The agent tool gate (`AgentTools`) no longer has read/write on every ops-table row. It reads and
+  writes only module, budget, per-run meter, probe, link and audit-counter, watch-inbox and radar
+  rows. It reads, adds and updates (never deletes) the graph delete queue. It reads the kill switch,
+  module list, skills, profile, products, radar list and an idea's feedback and working marks. It can
+  no longer reach users' delivery subscriptions, chat turns and chat budget ledgers (`BUDGET#chat-*`
+  is denied), quotas, the digest state or the seed state. On audit rows it has PutItem only.
+- The docs crawler gets `s3:GetObject`, `PutObject` and `DeleteObject` on `docs/` and a listing of
+  `docs/` only, in place of CDK's read/write and delete grants. The gateway's key grant names
+  `GenerateDataKey`, `GenerateDataKeyWithoutPlaintext`, `ReEncryptFrom` and `ReEncryptTo` in place of
+  `GenerateDataKey*` and `ReEncrypt*`.
 - **The graph moves to Neptune Serverless and search to OpenSearch Serverless** (see Replaced
   resources). Every function that reads or writes the graph gets `neptune-db:connect`,
   `ReadDataViaQuery` and `GetQueryStatus` on the cluster's resource id, and those that write it also
@@ -276,6 +289,26 @@ runs (it said v1.0.0 after every upgrade so far).
 
 ### Fixed
 
+- A throttled, 5xx or dropped read of the seed state no longer fails the deploy; the bundle is
+  skipped and tried again when the Seed next runs, and the migrations and the 1.0 graph import still
+  run. A seed-state save that is throttled, conflicts with a transaction or loses its reply is
+  settled by reading the stored digest back. When the bundle must be tried again (the read was
+  skipped, or the save could not be confirmed), the Seed's output says `seed_bundle_retry: true`.
+  Any other seed-state error, such as AccessDenied or a state item past 400 KB, still fails the
+  deploy; when a bundle step failed first, the Seed's log has that step's error and traceback.
+- The 1.0 graph import on Neptune checks each node it creates with a per-creation token, keeps a node
+  the app linked or deleted during the import as the app left it, and runs one Seed at a time
+  through a lease in the ops table.
+- A failed watch sweep goes to the dead-letter queue at once instead of being retried twice.
+- A cancelled module run no longer leaves the entities it created and had not linked yet. Cancel stops the
+  run's execution, so the finalize step that removes them after any other early ending never ran. The
+  runtime now reports them itself at the end of the run, with its own ending, through the new `run_cleanup`
+  agent tool. The backend removes those that are this run's, created in its own time and still unlinked, only
+  when the run is recorded cancelled and the runtime did not end it as succeeded: a run that finished its work
+  keeps what it made, even if the Cancel landed after its last turn, and so does a cancelled run that another
+  run of the module overlapped (it may have taken up the same entity by name). A run already in flight when you
+  upgrade has a token without `run_cleanup`, so its one call at the end is refused and logged as a denied tool
+  call.
 - A scheduled run holds only its slot's share of what is left of the module's day: the remainder divided
   by the slots still to come before UTC midnight (a run started by hand may still use all of it). A Scout
   run also stops between passes when the next pass would not fit in its hold, and says so; the sources it
