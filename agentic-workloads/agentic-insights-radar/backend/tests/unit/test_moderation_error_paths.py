@@ -35,6 +35,7 @@ class _Ops:
         self.put = list(put or [])
         self.update = list(update or [])
         self.items: dict[str, dict[str, Any]] = {}
+        self.updates: list[dict[str, Any]] = []
 
     @staticmethod
     def _next(codes: list[str | None]) -> None:
@@ -47,6 +48,7 @@ class _Ops:
         self.items[kw["Item"]["sk"]] = kw["Item"]
 
     def update_item(self, **kw: Any) -> None:
+        self.updates.append(kw)
         self._next(self.update)
 
     def get_item(self, **kw: Any) -> dict[str, Any]:
@@ -132,10 +134,11 @@ def test_sweep_leaves_a_large_node_it_cannot_flag(
     graph = _Graph(BIG, flag=refusal)
     item = {**ITEM, "sk": BIG.id}
     ops = _Ops()
-    ops.items[BIG.id] = item
+    ops.items[BIG.id] = dict(item)  # a copy: a change made in place to the stored item shows
     with caplog.at_level(logging.WARNING, logger="insights_radar.graph.moderation"):
         assert _removal(graph, ops, clock)._sweep_one(item, None) == 0
-    assert ops.items[BIG.id] == item  # still queued, for the next sweep
+    assert ops.items[BIG.id] == item  # still queued and unchanged, for the next sweep
+    assert ops.updates == []
     if isinstance(refusal, ConflictError):
         assert "waits for a merge" in caplog.text
 
@@ -143,10 +146,11 @@ def test_sweep_leaves_a_large_node_it_cannot_flag(
 def test_sweep_leaves_a_small_node_whose_remove_is_refused(clock: FixedClock, caplog: pytest.LogCaptureFixture) -> None:
     graph = _Graph(ORG, flag=ConflictError("the graph is busy"))
     ops = _Ops()
-    ops.items[ORG.id] = ITEM
+    ops.items[ORG.id] = dict(ITEM)
     with caplog.at_level(logging.WARNING, logger="insights_radar.graph.moderation"):
         assert _removal(graph, ops, clock)._sweep_one(ITEM, None) == 0
-    assert ops.items[ORG.id] == ITEM  # still queued, for the next sweep
+    assert ops.items[ORG.id] == ITEM  # still queued and unchanged, for the next sweep
+    assert ops.updates == []
     assert "left for the next sweep" in caplog.text
 
 
