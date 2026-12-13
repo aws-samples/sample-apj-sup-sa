@@ -465,7 +465,7 @@ run was cancelled).
 | `kg_write_evidence` | `kg_upsert_entity`, `kg_add_evidence`, `kg_link` | Evidence needs a real https source URL |
 | `kg_write_output` | `kg_save_output`, `kg_update_output`, `kg_link` | Required when the module has an output kind; only its own kind |
 | `product_knowledge` | `product_knowledge_search`, `product_profile` | Knowledge base retrieval for the run's product. Cannot be combined with an outbound grant (`web_fetch`, `web_search`, `browser`, `code_interpreter`, `mcp`). Everything a module that holds it, or ever held it, writes (insights, evidence, entities) is hidden from modules with an outbound grant, as gaps, content ideas and drafts are |
-| `sources` | `source_list`, `source_update_cursor` (and `source_address` and `source_inbox_ack`, which only the runtime calls) | Scout and custom modules only. The model sees only each source's `https://<host>` (with `address_redacted` set), never its path or query, and fetches a source by its id; the runtime adds the real address and removes every form of its credentials from what comes back. One rule for `http_fetch` and the watcher's inbox (`UrlGuard.source_scrubber`): credential names the guard lists (camelCase spellings too), and under any name a query value that reads as a key rather than a word (eight digits or more, a mixed-case or very long run of letters, letters mixed with digits beyond a plain term such as `windows11`, a UUID, or a bare `?<token>`; `;` path parameters too), are scrubbed in raw, decoded and re-encoded forms, with their whole field; plain words (`?category=technology`) are left alone. The stored address is shown as `source:<id>` where it stands for the source page itself, never where a link continues it into another page (`/news.php?id=5`, `?section=news&article=5`). Known limits: a lowercase letters-only key shorter than 24 characters under an unknown name, and a letters-only secret at the end of a deep path, are hidden only where the address stands for the source page itself |
+| `sources` | `source_list`, `source_update_cursor`, `source_inbox_ack` (the Scout marks the inbox items it handled; each call is audited) (and `source_address`, which only the runtime calls) | Scout and custom modules only. The model sees only each source's `https://<host>` (with `address_redacted` set), never its path or query, and fetches a source by its id; the runtime adds the real address and removes every form of its credentials from what comes back. One rule for `http_fetch` and the watcher's inbox (`UrlGuard.source_scrubber`): credential names the guard lists (camelCase spellings too), and under any name a query value that reads as a key rather than a word (eight digits or more, a mixed-case or very long run of letters, letters mixed with digits beyond a plain term such as `windows11`, a UUID, or a bare `?<token>`; `;` path parameters too), are scrubbed in raw, decoded and re-encoded forms, with their whole field; plain words (`?category=technology`) are left alone. The stored address is shown as `source:<id>` where it stands for the source page itself, never where a link continues it into another page (`/news.php?id=5`, `?section=news&article=5`). Known limits: a lowercase letters-only key shorter than 24 characters under an unknown name, and a letters-only secret at the end of a deep path, are hidden only where the address stands for the source page itself |
 | `radar_suggest` | `radar_list`, `radar_get`, `radar_suggest` | Radar curator only |
 | `content_draft` | `draft_get_idea`, `draft_save` | Content drafts only |
 | `web_fetch` | `http_fetch` | SSRF-guarded GET, 5 redirects, 2 MiB, text content only; 5 s to connect and 20 s for each network read (no overall deadline). Does not read `robots.txt` |
@@ -506,13 +506,35 @@ last 3,000 items seen, when it was checked, and whether the check succeeded.
 * **First check.** Everything listed is the baseline. Only items dated within the last 24 hours go
   to the source's inbox, so a new source starts at today instead of its whole archive.
 * **Later checks.** Every item not seen before goes to the inbox, except dated items older than 14
-  days (an archive page coming into view). Items that share an address (a list whose every entry
-  links to one page) are told apart by their title.
-* **Inbox.** At most 100 items per source; the oldest are dropped first and counted. The Scout gets
-  each source's inbox in `source_list` (40 titles at most, inside the tool result, never in the
-  run's start message) and works only on sources with an inbox, plus any not checked yet. The
-  runtime acknowledges a pass's items (`source_inbox_ack`) only after the pass finishes, so a run
-  that stops early leaves them for the next one. A run with nothing new makes no model call.
+  days (an archive page coming into view). In a feed or a JSON API, items that share an address (a
+  list whose every entry links to one page) are told apart by their title; on a web page, links to
+  one address count once (a title link and its "Read more" are one item), so a later entry behind an
+  address already seen is not new.
+* **Inbox.** At most 100 items per source, in the order they were found; the first found are
+  dropped first and counted, so an item a feed back-fills later stays behind newer ones found
+  before it. Within one check, new items join oldest first by their dates, in the direction the
+  page's dates show (its items seen before count too). A page whose dates show no direction (none
+  at all, as on every web page, or one date throughout) keeps its own order: one that lists its
+  newest first and brings more than 100 new items at once loses its newest (a known limit). Of a
+  listing over 400 items the watcher reads 400: the last of a JSON API that runs oldest first (of
+  its first 1,600 records, so one listing more than that oldest first shows no new items),
+  otherwise the first, so a long oldest-first feed or page shows no new items; point such a
+  source at a newest-first view. Two records behind one address are told apart by their title,
+  so a record that was alone at its address goes to the inbox once more when a second record
+  appears there. On the first check after upgrading to this build, a new record behind an
+  address the watcher had already seen alone is taken as seen (a one-time limit); run the Scout
+  on such a source unwatched once if that matters. The Scout gets
+  each source's inbox in `source_list` (the newest 40 titles, inside the tool result, never in the
+  run's start message) and works on watched sources with an inbox plus every source not watched
+  (never checked, last check failed or found nothing, or last good check over 7 hours old). The
+  Scout acknowledges the items it handled, recorded or skipped on purpose, with `source_inbox_ack`,
+  and leaves out any whose save failed or whose fetch failed for now (a page that answered for good,
+  such as a 403, is a skip); an item it does not acknowledge is shown again on the next run (at most
+  100 per source). A source whose last check failed may still hold items; the Scout triages them
+  with the rest. After a watcher stall the first good check queues what the Scout already read
+  meanwhile, a known limit (evidence is matched on its link and title). A source counts as watched
+  only while its last good check is under 7 hours old (three sweeps and a margin), so a stalled
+  watcher never makes the Scout skip sources. A run with nothing new makes no model call.
 * **Start over.** A source's **Start over** clears its read position and the watcher's checkpoint
   (`PATCH /api/modules/{slug}/sources/{id}` with `{"cursor": ""}`): the next check takes a new baseline,
   so the last day's items wait for the Scout again.
@@ -525,6 +547,14 @@ last 3,000 items seen, when it was checked, and whether the check succeeded.
 The watcher fetches with the same SSRF-guarded fetcher as the Scout and reads `robots.txt`; it
 identifies itself as `AgenticInsightsRadar/1.0`. A module holds up to 500 sources; one check of 500
 takes a few minutes with 16 parallel fetches, each limited to 20 seconds.
+A table call the watcher cannot finish fails the sweep once the rest are checked, so its alarm fires,
+with two exceptions. A checkpoint the table rejects for its content (too large) becomes that source's
+error, and the sweep goes on. A passing failure, such as a throttle, a transaction conflict, a 5xx reply,
+a timeout, a dropped connection, a reply cut short or a bad checksum, does not fail the sweep either: where
+it stops a check, a module or the whole sweep, that shows in the sweep's `watch` log lines, and the next
+sweep tries again; where it only stops a double-check or a cleanup step, the check keeps its result.
+Unlike the Seed, the watcher treats an endpoint it cannot reach as lasting: the SDK has already retried
+it, and under VPC networking it usually means a missing endpoint or route.
 
 ### Prompt, skills and history
 
@@ -641,14 +671,20 @@ A module that publishes a list can declare the fields every record must, or may,
 returns every problem at once, so the agent fixes them in one retry; the module's prompt gets a
 generated "Fields to fill" section.
 
-| Type | Value | `filter` | `sort` |
-|---|---|---|---|
-| `enum` | one of `values` (each with a `label` and a `rank` used for sorting and badge colour) | yes | by rank |
-| `string_list` | a list, optionally limited to `values`, up to `max_items` | yes | no |
-| `date` | `YYYY-MM-DD` | no | yes |
-| `url` | an `https` URL that passes the same URL checks as fetched pages | no | no |
-| `text` | up to `max_len` characters | no | no |
-| `number` | a number | no | yes |
+| Type | Value | `filter` | `sort` | `digest` |
+|---|---|---|---|---|
+| `enum` | one of `values` (each with a `label` and a `rank` used for sorting and badge colour) | yes | by rank | yes |
+| `string_list` | a list, optionally limited to `values`, up to `max_items` | yes | no | yes |
+| `date` | `YYYY-MM-DD` | no | yes | no |
+| `url` | an `https` URL that passes the same URL checks as fetched pages | no | no | no |
+| `text` | up to `max_len` characters | no | no | yes |
+| `number` | a number | no | yes | no |
+
+Up to two fields may set `digest`. A Slack or email digest then shows them on one line under each record's
+summary, for example `Affects: User terminals, Gateways and ground stations`: choices by their labels (a value the schema
+does not declare is left out), at most four list items and a count of the rest, text cut to 120 characters, and
+the whole line to 200. The line is escaped and unlinked like the summary, and stays when the digest falls back to
+its compact form.
 
 On a list with fields, the web app shows them on each card and adds a filter per `filter` field
 and a "Sort by a field" menu. The API takes `filter.<key>=a,b` and `sort=attr:<key>&order=asc|desc`
@@ -1224,6 +1260,38 @@ add a CloudFront geographic restriction to the distribution.
    An import that ran out of the Seed's 900 seconds records where it stopped; run the Seed again to
    continue (`aws lambda invoke --cli-read-timeout 0 --function-name <the BackendSeed function> out.json`, until
    `graph_imported.finished` is `true` in `out.json`; a done import returns no `graph_imported`).
+   With a seed bundle, `seed_bundle_retry: true` in the output means some of it was not applied and the
+   next Seed run applies it again. The cause is in the Seed log's `bundle.errors`: usually a passing one
+   (throttling, a 5xx), but a refused profile, module or source write also sets it, so check there when
+   the flag stays on. A bundle that cannot be applied fails the Seed instead, after the migrations and the
+   import have run, and every such error fails the deploy. A refused seed-state read or save fails it with
+   a `SeedBundleError` (not retryable) whose message starts "the seed bundle could not be applied:" and
+   names the refused call, any bundle step that failed before it, and any built-in modules not seeded;
+   what the bundle wrote before it failed is in the `seed.failed` audit row and the Seed log's
+   `seed.bundle_failed` line. A passing cause (a throttled S3 read of the bundle file) fails it as a retryable
+   `ServiceUnavailableError`, unless the default skills, a migration or the import then failed for a
+   lasting reason too, or a built-in module could not be seeded for one. Passing causes are AWS throttles
+   and 5xx replies, network failures and timeouts, expired or unrefreshable credentials, a module an
+   administrator saved at the same moment, and a concurrent graph write; anything else is lasting. If the
+   custom modules cannot be listed, the Seed goes on and its output lists "custom modules" under `warnings`;
+   the next deploy checks them again. A
+   bundle file that is not valid fails it with its own `ValidationError` when every built-in module was
+   seeded and the default skills, the migrations and the import succeeded, and with a `SeedBundleError`
+   naming every cause otherwise. While the Seed fails this way, `out.json` holds the error, not
+   `graph_imported`: the import's progress is in the Seed log's `seed` line. If saving the seed state
+   (`pk` `SEED`, `sk` `STATE` in the ops table) is refused because the item would pass DynamoDB's 400 KB
+   limit (a `ValidationException`), every deploy fails the same way. Deploy once with the seed bundle key
+   unset, then remove from the item's `sources`, `existing`, `retired` and `adding` lists only the
+   addresses the current bundle no longer lists; entries for sources it still lists are needed and
+   removing them saves no space. Deleting the item is a last resort: from then on the bundle treats every
+   source it wrote as an administrator's (it no longer updates or retires them), and sources an
+   administrator deleted come back. A module is kept as an administrator's once a release changes a field
+   the bundle had already changed from the built-in value. A custom module has no built-in value to
+   compare with: one the Seed created is recovered as the bundle's only while it is still at version 1,
+   and once it has been changed (by an administrator, a bundle update or a deploy repair) any field a
+   release changes makes it the administrator's. A custom module an administrator deleted stays deleted,
+   because its slug cannot be created again, and the bundle lists it in `bundle.errors` on the next Seed
+   run, and again on each deploy that changes the bundle.
    Only one Seed run imports at a time. A run that finds another one importing returns
    `graph_imported.busy: true` and changes nothing; if the other run died (a timeout, for example),
    its hold lapses after 16 minutes, so wait that long before you run the Seed again.
@@ -1244,7 +1312,12 @@ add a CloudFront geographic restriction to the distribution.
 5. Check the stack status, sign in, and turn AI features back on.
 
 To roll back, check out the previous version and run `deploy.sh` again; data in the tables and
-buckets is kept. To publish only a web app change, run `./deployment/publish-site.sh`: it keeps the
+buckets is kept. Roll back only to a build that already has Neptune and OpenSearch Serverless: a 1.0 build (DynamoDB graph, S3 Vectors) removes the graph cluster and the search collection, takes the retained 1.0 table as the live graph again, and so loses every entity and insight written since the upgrade. A build without attribute-schema `digest` support (1.1.0 builds before it included) still reads every schema: the
+choice is stored beside it, as the module's `digest_fields`, which such a build ignores, so nothing needs
+clearing before rolling back. A module that build saves (an edit there, or its seed applying an older bundle) loses
+the choice. If the schema is otherwise as the seed wrote it, the seed puts the flags back the next time the bundle
+changes. If the bundle is unchanged, or the schema or any other field the bundle sets was also edited under the
+older build, mark the fields again with `PATCH /api/modules/<slug>` after rolling forward. To publish only a web app change, run `./deployment/publish-site.sh`: it keeps the
 files of the previous build, uploads `index.html` last with `Cache-Control: no-cache` and
 invalidates it, so browsers that still hold the old page keep working. The site bucket is
 versioned (old versions kept 30 days), so a bad web build can also be rolled back by restoring the

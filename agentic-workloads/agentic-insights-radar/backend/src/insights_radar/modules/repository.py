@@ -34,7 +34,7 @@ from insights_radar.core.dynamo import (
     decode_cursor,
     encode_cursor,
 )
-from insights_radar.core.errors import ConflictError, NotFoundError, ValidationError
+from insights_radar.core.errors import ConcurrentWriteError, ConflictError, NotFoundError, ValidationError
 from insights_radar.core.ids import IdGenerator
 from insights_radar.core.tokens import BudgetSnapshot, TokenUsage, TokenWeights
 from insights_radar.graph.registry import NodeType
@@ -77,7 +77,7 @@ def _run_floor(started_after: str) -> str:
     return f"{hexed[:8]}-{hexed[8:]}-0000-0000-000000000000"
 
 
-def _address_key(address: str) -> str:
+def address_key(address: str) -> str:
     """How two source addresses are compared for uniqueness: the scheme's and host's case, the default
     port, a fragment and a trailing slash do not make a second feed; the path and query are compared
     exactly, since APIs treat their case as meaningful (B3-035)."""
@@ -154,6 +154,9 @@ class SeedReport:
     created: list[str] = field(default_factory=list)
     migrated: dict[str, dict[str, Any]] = field(default_factory=dict)
     failed: dict[str, str] = field(default_factory=dict)
+    # The error behind each entry in ``failed``, not in any output: whether the deploy may just be retried
+    # depends on it.
+    causes: dict[str, Exception] = field(default_factory=dict, repr=False)
     # Not a deploy failure: an unsafe custom module the seed could not disable is refused every run and
     # tool call anyway (B3-021).
     warnings: dict[str, str] = field(default_factory=dict)
@@ -177,11 +180,33 @@ class AndonState:
 log = logging.getLogger(__name__)
 
 
-def _stored_schema(raw: Any) -> AttributeSchema:
+def _split_digest(item: dict[str, Any]) -> dict[str, Any]:
+    """Store the digest choice beside the schema, not in it: a build without the flag rejects a field that
+    carries it and then reads the whole schema as empty, so rolling a release back would silently turn off
+    the module's attribute checks (code review leo-relevance r36 #1). That build ignores ``digest_fields``."""
+    fields = item.get("attribute_schema")
+    if not isinstance(fields, list):
+        return item
+    marked = [f["key"] for f in fields if isinstance(f, dict) and f.get("digest")]
+    plain = [{k: v for k, v in f.items() if k != "digest"} if isinstance(f, dict) else f for f in fields]
+    # Written even when empty: an item with no digest_fields at all was saved by a build without the flag (a
+    # rollback), which the seed tells apart from an administrator's choice of none (code review r43 #2).
+    return {**item, "attribute_schema": plain, "digest_fields": marked}
+
+
+def _join_digest(raw: Any, marked: Any) -> Any:
+    """The stored schema with the digest choice put back on its fields."""
+    if not isinstance(raw, list) or not isinstance(marked, list) or not marked:
+        return raw
+    keys = {k for k in marked if isinstance(k, str)}
+    return [{**f, "digest": True} if isinstance(f, dict) and f.get("key") in keys else f for f in raw]
+
+
+def _stored_schema(raw: Any, marked: Any = None) -> AttributeSchema:
     """A stored schema was validated when it was saved; one that no longer parses (a rule tightened
     since) is dropped rather than breaking every read of the module, and logged."""
     try:
-        return parse_schema(raw)
+        return parse_schema(_join_digest(raw, marked))
     except ValueError:
         log.warning("module.attribute_schema_invalid_on_read")
         return AttributeSchema()
@@ -206,7 +231,7 @@ class ModuleRepository:
             "kind": "module",
             **{k: v for k, v in m.to_public().items() if v is not None and v not in ([], {})},
         }
-        return dict(_to_ddb(item))
+        return dict(_to_ddb(_split_digest(item)))
 
     @staticmethod
     def _def_from_item(raw: dict[str, Any]) -> ModuleDefinition:
@@ -228,7 +253,7 @@ class ModuleRepository:
             daily_token_budget=int(i.get("daily_token_budget", 2_000_000)),
             max_concurrency=int(i.get("max_concurrency", 1)),
             mcp_servers=tuple(McpServer(s["name"], s["url"]) for s in i.get("mcp_servers", [])),
-            attribute_schema=_stored_schema(i.get("attribute_schema")),
+            attribute_schema=_stored_schema(i.get("attribute_schema"), i.get("digest_fields")),
             prompt_mode=str(i.get("prompt_mode", "extend")),
             system_prompt=str(i.get("system_prompt", "")),
             skills=tuple(str(s) for s in i.get("skills", [])),
@@ -266,9 +291,16 @@ class ModuleRepository:
             item = self._def_item(fresh)
             try:
                 self._t.put_item(Item=item, ConditionExpression="attribute_not_exists(pk)")
-            except ClientError as err:
-                if err.response["Error"]["Code"] != "ConditionalCheckFailedException":
-                    raise
+            except Exception as err:
+                # A network error (a read timeout, a dropped connection) as well as a refusal; only
+                # "it already exists" goes on to the repair path below.
+                code = err.response["Error"]["Code"] if isinstance(err, ClientError) else None
+                if code != "ConditionalCheckFailedException":
+                    # Recorded like a failed repair, so the other built-ins, the migrations and the import still run
+                    # and the error is judged with the rest.
+                    report.failed[m.slug] = f"{type(err).__name__}: {err}"[:300]
+                    report.causes[m.slug] = err
+                    continue
             else:
                 report.created.append(m.slug)
                 self._seed_audit(audit, "module.create", m.slug, {"grants": sorted(g.value for g in m.grants)})
@@ -277,11 +309,21 @@ class ModuleRepository:
                 change = self._migrate_builtin(m)
             except Exception as failure:
                 report.failed[m.slug] = f"{type(failure).__name__}: {failure}"[:300]
+                report.causes[m.slug] = failure
                 continue
             if change:
                 report.migrated[m.slug] = change
                 self._seed_audit(audit, "module.migrate", m.slug, change)
-        for custom in self.list_all():
+        try:
+            customs = self.list_all()
+        except Exception as failure:
+            # Any failed listing (throttled, refused, a row that does not parse) must not stop the Seed before the
+            # bundle, the default skills, the migrations and the import run: it is reported under `warnings`, the
+            # unsafe custom modules are checked again on the next deploy, and every run of one is refused anyway
+            # (code review seed-r10 #1, 7d6a3cc1 L1).
+            report.warnings["custom modules"] = f"{type(failure).__name__}: {failure}"[:300]
+            customs = []
+        for custom in customs:
             if custom.builtin or not custom.enabled or custom.run_refusal is None:
                 continue
             try:
@@ -407,7 +449,7 @@ class ModuleRepository:
                 if err.response["Error"]["Code"] != "ConditionalCheckFailedException":
                     raise
                 if attempt >= PROGRESS_ATTEMPTS:
-                    raise ConflictError(f"module {template.slug} is being edited; seed again") from err
+                    raise ConcurrentWriteError(f"module {template.slug} is being edited; seed again") from err
                 continue
             change: dict[str, Any] = {}
             if removed:
@@ -631,8 +673,17 @@ class ModuleRepository:
         if current.builtin:
             raise ValidationError("built-in modules cannot be deleted; disable them instead")
         self._tombstone(current)  # before the definition goes, so a crash leaves the names reserved
-        for s in self.list_sources(slug):
+        for s in self.list_sources(slug, consistent=True):
             self._t.delete_item(Key={"pk": f"MODULE#{slug}", "sk": f"SRC#{s.id}"})
+        # Every watch checkpoint and inbox of the module, as delete_source removes one, including any a source
+        # deleted earlier left behind (code review leo-relevance r55 #2, r62 #3).
+        for w in Query.all_items(
+            self._t,
+            KeyConditionExpression=Key("pk").eq(f"WATCH#{slug}"),
+            ConsistentRead=True,
+            ProjectionExpression="pk, sk",  # the keys only, not each inbox (r63 #5)
+        ):
+            self._t.delete_item(Key={"pk": w["pk"], "sk": w["sk"]})
         for v in self.prompt_history(slug, limit=1000):
             self._t.delete_item(Key={"pk": f"MODULE#{slug}", "sk": v["sk"]})
         self._t.delete_item(Key={"pk": f"MODULE#{slug}", "sk": "PROGRESS"})
@@ -640,9 +691,15 @@ class ModuleRepository:
 
     # ---- sources -------------------------------------------------------------------
 
-    def list_sources(self, slug: str) -> list[Source]:
+    def list_sources(self, slug: str, *, consistent: bool = False) -> list[Source]:
+        """The module's sources. ``consistent`` is for reads that decide something: the seeder's ownership and
+        the duplicate and cap checks before a write (code review leo-relevance r53 #6), and the admin API's listing,
+        which the page reloads right after a save (r55 #4). Plain listings (the agent's source_list, the watcher)
+        need not pay for a strongly consistent read (r54 #5, r56 #3)."""
         items = Query.all_items(
-            self._t, KeyConditionExpression=Key("pk").eq(f"MODULE#{slug}") & Key("sk").begins_with("SRC#")
+            self._t,
+            KeyConditionExpression=Key("pk").eq(f"MODULE#{slug}") & Key("sk").begins_with("SRC#"),
+            ConsistentRead=consistent,
         )
         return [self._source_from_item(i) for i in items]
 
@@ -677,10 +734,10 @@ class ModuleRepository:
         module = self.get(slug)
         if ToolGrant.SOURCES not in module.grants:
             raise ValidationError(f"module {slug} does not use sources")
-        existing = self.list_sources(slug)
+        existing = self.list_sources(slug, consistent=True)
         if len(existing) >= MAX_SOURCES:
             raise ValidationError(f"a module can have at most {MAX_SOURCES} sources")
-        if any(_address_key(s.address) == _address_key(address) for s in existing):
+        if any(address_key(s.address) == address_key(address) for s in existing):
             raise ConflictError("this module already has a source with that address", {"code": "duplicate_source"})
         now = iso(self._clock.now())
         src = Source.validate(
@@ -689,7 +746,12 @@ class ModuleRepository:
         self._t.put_item(Item={"pk": f"MODULE#{slug}", "sk": f"SRC#{src.id}", "kind": "source", **src.to_public()})
         return src
 
-    def update_source(self, slug: str, source_id: str, changes: dict[str, Any]) -> Source:
+    def update_source(
+        self, slug: str, source_id: str, changes: dict[str, Any], if_instruction: str | None = None
+    ) -> Source:
+        """``if_instruction``: write only while the source still holds that instruction (the seed's update,
+        which must not overwrite an administrator's save made after it read the source); otherwise a
+        ConflictError with code ``source_changed``."""
         allowed = {"name", "type", "address", "instruction", "cursor", "enabled"}
         bad = set(changes) - allowed
         if bad:
@@ -699,8 +761,8 @@ class ModuleRepository:
                 raise ValidationError(f"{key} must be {'true or false' if key == 'enabled' else 'a string'}")
         current = self.get_source(slug, source_id)
         if "address" in changes and any(
-            s.id != source_id and _address_key(s.address) == _address_key(changes["address"])
-            for s in self.list_sources(slug)
+            s.id != source_id and address_key(s.address) == address_key(changes["address"])
+            for s in self.list_sources(slug, consistent=True)
         ):
             # The same rule as add_source: a PATCH could give a source the address another one has (B3-034).
             raise ConflictError("this module already has a source with that address", {"code": "duplicate_source"})
@@ -724,36 +786,66 @@ class ModuleRepository:
         # and the scout re-processed everything since (CR2-09).
         body = {k: public[k] for k in (*changes, "updated_at")}
         names = {f"#f{i}": k for i, k in enumerate(body)}
+        values: dict[str, Any] = {f":v{i}": v for i, v in enumerate(body.values())}
+        condition = "attribute_exists(pk)"
+        if if_instruction is not None:
+            names["#held"] = "instruction"
+            values[":held"] = if_instruction
+            # A source stored without the attribute reads back as "" (_source_from_item), so "" must match a
+            # missing attribute too, or the seed could never update it (code review leo-relevance r36 #2).
+            held = "#held = :held"
+            condition += f" AND (attribute_not_exists(#held) OR {held})" if if_instruction == "" else f" AND {held}"
         try:
             # An UpdateExpression under attribute_exists, never a whole-item put: a PATCH racing a
             # delete used to re-create the deleted source.
             self._t.update_item(
                 Key={"pk": f"MODULE#{slug}", "sk": f"SRC#{source_id}"},
-                UpdateExpression="SET " + ", ".join(f"{n} = :v{i}" for i, n in enumerate(names)),
-                ConditionExpression="attribute_exists(pk)",
+                UpdateExpression="SET " + ", ".join(f"#f{i} = :v{i}" for i in range(len(body))),
+                ConditionExpression=condition,
                 ExpressionAttributeNames=names,
-                ExpressionAttributeValues={f":v{i}": v for i, v in enumerate(body.values())},
+                ExpressionAttributeValues=values,
             )
         except ClientError as err:
             if err.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                if if_instruction is not None:
+                    self.get_source(slug, source_id)  # NotFoundError when it was deleted meanwhile
+                    raise ConflictError(
+                        "the source's instruction changed since it was read", {"code": "source_changed"}
+                    ) from err
                 raise NotFoundError(f"source {source_id} not found") from err
             raise
         if restart:
             self._t.delete_item(Key={"pk": f"WATCH#{slug}", "sk": f"SRC#{source_id}"})
         return self.get_source(slug, source_id)
 
-    def disable_source(self, slug: str, source_id: str) -> None:
+    def disable_source(self, slug: str, source_id: str, if_instruction: str | None = None) -> None:
         """Turn a source off without re-validating the rest of it: a source stored under older rules (the reason a
-        bundle retires it, perhaps) must still be able to stop."""
+        bundle retires it, perhaps) must still be able to stop. ``if_instruction``: only while the source still
+        holds that instruction, as update_source (the seed's retirement must not turn off a source an administrator
+        saved after it was read: code review leo-relevance r37 #1); otherwise ConflictError ``source_changed``."""
+        condition = "attribute_exists(pk)"
+        names: dict[str, str] = {}
+        values: dict[str, Any] = {":f": False, ":t": iso(self._clock.now())}
+        if if_instruction is not None:
+            names["#held"] = "instruction"
+            values[":held"] = if_instruction
+            held = "#held = :held"
+            condition += f" AND (attribute_not_exists(#held) OR {held})" if if_instruction == "" else f" AND {held}"
         try:
             self._t.update_item(
                 Key={"pk": f"MODULE#{slug}", "sk": f"SRC#{source_id}"},
                 UpdateExpression="SET enabled = :f, updated_at = :t",
-                ConditionExpression="attribute_exists(pk)",
-                ExpressionAttributeValues={":f": False, ":t": iso(self._clock.now())},
+                ConditionExpression=condition,
+                ExpressionAttributeValues=values,
+                **({"ExpressionAttributeNames": names} if names else {}),
             )
         except ClientError as err:
             if err.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                if if_instruction is not None:
+                    self.get_source(slug, source_id)  # NotFoundError when it was deleted meanwhile
+                    raise ConflictError(
+                        "the source's instruction changed since it was read", {"code": "source_changed"}
+                    ) from err
                 raise NotFoundError(f"source {source_id} not found") from err
             raise
 
@@ -899,7 +991,7 @@ class ModuleRepository:
                 if err.response["Error"]["Code"] != "ConditionalCheckFailedException":
                     raise
                 if attempt >= PROGRESS_ATTEMPTS:
-                    raise ConflictError("progress is being updated concurrently; retry") from err
+                    raise ConcurrentWriteError("progress is being updated concurrently; retry") from err
 
     def _record_progress(self, slug: str, last_processed_at: str | None, remaining: int | None) -> Progress:
         row = self._progress_row(slug)

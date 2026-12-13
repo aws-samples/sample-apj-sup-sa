@@ -756,7 +756,19 @@ function Sources({ module }: { module: Module }) {
   const save = (d: SourceDraft) => {
     setBusy(true);
     const body = { type: d.type, name: d.name.trim(), address: d.address.trim(), instruction: d.instruction.trim() };
-    void (d.id ? api.updateSource(module.slug, d.id, body) : api.addSource(module.slug, body))
+    // An edit sends only the fields the administrator changed: an editor opened before another administrator's
+    // save must not write back the fields that save replaced (code review leo-relevance r18 #1, 7d6a3cc1 N2).
+    // `opened` is the whole draft the dialog opened with (`open` sets it), so every field is there.
+    const before = JSON.parse(opened) as Record<keyof typeof body, string>;
+    const changed = Object.fromEntries(
+      Object.entries(body).filter(([k, v]) => before[k as keyof typeof body].trim() !== v),
+    ) as Partial<typeof body>;
+    if (d.id && Object.keys(changed).length === 0) {
+      setBusy(false);
+      setDraft(null);
+      return;
+    }
+    void (d.id ? api.updateSource(module.slug, d.id, changed) : api.addSource(module.slug, body))
       .then(() => {
         setDraft(null);
         list.reload();

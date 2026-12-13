@@ -57,6 +57,30 @@ def reader_view(reader: Principal, private_writers: Callable[[], Iterable[str]])
     return ReaderView(private_hider(frozenset(private_writers())), PRIVATE_OUTPUT_TYPES)
 
 
+def digest_fields(modules: Iterable[Any]) -> dict[str, tuple[Any, ...]]:
+    """Each module's attribute fields marked for the digest, by its slug: a delivery shows them under the records
+    the module wrote. A module without such fields is left out."""
+    out: dict[str, tuple[Any, ...]] = {}
+    for m in modules:
+        schema = getattr(m, "attribute_schema", None)
+        shown = schema.digested() if schema else ()
+        if shown:
+            out[m.slug] = shown
+    return out
+
+
+def digest_outputs(modules: Iterable[Any]) -> dict[str, tuple[str, str | None]]:
+    """The node type (and, for a custom module, the insight kind) of each module's own outputs, by its slug: only
+    those passed its attribute schema, so only they show its digest fields. Evidence and entities it writes carry
+    its slug too, with attributes nothing checked (code review leo-relevance r39 #1)."""
+    out: dict[str, tuple[str, str | None]] = {}
+    for m in modules:
+        kind = getattr(m, "output_kind", None)
+        if kind is not None:
+            out[m.slug] = (kind.value, getattr(m, "insight_kind", None))
+    return out
+
+
 def custom_lists(modules: Iterable[Any]) -> dict[str, str]:
     """Each custom module's insight kind and its list label: the digest lists their outputs too."""
     return {m.insight_kind: m.nav_label for m in modules if m.insight_kind}
@@ -138,6 +162,7 @@ class DigestService:
         read_point: tuple[str | None] | None = None,
         watches: bool = True,
         off_kinds: frozenset[str] = frozenset(),
+        digest_keys: dict[tuple[str, str, str | None], tuple[str, ...]] | None = None,
     ) -> dict[str, Any]:
         """What changed after ``since`` (default: the last read, or a week back for a first digest).
         ``custom`` maps each custom module's insight kind to its list label: their outputs are listed too.
@@ -198,7 +223,8 @@ class DigestService:
             pages[key] = visible[:PER_TYPE]
             if kind:
                 labels[key] = (custom or {})[kind]
-        new = {k: [_row(n) for n in reversed(v) if _key(n) <= until_key] for k, v in pages.items()}
+        keys = digest_keys or {}
+        new = {k: [_row(n, keys) for n in reversed(v) if _key(n) <= until_key] for k, v in pages.items()}
         more = {k: k in cut for k in pages}
         watched: list[dict[str, Any]] = []
         nodes = self._graph.get_many(self.watches(subject)) if watches else {}
@@ -221,7 +247,9 @@ class DigestService:
                 key=lambda n: n.updated_at,
                 reverse=True,
             )
-            watched.append({"node": _row(node), "new": [_row(n) for n in fresh[:PER_WATCH]], "count": len(fresh)})
+            watched.append(
+                {"node": _row(node, keys), "new": [_row(n, keys) for n in fresh[:PER_WATCH]], "count": len(fresh)}
+            )
         total = sum(len(v) for v in new.values()) + sum(int(w["count"]) for w in watched)
         return {
             "since": after,
@@ -247,7 +275,12 @@ def _key(n: Node) -> str:
     return f"{n.updated_at}#{n.id}"
 
 
-def _row(n: Node) -> dict[str, Any]:
+def _row(n: Node, digest_keys: dict[tuple[str, str, str | None], tuple[str, ...]] | None = None) -> dict[str, Any]:
+    """A digest row. A delivery passes ``digest_keys`` (each module's digest fields) and the row then carries the
+    writing module and only those attributes; the in-app digest passes none and carries no attributes, so a row
+    stays small whatever a record holds (relevance cycle 3, code review #1). The keys name a module's own output
+    (slug, node type, insight kind), so its evidence and entities show none (code review leo-relevance r39 #1)."""
+    keys = (digest_keys or {}).get((n.module or "", n.type.value, n.insight_kind), ())
     return {
         "id": n.id,
         "type": n.type.value,
@@ -255,4 +288,5 @@ def _row(n: Node) -> dict[str, Any]:
         "summary": n.summary[:300],
         "evidence_url": n.evidence_url,
         "updated_at": n.updated_at,
+        **({"module": n.module, "attributes": {k: n.attributes[k] for k in keys if k in n.attributes}} if keys else {}),
     }

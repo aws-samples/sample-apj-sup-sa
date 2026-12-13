@@ -51,22 +51,30 @@ def test_the_scout_sees_each_sources_inbox_and_watch_status(api: Client, ctx: Te
     assert status == 200
     by_id = {s["id"]: s for s in body["result"]["sources"]}
     assert by_id[a.id]["watched"] and by_id[a.id]["watch"]["pending"] == 45
+    # The newest 40 (code review leo-relevance r87 #4): items left for later never hide fresh ones.
     assert len(by_id[a.id]["inbox"]) == 40 and by_id[a.id]["inbox"][0] == {
-        "fp": "f0",
-        "title": "Item 0",
-        "url": "https://a.example.com/0",
+        "fp": "f5",
+        "title": "Item 5",
+        "url": "https://a.example.com/5",
         "date": "",
     }
     # Never checked: not watched, no inbox, read as before.
     assert not by_id[b.id]["watched"] and by_id[b.id]["watch"] is None and by_id[b.id]["inbox"] == []
 
 
-def test_the_runtime_acknowledges_a_finished_passs_items(api: Client, ctx: TestContext) -> None:
+def test_the_scout_acknowledges_the_items_it_handled(api: Client, ctx: TestContext) -> None:
     a, _ = _sources(ctx)
     tok = _token(ctx)
     status, body = api.tool("source_inbox_ack", tok, {"source_id": a.id, "fps": ["f0", "f1", "nope"]})
     assert status == 200 and body["result"] == {"id": a.id, "acked": 2}
     assert len(ctx.watch.get("scout", a.id).pending) == 43
+    # Code review leo-relevance r86 #4: a model-made ack leaves an audit row with the source and the count.
+    rows = [
+        r
+        for r in ctx.audit.page(ctx.clock.now().strftime("%Y-%m-%d"), 1000)[0]
+        if r["action"] == "agent.source_inbox_ack"
+    ]
+    assert len(rows) == 1 and rows[0]["target"] == a.id and rows[0]["details"]["acked"] == 2
     for bad in (
         {"source_id": a.id},
         {"source_id": a.id, "fps": "f0"},
@@ -76,6 +84,10 @@ def test_the_runtime_acknowledges_a_finished_passs_items(api: Client, ctx: TestC
         assert api.tool("source_inbox_ack", tok, bad)[0] == 400, bad
     assert api.tool("source_inbox_ack", tok, {"source_id": a.id, "fps": ["f"] * 501})[0] == 400
     assert api.tool("source_inbox_ack", tok, {"source_id": "nope000000", "fps": []})[0] == 404
+    # Code review leo-relevance r91 #5: a paused source keeps its inbox.
+    ctx.modules.update_source("scout", a.id, {"enabled": False})
+    assert api.tool("source_inbox_ack", tok, {"source_id": a.id, "fps": ["f2"]})[0] == 404
+    assert len(ctx.watch.get("scout", a.id).pending) == 43
 
 
 def test_managers_see_watch_status_and_can_ask_for_a_check(api: Client, ctx: TestContext) -> None:
@@ -364,3 +376,158 @@ def test_the_inbox_fingerprint_is_never_rewritten(api: Client, ctx: TestContext)
     )
     _, body = api.tool("source_list", _token(ctx))
     assert {s["id"]: s for s in body["result"]["sources"]}[src.id]["inbox"][0]["fp"] == "00deadbe7a9000000000"
+
+
+def test_one_modules_refused_source_listing_does_not_stop_the_sweep(
+    ctx: TestContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Code review leo-relevance r67 #2: a throttled or timed-out listing is that module's error only."""
+    from botocore.exceptions import ReadTimeoutError
+
+    scout = ctx.modules.get("scout")
+    ctx.modules.update("scout", {"enabled": True}, scout.version)
+    real = ctx.modules.list_sources
+
+    def listing(slug: str, *, consistent: bool = False) -> Any:
+        if slug == "scout":
+            raise ReadTimeoutError(endpoint_url="https://dynamodb.example")
+        return real(slug, consistent=consistent)
+
+    monkeypatch.setattr(ctx.modules, "list_sources", listing)
+    out = workers.watch({}, None, ctx)
+    assert out["scout"] == {"ok": 0, "empty": 0, "error": 1, "new": 0, "listing_error": "ReadTimeoutError"}
+
+
+def test_a_refused_module_list_ends_the_sweep_quietly(ctx: TestContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Code review leo-relevance r69 #5: the module list itself refused is logged, and checked again next time."""
+    from botocore.exceptions import ClientError
+
+    def refused() -> Any:
+        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "Query")
+
+    monkeypatch.setattr(ctx.modules, "list_all", refused)
+    out = workers.watch({}, None, ctx)
+    assert out == {"": {"ok": 0, "empty": 0, "error": 1, "new": 0, "listing_error": "ThrottlingException"}}  # r71 #6
+
+
+def test_a_permanent_listing_refusal_fails_the_sweep(ctx: TestContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Code review leo-relevance r70 #1: access denied is not swallowed, so the invocation fails and alarms."""
+    from botocore.exceptions import ClientError
+
+    def denied() -> Any:
+        raise ClientError({"Error": {"Code": "AccessDeniedException"}}, "Query")
+
+    monkeypatch.setattr(ctx.modules, "list_all", denied)
+    with pytest.raises(ClientError):
+        workers.watch({}, None, ctx)
+
+
+def test_a_network_path_that_cannot_be_reached_fails_the_sweep(
+    ctx: TestContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Code review leo-relevance r71 #2: an endpoint that cannot be reached fails the same way next time."""
+    from botocore.exceptions import EndpointConnectionError
+
+    def unreachable() -> Any:
+        raise EndpointConnectionError(endpoint_url="https://dynamodb.example")
+
+    monkeypatch.setattr(ctx.modules, "list_all", unreachable)
+    with pytest.raises(EndpointConnectionError):
+        workers.watch({}, None, ctx)
+
+
+def test_a_permanent_source_listing_refusal_still_checks_the_other_modules(
+    ctx: TestContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Code review leo-relevance r71 #3: raised after the loop, so later modules are not skipped."""
+    from botocore.exceptions import ClientError
+
+    scout = ctx.modules.get("scout")
+    ctx.modules.update("scout", {"enabled": True}, scout.version)
+    seen: list[str] = []
+    real = ctx.modules.list_sources
+
+    def listing(slug: str, *, consistent: bool = False) -> Any:
+        seen.append(slug)
+        raise ClientError({"Error": {"Code": "AccessDeniedException"}}, "Query")
+
+    monkeypatch.setattr(ctx.modules, "list_sources", listing)
+    with pytest.raises(ClientError):
+        workers.watch({}, None, ctx)
+    assert seen == ["scout"] and real
+
+
+def test_a_permanent_refusal_in_a_modules_check_logs_its_results_then_fails_the_sweep(
+    ctx: TestContext, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Code review leo-relevance r73 #1: the module's other results are logged, the loop goes on, and the
+    refusal itself is raised at the end so the Watch alarm fires."""
+    from botocore.exceptions import ClientError
+
+    from insights_radar.modules.watch import CheckResult, SourceWatcher, SweepRefused
+
+    scout = ctx.modules.get("scout")
+    ctx.modules.update("scout", {"enabled": True}, scout.version)
+    denied = ClientError({"Error": {"Code": "AccessDeniedException"}}, "GetItem")
+    checked: list[str] = []
+
+    def check_all(self: SourceWatcher, slug: str, sources: list[Any]) -> list[CheckResult]:
+        checked.append(slug)
+        results = [CheckResult("s1", "ok", 2, 3), CheckResult("s2", "error", 0, 0, "refused (AccessDeniedException)")]
+        raise SweepRefused(results, denied)
+
+    monkeypatch.setattr(SourceWatcher, "check_all", check_all)
+    caplog.set_level("INFO")
+    with pytest.raises(ClientError) as raised:
+        workers.watch({}, None, ctx)
+    assert raised.value is denied and checked == ["scout"]
+    assert '"module": "scout", "ok": 1, "empty": 0, "error": 1, "new": 2' in caplog.text
+
+
+def test_a_dropped_link_is_marked_in_the_scouts_inbox(api: Client, ctx: TestContext) -> None:
+    """Code review leo-relevance r76 #5: the Scout is told which inbox items lost their link (url_dropped), so it
+    finds those on the listing while an item that never had a link keeps its own handling."""
+    src = ctx.modules.add_source("scout", "Notices", SourceType.WEB_PAGE, "https://gov.example.com/notices")
+    pending = [
+        {"fp": "d", "title": "Dropped", "url": "", "date": "", "url_dropped": True},
+        {"fp": "n", "title": "No link", "url": "", "date": ""},
+    ]
+    ctx.watch.put("scout", src.id, WatchState(seen=["x"], pending=pending, status="ok"))
+    _, body = api.tool("source_list", _token(ctx))
+    inbox = {s["id"]: s for s in body["result"]["sources"]}[src.id]["inbox"]
+    assert inbox[0]["url_dropped"] is True and "url_dropped" not in inbox[1]
+
+
+def test_a_5xx_listing_refusal_is_passing(ctx: TestContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Code review 7d6a3cc1 M1: any 5xx reply is the service failing for now, whatever its code."""
+    from botocore.exceptions import ClientError
+
+    def failing() -> Any:
+        raise ClientError({"Error": {"Code": "InternalFailure"}, "ResponseMetadata": {"HTTPStatusCode": 503}}, "Query")
+
+    monkeypatch.setattr(ctx.modules, "list_all", failing)
+    out = workers.watch({}, None, ctx)
+    assert out == {"": {"ok": 0, "empty": 0, "error": 1, "new": 0, "listing_error": "InternalFailure"}}
+
+
+def test_a_source_row_that_does_not_parse_still_checks_the_other_modules(
+    ctx: TestContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Code review 7d6a3cc1 L2: a listing error that is not a table error is that module's error too; it fails
+    the sweep once every other module is checked."""
+    scout = ctx.modules.get("scout")
+    ctx.modules.update("scout", {"enabled": True}, scout.version)
+    seen: list[str] = []
+
+    def listing(slug: str, *, consistent: bool = False) -> Any:
+        seen.append(slug)
+        raise ValueError("bad stored enabled")
+
+    monkeypatch.setattr(ctx.modules, "list_sources", listing)
+    from dataclasses import replace
+
+    both = [replace(scout, enabled=True), replace(scout, slug="other", enabled=True)]
+    monkeypatch.setattr(ctx.modules, "list_all", lambda: both)
+    with pytest.raises(ValueError):
+        workers.watch({}, None, ctx)
+    assert seen == ["scout", "other"]

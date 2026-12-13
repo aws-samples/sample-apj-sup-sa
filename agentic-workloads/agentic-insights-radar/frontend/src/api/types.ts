@@ -94,6 +94,8 @@ export interface AttributeFieldDef {
   required: boolean;
   filter: boolean;
   sort: boolean;
+  /** Shown on one line under each record in a Slack or email digest (at most two fields per list). */
+  digest?: boolean;
   help: string;
   values?: { value: string; label: string; rank: number }[];
 }

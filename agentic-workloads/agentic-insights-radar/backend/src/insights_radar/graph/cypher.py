@@ -29,7 +29,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError, CredentialRetrievalError, HTTPClientError
 from botocore.exceptions import ConnectionError as BotoConnectionError
 
-from insights_radar.core.errors import ConflictError, GraphTooBigError, ServiceUnavailableError
+from insights_radar.core.errors import ConcurrentWriteError, GraphTooBigError, ServiceUnavailableError
 
 ATTEMPTS = 6
 _RETRYABLE = frozenset(
@@ -104,7 +104,7 @@ class NeptuneCypher:
                         # Throttling is capacity, not a write conflict: a 503, so reads are not told of conflicts
                         # (code review 92b0ff4 #2).
                         raise ServiceUnavailableError("the graph is throttling requests; retry") from err
-                    raise ConflictError("the graph is busy with concurrent writes; retry") from err
+                    raise ConcurrentWriteError("the graph is busy with concurrent writes; retry") from err
                 self._sleep(min(2.0, 0.05 * 2**attempt) * (0.5 + secrets.randbelow(1000) / 1000))
             except CredentialRetrievalError as err:
                 # The role's credentials could not be refreshed: a passing STS fault on Lambda, so the caller

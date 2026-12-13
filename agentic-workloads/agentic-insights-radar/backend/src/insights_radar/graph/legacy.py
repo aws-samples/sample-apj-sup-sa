@@ -126,13 +126,13 @@ class ImportReport:
 def clear_gone(cypher: CypherClient) -> None:
     """Delete every delete mark, a bounded batch at a time (code review 3704886 #6, 1529b0d #7), and only while
     no import is pending: each batch checks again, so an import that starts meanwhile keeps the marks written
-    since (code review a9dac6f #7)."""
-    while True:
-        rows = cypher.run(
-            "OPTIONAL MATCH (m:V:ImportMark) WHERE m.pending = true WITH count(m) AS p WHERE p = 0 "
-            "MATCH (g:V:Gone) WITH g LIMIT 1000 DELETE g RETURN count(*) AS c",
-            {},
-        )
+    after the next check (code review a9dac6f #7). The check is its own query, so the delete does not depend on
+    an ``OPTIONAL MATCH ... WITH ... WHERE`` gate on Neptune, where one such gate (``WHERE g IS NULL``) made the
+    import's MERGE a no-op. A mark written between a check and its batch can be lost if an import becomes
+    pending in that gap (two Seed runs can overlap). That costs nothing: ``pending`` only turns on for a first
+    import or a stale reset, when the graph holds no imported node a 2.0 delete could mark."""
+    while not cypher.run("MATCH (m:V:ImportMark) WHERE m.pending = true RETURN 1 AS ok LIMIT 1", {}):
+        rows = cypher.run("MATCH (g:V:Gone) WITH g LIMIT 1000 DELETE g RETURN count(*) AS c", {})
         if not rows or not rows[0]["c"]:
             return
 
@@ -464,12 +464,19 @@ class LegacyGraphImport:
         )
         # An idea already deleted during the import leaves only its delete mark: its draft goes the same way, as
         # remove() found no link to it (code review 0158793 #1). A mark on an idea still there changes nothing.
-        orphaned = self._cypher.run(
-            "UNWIND $rows AS r MATCH (:V:Gone {`~id`: 'GONE#' + r.s}) OPTIONAL MATCH (a:V:Node {`~id`: r.s}) "
-            "WITH r, a WHERE a IS NULL MATCH (b:V:Node {`~id`: r.t}) WHERE b.merge_into IS NULL "
-            "SET b.deleting = true RETURN collect(r.t) AS ids",
-            {"rows": rows},
-        )
+        # Reads first, then a plain write: Neptune ran a write behind ``OPTIONAL MATCH ... WHERE a IS NULL`` as a
+        # no-op (the 10 Dec node pass), and this query had that shape.
+        # The mark ids are built here, as everywhere else, not in Cypher.
+        marks = self._gone([f"GONE#{r['s']}" for r in rows])
+        gone = {r["s"] for r in rows if f"GONE#{r['s']}" in marks}
+        gone -= self._present(sorted(gone))
+        orphaned: list[dict[str, Any]] = []
+        if drafts := sorted({r["t"] for r in rows if r["s"] in gone}):
+            orphaned = self._cypher.run(
+                "UNWIND $ids AS t MATCH (b:V:Node {`~id`: t}) WHERE b.merge_into IS NULL "
+                "SET b.deleting = true RETURN collect(t) AS ids",
+                {"ids": drafts},
+            )
         ids = [*(flagged[0]["ids"] if flagged else []), *(orphaned[0]["ids"] if orphaned else [])]
         self._queue_deletes([str(i) for i in ids])
 
@@ -519,7 +526,9 @@ def _add_totals(ops_table: Any, mark: dict[str, str], report: ImportReport, befo
     seen = set(ops_table.get_item(Key=total_key, ConsistentRead=True).get("Item", {}).get("skipped", set()))
     fresh = [e for e in dict.fromkeys(report.skipped[before[3] :]) if e not in seen]
     update = "ADD nodes :n, #k :k, edges :e, skipped_count :s, runs :one"
+    sets = ["v = :v"]
     values: dict[str, Any] = {
+        ":v": IMPORT_VERSION,
         ":n": report.nodes - before[0],
         ":k": report.keys - before[1],
         ":e": report.edges - before[2],
@@ -534,11 +543,11 @@ def _add_totals(ops_table: Any, mark: dict[str, str], report: ImportReport, befo
         update += ", skipped :set"
         values[":set"] = set(kept)
     if len(fresh) > len(kept):
-        update += " SET skipped_more = :t"
+        sets.append("skipped_more = :t")
         values[":t"] = True
     return ops_table.update_item(
         Key=total_key,
-        UpdateExpression=update,
+        UpdateExpression=f"{update} SET {', '.join(sets)}",
         ExpressionAttributeNames={"#k": "keys"},
         ExpressionAttributeValues=values,
         ReturnValues="ALL_NEW",
@@ -606,6 +615,28 @@ class _Lease:
             log.exception("1.0 import: could not release the import lease; it expires by itself")
 
 
+# Done and TOTAL marks carry the version of the import that wrote them. The import whose node MERGE sat behind
+# OPTIONAL MATCH ... WITH ... WHERE ran on Neptune without creating anything or raising, and wrote no version.
+# Its finished nodes pass (no version, 0 nodes) and an unfinished one (a TOTAL with no version: the pages before
+# its cursor may have been read by that query) are not trusted. Importing again when the 1.0 table really was
+# empty, or a pass the fixed query had started, costs one more scan.
+IMPORT_VERSION = 2
+
+
+def _stale_marks(ops_table: Any, table_name: str) -> bool:
+    base = f"MIGRATION#import_graph_nodes:{table_name}"
+    done = ops_table.get_item(Key={"pk": base, "sk": "DONE"}, ConsistentRead=True).get("Item")
+    if done:
+        # Every mark the no-op builds wrote has ``runs``. Marks written before 057bf8ce count only their last
+        # run and have none, so "0 nodes" there can be a real import (code review 72c9a8a5 #1). A 0-node mark
+        # from a working build after 057bf8ce is imported again once, at the cost of one scan.
+        return "v" not in done and "runs" in done and int(done.get("nodes", 0)) == 0
+    # An unfinished pass still has its merge gate up and its delete marks, so starting it again is safe
+    # (security review 72c9a8a5 #2).
+    total = ops_table.get_item(Key={"pk": base, "sk": "TOTAL"}, ConsistentRead=True).get("Item")
+    return bool(total) and "v" not in total
+
+
 def run_import(
     ops_table: Any, ledger: Any, legacy: LegacyGraphImport, keep_going: Callable[[], bool], table_name: str
 ) -> dict[str, Any] | None:
@@ -646,12 +677,19 @@ def _import_passes(
     report: ImportReport,
     out: dict[str, Any],
 ) -> dict[str, Any] | None:
-    if not legacy.graph_marked(table_name):
-        for name in ("nodes", "edges"):
+    stale = _stale_marks(ops_table, table_name)
+    if stale:
+        log.warning("1.0 import: marks from an import whose node MERGE Neptune ran as a no-op; importing again")
+        # The merge gate goes up before anything is deleted: a run that dies partway through the reset leaves
+        # it up, and the trigger (the nodes pass's DONE, else its TOTAL) is deleted last, so the next run
+        # resets again (security review 72c9a8a5 #1).
+        legacy.mark_graph(table_name)
+    if stale or not legacy.graph_marked(table_name):
+        for name in ("edges", "nodes"):
             base = f"MIGRATION#import_graph_{name}:{table_name}"
-            for sk in ("DONE", "TOTAL"):
-                ops_table.delete_item(Key={"pk": base, "sk": sk})
             ops_table.delete_item(Key={"pk": f"MIGRATION#{_ledger_name(name, table_name)}", "sk": "STATE"})
+            for sk in ("TOTAL", "DONE"):
+                ops_table.delete_item(Key={"pk": base, "sk": sk})
         legacy.mark_graph(table_name)
     for name, run in (("nodes", legacy.nodes), ("edges", legacy.edges)):
         mark = {"pk": f"MIGRATION#import_graph_{name}:{table_name}", "sk": "DONE"}
@@ -686,6 +724,7 @@ def _import_passes(
             Item={
                 **mark,
                 "kind": "migration",
+                "v": IMPORT_VERSION,
                 "at": iso(legacy.now()),
                 **counted,
                 "skipped": sorted(totals.get("skipped", set()))[:50],

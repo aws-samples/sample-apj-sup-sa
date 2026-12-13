@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 
 import pytest
@@ -69,7 +70,12 @@ def test_output_never_contains_dangerous_markup(raw: str) -> None:
     for name, attrs in tags:
         assert name in HtmlSanitizer.ALLOWED
         assert attrs == "" or (name == "a" and attrs.strip().startswith('href="'))
-    assert "javascript:" not in out
+        # No unsafe URL in a link, judged as a browser reads it (entities decoded, controls in the scheme), not
+        # by a substring (code review leo-relevance r54 #6). The words in plain text are harmless and kept as
+        # text: hypothesis found the input 'JAVASCRIPT:' (r53 test run), which is not markup.
+        href = re.fullmatch(r'\s*href="([^"]*)"\s*', attrs)
+        if attrs:
+            assert href is not None and HtmlSanitizer.is_safe_href(html.unescape(href.group(1)))
 
 
 def test_to_text() -> None:

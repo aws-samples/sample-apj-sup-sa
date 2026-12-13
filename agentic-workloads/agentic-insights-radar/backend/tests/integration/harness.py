@@ -311,6 +311,10 @@ ROLES: dict[str, dict[str, Any] | None] = {
 }
 
 
+# True while Client.tool runs (tests/integration/conftest.py checks the keys it touches).
+TOOL_CALL = {"active": False}
+
+
 class Client:
     def __init__(self, app: Application) -> None:
         self.app = app
@@ -360,14 +364,18 @@ class Client:
     def tool(
         self, tool: str, token: str | None, args: dict[str, Any] | None = None, iam_arn: str | None = CALLER_ARN
     ) -> tuple[int, Any]:
-        status, body, _ = self.call(
-            "POST",
-            f"/agent/tools/{tool}",
-            args or {},
-            role="anon",
-            headers={"x-mr-run-token": token} if token else {},
-            iam_arn=iam_arn,
-        )
+        TOOL_CALL["active"] = True  # the ops-table keys this call touches are checked against the tool gate grant
+        try:
+            status, body, _ = self.call(
+                "POST",
+                f"/agent/tools/{tool}",
+                args or {},
+                role="anon",
+                headers={"x-mr-run-token": token} if token else {},
+                iam_arn=iam_arn,
+            )
+        finally:
+            TOOL_CALL["active"] = False
         return status, body
 
 

@@ -54,7 +54,15 @@ from insights_radar_agents.output_guard import OutputAddressGuard
 from insights_radar_agents.prompts import PromptBuilder
 from insights_radar_agents.remote_tools import MAX_CREATED_ENTITIES, WRITE_TOOLS, RemoteToolFactory, WriteLedger
 from insights_radar_agents.retry import TransientRetry
-from insights_radar_agents.sources import SourceHook, inbox_items, instructions_block, pass_note, scout_passes
+from insights_radar_agents.sources import (
+    BOOKKEEPING_TOOLS,
+    InboxAckHook,
+    SourceHook,
+    inbox_items,
+    instructions_block,
+    pass_note,
+    scout_passes,
+)
 from insights_radar_agents.tool_api import ToolApi, ToolCallError
 from insights_radar_agents.tool_policy import LiveDefinition, RuntimeToolPolicy
 
@@ -142,24 +150,6 @@ def guardrail_blocked(result: Any, text: str) -> bool:
     """The run ended on a guardrail intervention: Strands' stop reason, or the guardrail's canned reply as the
     run's last text."""
     return getattr(result, "stop_reason", None) == "guardrail_intervened" or GUARDRAIL_BLOCKED_TEXT in text.lower()
-
-
-# Calls a run makes to keep its own books, whatever its work: they say nothing about whether it did any.
-BOOKKEEPING_TOOLS = frozenset(
-    {"run_context", "run_definition", "budget_status", "progress_update", "source_update_cursor", "kg_schema"}
-)
-
-
-def ack_inbox(api: Any, batch: list[dict[str, Any]]) -> None:
-    """Clear the inbox items of a finished pass, source by source; a failure leaves them for the next run."""
-    for source in batch:
-        fps = [str(i["fp"]) for i in inbox_items(source)]
-        if not fps:
-            continue
-        try:
-            api.call("source_inbox_ack", {"source_id": str(source.get("id", "")), "fps": fps})
-        except Exception as err:  # bookkeeping: the items are only read again
-            log.warning("source_inbox_ack failed: %s", type(err).__name__)
 
 
 class ToolTally(HookProvider):
@@ -519,6 +509,13 @@ class ModuleRunner:
         addresses = OutputAddressGuard()
         policy: RuntimeToolPolicy | None = None
         sources = SourceHook(lambda: addresses.read_hosts)
+        acked_a_source = False
+
+        def on_ack() -> None:
+            nonlocal acked_a_source
+            acked_a_source = True
+
+        inbox = InboxAckHook(on_ack)
         tally = ToolTally(lambda tool_use_id: tool_use_id in factory.refused)
         unavailable: list[str] = []
         try:
@@ -627,6 +624,7 @@ class ModuleRunner:
                 for number, batch in enumerate(passes, start=1):
                     if guard.stop_reason:  # stopped in an earlier pass: no new conversation
                         break
+                    inbox.batch = None if batch is None else {str(s.get("id", ""))[:40] for s in batch}
                     if number > 1 and not pass_fits(guard, number - 1):
                         # Starting a pass the run cannot finish spends its budget and stops it mid-pass, with
                         # entities created and nothing linked to them (Daily check 2026-11-10). The passes
@@ -641,10 +639,10 @@ class ModuleRunner:
                         model=self._models.build(module.get("model_key"), max_tokens_for(module)),
                         # addresses and sources come last on purpose: AfterToolCallEvent runs its callbacks
                         # in reverse, so they see a tool's result before the fence turns it into fenced text.
-                        hooks=[fence, guard, policy, sources, addresses, tally],
+                        hooks=[fence, guard, policy, sources, inbox, addresses, tally],
                         callback_handler=None,
                         retry_strategy=TransientRetry(),
-                        tool_executor=WritesLastExecutor(WRITE_TOOLS),
+                        tool_executor=WritesLastExecutor(WRITE_TOOLS, last=frozenset({"source_inbox_ack"})),
                     )
                     tally.last_call = ""  # a block names a call of its own pass, not an earlier one's
                     text = message if batch is None else f"{message}\n\n{pass_note(batch, number, len(passes))}"
@@ -662,8 +660,6 @@ class ModuleRunner:
                             else f"{said} The block came before any tool call in this pass, on its input."
                         )
                     texts.append(said if batch is None else f"Pass {number} of {len(passes)}: {said}")
-                    if batch is not None and guard.stop_reason is None and "source_inbox_ack" in granted:
-                        ack_inbox(api, batch)  # a pass cut short leaves its items for the next run
                 if not passes:
                     texts.append("No source has new items since the last check, so there was nothing to read.")
                 if deferred:
@@ -708,6 +704,7 @@ class ModuleRunner:
                 and "http_fetch" in granted  # a Scout that reads with the browser or MCP is not judged here
                 and not sources.cursors
                 and not read_a_source  # a source read is a read, even when nothing in it was new
+                and not acked_a_source  # triage by title is work too (code review r87 #5)
                 and not factory.ledger.nodes_written
             ):
                 return RunOutcome(

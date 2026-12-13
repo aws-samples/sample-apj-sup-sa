@@ -1250,7 +1250,7 @@ def build_router(ctx: Any) -> Router:
         if raw is not None:
             try:
                 value = parse_iso(raw)
-            except (ValueError, OverflowError) as err:  # OverflowError: year 1 with an offset
+            except ValueError as err:  # parse_iso answers a time with no UTC value so too (code review r95 #4)
                 raise ValidationError("last_processed_at must be an RFC 3339 timestamp or null") from err
         before = ctx.modules.progress(req.path_params["slug"]).last_processed_at
         progress = ctx.module_service.reset_progress(req.path_params["slug"], value)
@@ -1280,11 +1280,12 @@ def build_router(ctx: Any) -> Router:
         Policy.require(p, Action.READ)
         manager = Policy.allows(p, Action.MODULE_MANAGE)
         ctx.modules.get(req.path_params["slug"])  # a typo is a 404, not an empty list
-        items = [s.to_public() for s in ctx.modules.list_sources(req.path_params["slug"])]
+        # Consistent: the admin page lists again right after a save (code review leo-relevance r55 #4).
+        items = [s.to_public() for s in ctx.modules.list_sources(req.path_params["slug"], consistent=True)]
         if not manager:  # an address can carry an API key; instructions and cursors are configuration
             items = [{k: s[k] for k in SOURCE_SUMMARY} for s in items]
         else:  # what the source watcher last saw: when, the outcome, and how many new items wait
-            watch = ctx.watch.many(req.path_params["slug"], [s["id"] for s in items])
+            watch = ctx.watch.many(req.path_params["slug"], [s["id"] for s in items], consistent=True)
             items = [{**s, "watch": watch[s["id"]].to_public() if s["id"] in watch else None} for s in items]
         return ok({"items": items})
 

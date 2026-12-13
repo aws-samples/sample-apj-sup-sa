@@ -1255,13 +1255,11 @@ def test_passes_skip_watched_sources_with_nothing_new() -> None:
     assert inbox_items({"inbox": "x"}) == [] and inbox_items({"inbox": [{"fp": 3}, {"fp": "a"}]}) == [{"fp": "a"}]
 
 
-def _watched_run(
-    model: ScriptedModel, sources: list[dict[str, Any]], ack_status: int = 200
-) -> tuple[FakeBackend, RunOutcome]:
+def _watched_run(model: ScriptedModel, sources: list[dict[str, Any]]) -> tuple[FakeBackend, RunOutcome]:
     backend = FakeBackend(tools=["source_list", "source_inbox_ack", "kg_save_output"])
     backend.handlers["source_list"] = lambda body: (200, {"sources": sources})
     backend.handlers["source_inbox_ack"] = lambda body: (
-        ack_status,
+        200,
         {"id": body["source_id"], "acked": len(body["fps"])},
     )
     module = {**MODULE, "template": "scout", "grants": ["kg_read", "kg_write_evidence", "sources"]}
@@ -1269,14 +1267,200 @@ def _watched_run(
     return backend, runner(backend, model).run(payload(module=module))
 
 
-def test_a_finished_pass_acknowledges_its_inbox_items() -> None:
+def test_the_runtime_never_acknowledges_inbox_items_itself() -> None:
+    """Code review leo-relevance r85: only the Scout knows which items it recorded or skipped on purpose, so the
+    runtime clears nothing on its own; a pass that does not acknowledge leaves its items for the next run."""
     sources = [*_watched([2, 0, 1]), *[{"id": f"u{i}"} for i in range(6)]]
     backend, out = _watched_run(ScriptedModel([say("pass one"), say("pass two")]), sources)
+    assert out.status == "succeeded" and backend.calls_to("source_inbox_ack") == []
+
+
+def test_the_scout_acknowledges_the_items_it_handled() -> None:
+    """The model's own source_inbox_ack call reaches the backend with the fps it names, and is bookkeeping, not a
+    work call: a pass that only skipped items by title still succeeds."""
+    model = ScriptedModel([use("source_inbox_ack", {"source_id": "w0", "fps": ["w0-0"]}), say("skipped by title")])
+    backend, out = _watched_run(model, _watched([2]))
     assert out.status == "succeeded"
-    assert backend.calls_to("source_inbox_ack") == [
-        {"source_id": "w0", "fps": ["w0-0", "w0-1"]},
-        {"source_id": "w2", "fps": ["w2-0"]},
+    assert backend.calls_to("source_inbox_ack") == [{"source_id": "w0", "fps": ["w0-0"]}]
+
+
+def test_a_failed_acknowledgement_leaves_the_run_succeeded() -> None:
+    """Code review leo-relevance r86 #6: a backend error on the Scout's own ack is a tool error it sees; the items
+    stay for next time and the run itself succeeds."""
+    backend = FakeBackend(tools=["source_list", "source_inbox_ack", "kg_save_output"])
+    backend.handlers["source_list"] = lambda body: (200, {"sources": _watched([1])})
+    backend.handlers["source_inbox_ack"] = lambda body: (500, {"code": "internal", "message": "boom"})
+    module = {**MODULE, "template": "scout", "grants": ["kg_read", "kg_write_evidence", "sources"]}
+    backend.definition = module
+    model = ScriptedModel([use("source_inbox_ack", {"source_id": "w0", "fps": ["w0-0"]}), say("done")])
+    out = runner(backend, model).run(payload(module=module))
+    assert out.status == "succeeded" and len(backend.calls_to("source_inbox_ack")) == 1
+
+
+def test_an_acknowledgement_runs_after_the_saves_of_its_response() -> None:
+    """Code review leo-relevance r86 #1: in one response the ack runs last, after the writes it may depend on."""
+    from insights_radar_agents.executor import WritesLastExecutor
+
+    uses = [{"name": "source_inbox_ack"}, {"name": "kg_add_evidence"}, {"name": "kg_search"}]
+    batches = WritesLastExecutor(frozenset({"kg_add_evidence"}), last=frozenset({"source_inbox_ack"})).batches(uses)  # type: ignore[arg-type]
+    assert [[u["name"] for u in b] for b in batches] == [["kg_search"], ["kg_add_evidence"], ["source_inbox_ack"]]
+
+
+def test_an_ack_after_a_failed_call_of_its_response_is_refused() -> None:
+    """Code review leo-relevance r87 #2: the model chose the fps before its save ran; when the save fails in the same
+    response, the ack is refused so the item is shown again."""
+    backend = FakeBackend(tools=["source_list", "source_inbox_ack", "kg_add_evidence", "kg_save_output"])
+    backend.handlers["source_list"] = lambda body: (200, {"sources": _watched([1])})
+    backend.handlers["kg_add_evidence"] = lambda body: (400, {"code": "validation", "message": "bad"})
+    backend.handlers["source_inbox_ack"] = lambda body: (200, {"acked": 1})
+    module = {**MODULE, "template": "scout", "grants": ["kg_read", "kg_write_evidence", "sources"]}
+    backend.definition = module
+    both = [
+        use("kg_add_evidence", {"evidence_url": "https://gov.example.com/n/0"}),
+        use("source_inbox_ack", {"source_id": "w0", "fps": ["w0-0"]}),
     ]
+    runner(backend, ScriptedModel([both, say("done")])).run(payload(module=module))
+    assert backend.calls_to("source_inbox_ack") == []
+
+
+def test_an_ack_of_another_passs_source_is_refused() -> None:
+    """Code review leo-relevance r87 #3: pass 1 may not clear the inbox of a source its own pass 2 triages."""
+    from insights_radar_agents.sources import InboxAckHook
+
+    hook = InboxAckHook()
+    hook.batch = {"w0"}
+    event = SimpleNamespace(
+        tool_use={"name": "source_inbox_ack", "input": {"source_id": "w9", "fps": ["x"]}}, cancel_tool=False
+    )
+    hook.before_tool(event)  # type: ignore[arg-type]
+    assert "another pass" in str(event.cancel_tool)
+    ok = SimpleNamespace(
+        tool_use={"name": "source_inbox_ack", "input": {"source_id": "w0", "fps": ["x"]}}, cancel_tool=False
+    )
+    hook.before_tool(ok)  # type: ignore[arg-type]
+    assert ok.cancel_tool is False
+
+
+def test_an_ack_alone_counts_as_triage_with_the_real_scout_grants() -> None:
+    """Code review leo-relevance r87 #5: skipping every item by title and acknowledging them is the work the prompt
+    asks for, so the run is not failed for reading no source."""
+    backend = FakeBackend(
+        tools=["source_list", "source_inbox_ack", "source_update_cursor", "http_fetch", "kg_save_output"]
+    )
+    backend.handlers["source_list"] = lambda body: (200, {"sources": _watched([3])})
+    backend.handlers["source_inbox_ack"] = lambda body: (200, {"acked": 3})
+    module = {**MODULE, "template": "scout", "grants": ["kg_read", "kg_write_evidence", "sources", "web_fetch"]}
+    backend.definition = module
+    model = ScriptedModel(
+        [use("source_inbox_ack", {"source_id": "w0", "fps": ["w0-0", "w0-1", "w0-2"]}), say("all off-beat")]
+    )
+    out = runner(backend, model).run(payload(module=module))
+    assert out.status == "succeeded", out.error
+
+
+def test_an_ack_that_cleared_nothing_is_no_triage() -> None:
+    """Code review leo-relevance r88 #1: an empty or stale ack (acked 0) does not turn a run that read nothing into
+    a success."""
+    backend = FakeBackend(
+        tools=["source_list", "source_inbox_ack", "source_update_cursor", "http_fetch", "kg_save_output"]
+    )
+    backend.handlers["source_list"] = lambda body: (200, {"sources": _watched([1])})
+    backend.handlers["source_inbox_ack"] = lambda body: (200, {"acked": 0})
+    module = {**MODULE, "template": "scout", "grants": ["kg_read", "kg_write_evidence", "sources", "web_fetch"]}
+    backend.definition = module
+    out = runner(backend, ScriptedModel([use("source_inbox_ack", {"source_id": "w0", "fps": []}), say("done")])).run(
+        payload(module=module)
+    )
+    assert out.status == "failed"
+
+
+def test_the_ack_hook_keeps_an_earlier_refusal_and_counts_missing_calls() -> None:
+    """Code review leo-relevance r88 #3, #7: another hook's refusal keeps its reason; a call of the response that
+    never came back blocks the ack; a failed bookkeeping call does not."""
+    from insights_radar_agents.sources import InboxAckHook
+
+    def ack() -> SimpleNamespace:
+        return SimpleNamespace(
+            tool_use={"name": "source_inbox_ack", "input": {"source_id": "w0", "fps": ["x"]}}, cancel_tool=False
+        )
+
+    hook = InboxAckHook()
+    refused = ack()
+    refused.cancel_tool = "grant removed"
+    hook.before_tool(refused)  # type: ignore[arg-type]
+    assert refused.cancel_tool == "grant removed"
+    message = {"content": [{"toolUse": {"name": "kg_add_evidence"}}, {"toolUse": {"name": "source_inbox_ack"}}]}
+    hook.new_response(SimpleNamespace(message=message))  # type: ignore[arg-type]
+    pending = ack()
+    hook.before_tool(pending)  # type: ignore[arg-type]
+    assert "refused" in str(pending.cancel_tool)
+    hook.new_response(SimpleNamespace(message={"content": [{"toolUse": {"name": "budget_status"}}]}))  # type: ignore[arg-type]
+    hook.after_tool(
+        SimpleNamespace(tool_use={"name": "budget_status"}, result={"status": "error"}, cancel_message=None)
+    )  # type: ignore[arg-type]
+    fine = ack()
+    hook.before_tool(fine)  # type: ignore[arg-type]
+    assert fine.cancel_tool is False
+
+
+def test_a_refused_cursor_save_is_not_reported_and_does_not_block_the_ack() -> None:
+    """Code review leo-relevance r90 #4, #5: a cursor the backend refused is not in the run summary, and the ack in
+    the same response still runs (r89 #3)."""
+    backend = FakeBackend(
+        tools=["source_list", "source_inbox_ack", "source_update_cursor", "http_fetch", "kg_save_output"]
+    )
+    backend.handlers["source_list"] = lambda body: (200, {"sources": _watched([1])})
+    backend.handlers["source_update_cursor"] = lambda body: (400, {"code": "validation", "message": "bad"})
+    backend.handlers["source_inbox_ack"] = lambda body: (200, {"acked": 1})
+    module = {**MODULE, "template": "scout", "grants": ["kg_read", "kg_write_evidence", "sources", "web_fetch"]}
+    backend.definition = module
+    both = [
+        use("source_update_cursor", {"source_id": "w0", "cursor": "page=2"}),
+        use("source_inbox_ack", {"source_id": "w0", "fps": ["w0-0"]}),
+    ]
+    out = runner(backend, ScriptedModel([both, say("done")])).run(payload(module=module))
+    assert len(backend.calls_to("source_inbox_ack")) == 1
+    assert "cursors set" not in out.summary
+
+
+def test_the_ack_hook_shares_the_runtimes_bookkeeping() -> None:
+    """Code review leo-relevance r90 #6: one bookkeeping set, so a new bookkeeping tool cannot block acks."""
+    from insights_radar_agents import module_runtime, sources
+
+    assert module_runtime.BOOKKEEPING_TOOLS is sources.BOOKKEEPING_TOOLS
+    assert sources.BOOKKEEPING_TOOLS | {"skill_load"} == sources.BOOKKEEPING
+
+
+def test_the_acked_count_is_read_from_the_result_text() -> None:
+    from insights_radar_agents.sources import _acked
+
+    assert _acked({"content": ["odd", {"text": "no count"}, {"text": '{"id": "s", "acked": 4}'}]}) == 4
+    assert _acked({"content": [{"text": "nothing"}]}) == 0 and _acked(None) == 0
+
+
+def test_source_inbox_ack_is_a_scout_tool() -> None:
+    from insights_radar_agents.tool_specs import SPECS
+
+    spec = SPECS["source_inbox_ack"]
+    assert set(spec.required) == {"source_id", "fps"}
+
+
+def test_an_inbox_with_nothing_watched_gets_a_named_pass() -> None:
+    """Code review leo-relevance r79 #1: with no source watched, a source still listing inbox items makes the pass
+    named, so its items are cleared once triaged instead of shown on every run."""
+    from insights_radar_agents.sources import scout_passes
+
+    failed = {"id": "e1", "watched": False, "inbox": [{"fp": "e1-0", "title": "t"}]}
+    passes = scout_passes({"sources": [failed, {"id": "u1"}]})
+    assert [[s["id"] for s in p or []] for p in passes] == [["e1", "u1"]]
+    assert scout_passes({"sources": [{"id": "u1"}]}) == [None]
+    # Code review r81 #1: a watched source with nothing new next to an unchecked one: a named pass over the latter.
+    quiet = {"id": "w0", "watched": True, "inbox": []}
+    assert [[s["id"] for s in p or []] for p in scout_passes({"sources": [quiet, {"id": "u1"}]})] == [["u1"]]
+    # Code review r81 #5: the pass line counts a failed source's items too.
+    from insights_radar_agents.sources import pass_note
+
+    assert "e1 (1 new item in its inbox)" in pass_note([failed], 1, 1)
 
 
 def test_nothing_new_ends_the_run_without_a_model_call() -> None:
@@ -1291,26 +1475,6 @@ def test_nothing_new_ends_the_run_without_a_model_call() -> None:
 def test_a_run_reports_how_many_model_calls_it_made() -> None:
     _, out = _watched_run(ScriptedModel([say("pass one")]), _watched([1]))
     assert out.status == "succeeded" and out.model_calls == 1 and out.to_payload()["model_calls"] == 1
-
-
-def test_a_failed_acknowledgement_only_leaves_the_items_for_next_time(caplog: Any) -> None:
-    _, out = _watched_run(ScriptedModel([say("done")]), _watched([1]), ack_status=500)
-    assert out.status == "succeeded" and "source_inbox_ack failed" in caplog.text
-
-
-def test_a_pass_stopped_by_the_budget_keeps_its_items() -> None:
-    backend = FakeBackend(tools=["source_list", "source_inbox_ack", "kg_save_output"])
-    backend.budget = {**backend.budget, "remaining": 9000}
-    sources = _watched([1] * 13)
-    backend.handlers["source_list"] = lambda body: (200, {"sources": sources})
-    backend.handlers["source_inbox_ack"] = lambda body: (200, {"acked": 1})
-    module = {**MODULE, "template": "scout", "grants": ["kg_read", "kg_write_evidence", "sources"]}
-    backend.definition = module
-    model = ScriptedModel([say("one", usage=(4000, 20)), say("two", usage=(4000, 20)), say("three")])
-    out = runner(backend, model).run(payload(module=module))
-    assert out.status == "budget_exhausted"
-    acked = {c["source_id"] for c in backend.calls_to("source_inbox_ack")}
-    assert acked <= {f"w{i}" for i in range(6)}  # only the first, finished pass
 
 
 def test_a_pass_that_would_not_fit_is_left_for_the_next_run() -> None:
@@ -1623,3 +1787,63 @@ def test_a_run_that_succeeded_reports_nothing_to_run_cleanup() -> None:
     out = runner(backend, model).run(payload())
     assert out.status == "succeeded" and out.created_entities == ENTITY_IDS[:1]
     assert not any(path.endswith("/run_cleanup") for _, path, _, _ in backend.requests)
+
+
+def test_the_summary_names_the_cursor_the_backend_stored() -> None:
+    """Code review leo-relevance r91 #7: the stored cursor, read from the result; a call without an id is not
+    tracked, so two such calls cannot share a key."""
+    from insights_radar_agents.sources import SourceHook, _stored_cursor
+
+    def text(value: str) -> dict[str, Any]:
+        return {"status": "success", "content": [{"text": value}]}
+
+    assert _stored_cursor(text('{"result": {"id": "s1", "cursor": "page=9"}}')) == "page=9"
+    assert _stored_cursor(text('{"id": "s1", "cursor": "page=8"}')) == "page=8"
+    assert _stored_cursor({"content": ["raw", {"text": "not json"}, {"text": '{"id": "s1"}'}]}) == ""
+    assert _stored_cursor({}) == ""
+    hook = SourceHook(set)
+    for tid in ("t1", None):
+        use = {"name": "source_update_cursor", "input": {"source_id": f"s-{tid}", "cursor": "page=2"}}
+        event = SimpleNamespace(tool_use={**use, "toolUseId": tid} if tid else use, cancel_tool=False)
+        hook.before_tool(event)  # type: ignore[arg-type]
+        stored = text('{"id": "x", "cursor": "page=3"}')
+        hook.after_tool(SimpleNamespace(tool_use=event.tool_use, result=stored, cancel_message=None))  # type: ignore[arg-type]
+    assert hook.cursors == {"s-t1": "page=3"}
+
+
+def test_an_edge_of_calendar_cursor_is_refused_not_raised() -> None:
+    """Code review leo-relevance r93 #1: a time with no UTC value never raises out of the hook. It is not read as a
+    time; as text without spaces it is the source's own page token, stored as given."""
+    from insights_radar_agents.sources import SourceHook
+
+    assert SourceHook(set).checked("0001-01-01T00:00:00+01:00") == ("0001-01-01T00:00:00+01:00", None)
+
+
+def test_an_ack_beside_a_successful_save_waits_for_its_own_response() -> None:
+    """Code review 7d6a3cc1 L3: the model chose the fps before the save of its response came back, so even a save
+    that succeeds keeps the ack for a later response; a bookkeeping call that never came back still blocks it."""
+    from insights_radar_agents.sources import InboxAckHook
+
+    def ack() -> SimpleNamespace:
+        return SimpleNamespace(
+            tool_use={"name": "source_inbox_ack", "input": {"source_id": "w0", "fps": ["x"]}}, cancel_tool=False
+        )
+
+    hook = InboxAckHook()
+    message = {"content": [{"toolUse": {"name": "kg_save_output"}}, {"toolUse": {"name": "source_inbox_ack"}}]}
+    hook.new_response(SimpleNamespace(message=message))  # type: ignore[arg-type]
+    hook.after_tool(
+        SimpleNamespace(tool_use={"name": "kg_save_output"}, result={"status": "success"}, cancel_message=None)
+    )  # type: ignore[arg-type]
+    beside = ack()
+    hook.before_tool(beside)  # type: ignore[arg-type]
+    assert "its own response" in str(beside.cancel_tool)
+    message = {"content": [{"toolUse": {"name": "budget_status"}}, {"toolUse": {"name": "source_inbox_ack"}}]}
+    hook.new_response(SimpleNamespace(message=message))  # type: ignore[arg-type]
+    missing = ack()
+    hook.before_tool(missing)  # type: ignore[arg-type]
+    assert "failed or was refused" in str(missing.cancel_tool)
+    hook.new_response(SimpleNamespace(message={"content": [{"toolUse": {"name": "source_inbox_ack"}}]}))  # type: ignore[arg-type]
+    alone = ack()
+    hook.before_tool(alone)  # type: ignore[arg-type]
+    assert alone.cancel_tool is False

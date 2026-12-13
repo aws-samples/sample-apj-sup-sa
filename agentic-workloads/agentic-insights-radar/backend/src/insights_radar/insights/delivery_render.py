@@ -22,6 +22,7 @@ from urllib.parse import quote
 
 from insights_radar.core.clock import parse_iso
 from insights_radar.core.defang import Defang
+from insights_radar.modules.attributes import AttributeField, FieldType
 
 MAX_BLOCKS = 50
 SECTION_MAX = 3000
@@ -42,6 +43,12 @@ SAFE_PAYLOAD = 40_000  # bytes of the message as sent (ASCII-escaped JSON): a ha
 _MARKS = ">\u2022"  # what untrusted text may not start with: a quote or a bullet (emphasis is mapped away)
 TOO_LONG = "(a part of this digest too long to show here; open the digest in the app)"
 EMAIL_WATCHED_MAX = 25
+# A record's digest fields (DigestContent.facts): one line, a few values each, so it never crowds out the summary.
+FACT_LABEL_MAX = 40
+FACT_ITEMS = 4
+FACT_TEXT_MAX = 120
+FACTS_MAX = 200
+FACTS_ESCAPED_MAX = 300  # the facts line after Slack escaping and unlinking; the summary gets the rest of TEXT_MAX
 DISCLAIMER = "Found and summarised from public sources by AI agents. Check the sources before you act on it."
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 # What a mail client or Slack would turn into a link by itself: a scheme's "://", a UNC path's "\\", a host name
@@ -90,6 +97,60 @@ def _cut(folded: str, max_len: int) -> str:
     return (head[:cut] if cut >= max_len // 2 else head).rstrip(" ,;:") + "\u2026"
 
 
+def _fact_items(f: AttributeField, value: Any) -> list[str]:
+    """One digest field's values as plain text: choices by their labels, de-duplicated, in order. A value the
+    field cannot hold, or a choice the schema does not declare, shows nothing rather than raw data."""
+    labels = {c.value: c.label for c in f.values}
+    items = [value] if f.type is FieldType.ENUM else value
+    if not isinstance(items, list):
+        return []
+    seen: list[str] = []
+    for raw in items:
+        if not isinstance(raw, str):
+            continue
+        shown = plain(labels.get(raw, "") if labels else raw, FACT_LABEL_MAX)
+        if shown and shown not in seen:
+            seen.append(shown)
+    return seen
+
+
+def _listed(items: list[str], keep: int) -> str:
+    """The first ``keep`` items, and ``+N`` for the rest."""
+    rest = len(items) - keep
+    return ", ".join(items[:keep]) + (f" +{rest}" if rest > 0 else "")
+
+
+def _fit(parts: list[tuple[str, str, list[str]]], limit: int) -> str:
+    """The facts line of these parts within ``limit`` if it can be: the lists give way first, one item at a time
+    down to one (+N for the rest), then the text fields share what is left."""
+    keep = [min(len(items), FACT_ITEMS) for _, _, items in parts]
+
+    def line() -> str:
+        return " \u00b7 ".join(
+            f"{label}: {text or _listed(items, k)}" for (label, text, items), k in zip(parts, keep, strict=True)
+        )
+
+    while len(line()) > limit and any(k > 1 for k in keep):
+        i = max(range(len(keep)), key=lambda j: keep[j])
+        keep[i] -= 1
+    texts = [i for i, (_, text, _) in enumerate(parts) if text]
+    if len(line()) > limit and texts:
+        # Still too long: the text fields share what is left, each cut on its own word, so no field loses its
+        # label or ends mid-word behind another (relevance cycle 3, code review #5).
+        # Shortest first: a text that fits its share is kept whole (cutting it again would drop its last word,
+        # cycle 4 #2), and the room it leaves goes to the texts after it (cycle 4 #5).
+        fixed = len(line()) - sum(len(parts[i][1]) for i in texts)
+        room = limit - fixed
+        texts.sort(key=lambda j: len(parts[j][1]))
+        for n, i in enumerate(texts):
+            label, text, items = parts[i]
+            share = max(FACT_LABEL_MAX // 2, room // (len(texts) - n))
+            kept = text if len(text) <= share else _cut(text, share)
+            parts[i] = (label, kept, items)
+            room -= len(kept)
+    return line()
+
+
 def slack_escape(text: str) -> str:
     """Slack's three control characters (https://api.slack.com/reference/surfaces/formatting#escaping): with
     ``<`` escaped no ``<!channel>``, ``<@U...>`` or ``<url|label>`` can be formed from a title."""
@@ -106,6 +167,43 @@ class DigestContent:
     digest: dict[str, Any]
     labels: dict[str, str] = field(default_factory=dict)
     order: tuple[str, ...] = ()
+    # Each module's fields marked for the digest (its slug to the fields, in schema order): a record a module
+    # wrote shows those of its attributes on one line under its summary.
+    fields: dict[str, tuple[AttributeField, ...]] = field(default_factory=dict)
+
+    def facts(self, row: dict[str, Any], limit: int = FACTS_MAX) -> str:
+        """``Label: value, value`` for each of the record's digest fields, joined by a middle dot, as plain text
+        (the caller escapes it) of at most ``limit`` characters. An enum shows its choices' labels and drops values
+        the schema does not declare; a list is capped at FACT_ITEMS; text is cut on a word; a field with nothing to
+        show is left out."""
+        attrs = row.get("attributes")
+        if not isinstance(attrs, dict):
+            return ""
+        # (label, text, items): a text field is shown whole within FACT_TEXT_MAX; when the line is too long the
+        # lists give way first, one item at a time down to one (+N for the rest), so a sentence is not cut short
+        # by the list in front of it (relevance cycle 2, code review #1).
+        parts: list[tuple[str, str, list[str]]] = []
+        for f in self.fields.get(str(row.get("module") or ""), ()):
+            value = attrs.get(f.key)
+            label = plain(f.label, FACT_LABEL_MAX)
+            if f.type is FieldType.TEXT:
+                text = short(value, FACT_TEXT_MAX) if isinstance(value, str) else ""
+                if text:
+                    parts.append((label, text, []))
+            elif items := _fact_items(f, value):
+                parts.append((label, "", items))
+        # Labels and separators alone can be longer than the limit (Slack lowers it for an '&'-heavy record): the
+        # later fields go whole, label and value together, so none is left cut mid-label (relevance r33 #3), and the
+        # rest are fitted again without them, so a text keeps the room a dropped field freed (r34 #4).
+        whole = parts
+        while True:
+            parts = list(whole)
+            out = _fit(parts, limit)
+            if len(out) <= limit or len(whole) == 1:
+                break
+            whole = whole[:-1]
+        # A part already ends in the ellipsis its own cut left; re-cut only a single field still too long (review #5).
+        return out if len(out) <= limit else _cut(out, limit)
 
     def record_url(self, node_id: str) -> str:
         if not self.app_url or "/" not in node_id:
@@ -199,22 +297,31 @@ def _neutral(text: str, *, line_start: bool = False) -> str:
     return f"\u00a0{s}" if line_start and s[:1] and s[0] in _MARKS else s
 
 
-def _bounded(text: str, max_len: int, shape: Any) -> str:
-    """``shape`` of the text cut on a word to the largest n (at least 1) that keeps the result within TEXT_MAX:
+def _bounded(text: str, max_len: int, shape: Any, limit: int = TEXT_MAX, *, folded: bool = False) -> str:
+    """``shape`` of the text cut on a word to the largest n (at least 1) that keeps the result within ``limit``:
     escaping and unlinking can make text longer, so the bound is on the result. Text that cannot fit is dropped,
-    never cut, so no escape is ever split (scan cycle 5). The text is folded once (scan cycle 6)."""
-    folded = plain(text, max_len)
+    never cut, so no escape is ever split (scan cycle 5). The text is folded once (scan cycle 6): text the caller
+    already folded and cut (``folded``) is taken as it is and cut again only where it is too long, so its own
+    ellipsis is kept (relevance cycle 2, code review #2)."""
+    base = text if folded else plain(text, max_len)
+
+    def cut(n: int) -> str:
+        return base if folded and len(base) <= n else _cut(base, n)
+
     n = max_len
     while n >= 1:
-        out = str(shape(_cut(folded, n)))
-        if _u16(out) <= TEXT_MAX:
+        out = str(shape(cut(n)))
+        if _u16(out) <= limit:
             return out
-        n = min(n - 1, n * TEXT_MAX // _u16(out))
+        n = min(n - 1, n * limit // _u16(out))
     return ""
 
 
-def _slack_text(text: str, max_len: int, *, line_start: bool = False) -> str:
-    return _bounded(text, max_len, lambda s: slack_escape(unlinked(_neutral(s, line_start=line_start))))
+def _slack_text(
+    text: str, max_len: int, *, line_start: bool = False, limit: int = TEXT_MAX, folded: bool = False
+) -> str:
+    shape = lambda s: slack_escape(unlinked(_neutral(s, line_start=line_start)))  # noqa: E731
+    return _bounded(text, max_len, shape, limit, folded=folded)
 
 
 def _wire(value: Any) -> int:
@@ -248,9 +355,9 @@ class SlackRenderer:
 
     def render(self, c: DigestContent) -> dict[str, Any]:
         """One message per send (scan cycle 7), never larger than SAFE_PAYLOAD on the wire (scan cycle 8): the full
-        form, or the compact form (no summaries) when the byte budget left records out of the full form and the
-        compact form shows more of them (scan cycles 10, 13 and 14). Blocks and sections alone never strip
-        summaries."""
+        form, or the compact form (no summaries, though each record keeps its digest-fields line) when the byte
+        budget left records out of the full form and the compact form shows more of them (scan cycles 10, 13 and
+        14). Blocks and sections alone never strip summaries."""
         message, shown, cut = self._render(c, compact=False)
         if cut:
             compact, more_shown, _ = self._render(c, compact=True)
@@ -416,9 +523,36 @@ class SlackRenderer:
         return _slack_text(title, TITLE_MAX) or "(untitled)"
 
     def _line(self, c: DigestContent, row: dict[str, Any], compact: bool) -> str:
-        """A bullet with the record's title and, under it, up to about three lines of its summary."""
-        summary = "" if compact else _slack_text(str(row.get("summary") or ""), SLACK_SUMMARY_MAX, line_start=True)
-        return f"\u2022 {self._link(c, row)}" + (f"\n{summary}" if summary else "")
+        """A bullet with the record's title and, under it, up to about three lines of its summary and then its
+        module's digest fields on one line. The facts line stays in the compact form (only the summary goes), and
+        summary and facts share the TEXT_MAX a line may add under its link."""
+        # The module's digest fields stay in the compact form too: they say why the record matters to the reader.
+        # Summary and facts share the one TEXT_MAX a line may add under its link, so the bound on a section's
+        # longest heading + line + tail still holds (relevance cycle 1, code review #4).
+        facts = self._facts(c, row)
+        room = TEXT_MAX - (_u16(facts) + 1 if facts else 0)
+        summary = (
+            ""
+            if compact
+            else _slack_text(str(row.get("summary") or ""), SLACK_SUMMARY_MAX, line_start=True, limit=room)
+        )
+        return f"\u2022 {self._link(c, row)}" + (f"\n{summary}" if summary else "") + (f"\n{facts}" if facts else "")
+
+    @staticmethod
+    def _facts(c: DigestContent, row: dict[str, Any]) -> str:
+        """The facts line escaped for Slack within FACTS_ESCAPED_MAX. Escaping can make it longer (``&`` is five
+        characters escaped), so a line that grows past the limit is built again from a smaller budget, the fields
+        sharing it as before, rather than the joined line being cut, which would drop a later field and its label
+        (relevance cycle 5, code review #4)."""
+        n = FACTS_MAX
+        text = c.facts(row, n)
+        while text and n > FACT_LABEL_MAX:
+            grown = _u16(slack_escape(unlinked(_neutral(text, line_start=True))))
+            if grown <= FACTS_ESCAPED_MAX:
+                break
+            n = max(FACT_LABEL_MAX, min(n - 1, n * FACTS_ESCAPED_MAX // grown))
+            text = c.facts(row, n)
+        return _slack_text(text, n, line_start=True, limit=FACTS_ESCAPED_MAX, folded=True)
 
     def _pack(self, group: _Group, picked: list[int], c: DigestContent) -> list[str] | None:
         """The ``picked`` lines in display order as section texts with a tail for the rest; None when they need
@@ -547,7 +681,9 @@ class EmailRenderer:
     def _html_item(self, c: DigestContent, row: dict[str, Any]) -> str:
         title = plain(row.get("title"), TITLE_MAX) or "(untitled)"
         summary = _email_summary(row)
+        facts = unlinked(c.facts(row))
         tail = f'<br><span style="color:#555">{_h(summary)}</span>' if summary else ""
+        tail += f'<br><span style="color:#555;font-size:90%">{_h(facts)}</span>' if facts else ""
         return f"<li>{self._anchor(c.record_url(str(row.get('id', ''))), title)}{tail}</li>"
 
     @staticmethod
@@ -555,7 +691,13 @@ class EmailRenderer:
         title = plain(row.get("title"), TITLE_MAX) or "(untitled)"
         url = c.record_url(str(row.get("id", "")))
         summary = _email_summary(row)
-        return f"- {unlinked(title)}" + (f" <{url}>" if url else "") + (f"\n  {summary}" if summary else "")
+        facts = unlinked(c.facts(row))
+        return (
+            f"- {unlinked(title)}"
+            + (f" <{url}>" if url else "")
+            + (f"\n  {summary}" if summary else "")
+            + (f"\n  {facts}" if facts else "")
+        )
 
     def _more(self, c: DigestContent) -> str:
         return f"<p>{self._anchor(c.digest_url, '\u2026 and more in the app')}</p>"

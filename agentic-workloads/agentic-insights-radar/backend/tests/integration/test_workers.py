@@ -240,6 +240,13 @@ def test_seed_applies_the_deployment_bundle(ctx: WorkerContext) -> None:
     rows = ctx.audit.page(ctx.clock.now().strftime("%Y-%m-%d"), 100)[0]
     applied = [r for r in rows if r["action"] == "seed.applied"]
     assert applied and applied[0]["details"]["errors"] == 1  # the unknown module, reported not raised
+    # What the seed did to sources is in the audit row too (code review leo-relevance r15 #2).
+    assert {k: applied[0]["details"][k] for k in ("sources_added", "sources_skipped", "sources_retired")} == {
+        "sources_added": 0,
+        "sources_skipped": 0,
+        "sources_retired": 0,
+    }
+    assert applied[0]["details"]["retry"] is False  # a per-item error is final, not tried again
     # Not JSON, or not a valid bundle: the deploy fails with the reason.
     ctx.s3.put_object(Bucket="example-assets-111122223333-us-east-1", Key="seed/bundle.json", Body=b"{nope")
     with pytest.raises(ValidationError, match="not JSON"):
@@ -266,6 +273,306 @@ def test_a_seed_bundle_to_retry_is_named_in_the_seed_output(ctx: WorkerContext) 
     with patch("insights_radar.seed.bundle.Seeder._state", side_effect=throttled):
         out = workers.seed({}, None, ctx)
     assert out["seed_bundle_retry"] is True
+
+
+def test_a_permanent_seed_state_error_fails_the_deploy_after_the_migrations_ran(ctx: WorkerContext) -> None:
+    """The refused seed state fails the Seed only at the end: the migrations still ran, the Lambda error message
+    names the refused call and the failed step, and an audit row records the failure."""
+    import json
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from botocore.exceptions import ClientError
+
+    from insights_radar.core.dynamo import MigrationLedger
+    from insights_radar.core.errors import ServiceUnavailableError
+
+    ctx.s3.put_object(
+        Bucket="example-assets-111122223333-us-east-1", Key="b.json", Body=json.dumps({"version": 1}).encode()
+    )
+    ctx.settings = replace(ctx.settings, seed_bundle_key="b.json")
+    denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "PutItem")
+    denied.add_note("raised while saving the seed state after a failed step: RuntimeError: broke")
+    ran: list[str] = []
+    real_run = MigrationLedger.run
+
+    def run(self: Any, name: str, *a: Any, **k: Any) -> Any:
+        ran.append(name)
+        return real_run(self, name, *a, **k)
+
+    with (
+        patch("insights_radar.seed.bundle.Seeder.apply", side_effect=denied),
+        patch.object(MigrationLedger, "run", run),
+        patch.object(ctx.audit, "record_actor", wraps=ctx.audit.record_actor) as rec,
+        pytest.raises(ServiceUnavailableError) as raised,
+    ):
+        workers.seed({}, None, ctx)
+    assert raised.value.__cause__ is denied
+    assert "AccessDeniedException" in str(raised.value) and "RuntimeError: broke" in str(raised.value)
+    assert "split_tombstone:v1" in ran and "index_created:v1" in ran
+    assert [c.args[2] for c in rec.call_args_list].count("seed.failed") == 1
+
+
+def test_an_invalid_bundle_with_a_failed_built_in_names_both_in_the_error(ctx: WorkerContext) -> None:
+    """The Lambda error message carries the modules not seeded as well."""
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from insights_radar.core.errors import ServiceUnavailableError
+
+    ctx.s3.put_object(Bucket="example-assets-111122223333-us-east-1", Key="b.json", Body=b"{nope")
+    ctx.settings = replace(ctx.settings, seed_bundle_key="b.json")
+    real = ctx.modules.seed_builtins
+
+    def seeded(*a: Any, **k: Any) -> Any:
+        report = real(*a, **k)
+        report.failed["gap"] = "ThrottlingException"
+        return report
+
+    with (
+        patch.object(ctx.modules, "seed_builtins", side_effect=seeded),
+        pytest.raises(ServiceUnavailableError) as raised,
+    ):
+        workers.seed({}, None, ctx)
+    assert "is not JSON" in str(raised.value) and "built-in modules not seeded: gap" in str(raised.value)
+
+
+def test_a_real_refused_save_after_a_failed_step_names_both_and_is_not_retryable(ctx: WorkerContext) -> None:
+    """The note is made by the seeder itself, and the error tells no one to retry."""
+    import json
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from botocore.exceptions import ClientError
+
+    from insights_radar.core.errors import SeedBundleError
+
+    ctx.s3.put_object(
+        Bucket="example-assets-111122223333-us-east-1", Key="b.json", Body=json.dumps({"version": 1}).encode()
+    )
+    ctx.settings = replace(ctx.settings, seed_bundle_key="b.json")
+    real_put = ctx.ops_table.put_item
+
+    def put(**kw: Any) -> Any:
+        if kw["Item"].get("pk") == "SEED" and kw["Item"].get("sk") == "STATE":
+            raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "PutItem")
+        return real_put(**kw)
+
+    with (
+        patch("insights_radar.seed.bundle.Seeder._apply", side_effect=RuntimeError("the module step broke")),
+        patch.object(ctx.ops_table, "put_item", side_effect=put),
+        pytest.raises(SeedBundleError) as raised,
+    ):
+        workers.seed({}, None, ctx)
+    assert "AccessDeniedException" in str(raised.value)
+    assert "after a failed step: RuntimeError: the module step broke" in str(raised.value)
+    assert raised.value.retryable is False
+
+
+def test_a_migration_that_fails_after_the_bundle_did_names_both(ctx: WorkerContext) -> None:
+    """The held bundle error is not hidden by a later one."""
+    import json
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from botocore.exceptions import ClientError
+
+    from insights_radar.core.dynamo import MigrationLedger
+    from insights_radar.core.errors import SeedBundleError
+
+    ctx.s3.put_object(
+        Bucket="example-assets-111122223333-us-east-1", Key="b.json", Body=json.dumps({"version": 1}).encode()
+    )
+    ctx.settings = replace(ctx.settings, seed_bundle_key="b.json")
+    denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "PutItem")
+    later = TimeoutError("neptune timed out")
+    with (
+        patch("insights_radar.seed.bundle.Seeder.apply", side_effect=denied),
+        patch.object(MigrationLedger, "run", side_effect=later),
+        pytest.raises(SeedBundleError) as raised,
+    ):
+        workers.seed({}, None, ctx)
+    assert raised.value.__cause__ is later
+    assert "AccessDeniedException" in str(raised.value) and "TimeoutError: neptune timed out" in str(raised.value)
+
+
+def test_a_migration_failure_without_a_bundle_error_is_raised_as_is(ctx: WorkerContext) -> None:
+    from unittest.mock import patch
+
+    from insights_radar.core.dynamo import MigrationLedger
+
+    with patch.object(MigrationLedger, "run", side_effect=TimeoutError("x")), pytest.raises(TimeoutError):
+        workers.seed({}, None, ctx)
+
+
+def _failing_builtin(ctx: WorkerContext, cause: Exception | None = None) -> Any:
+    real = ctx.modules.seed_builtins
+
+    def seeded(*a: Any, **k: Any) -> Any:
+        report = real(*a, **k)
+        report.failed["gap"] = "ThrottlingException"
+        if cause is not None:
+            report.failed["gap"] = type(cause).__name__
+            report.causes["gap"] = cause
+        return report
+
+    return seeded
+
+
+def test_both_errors_and_the_built_ins_not_seeded_are_named(ctx: WorkerContext) -> None:
+    """The modules not seeded are named."""
+    import json
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from botocore.exceptions import ClientError
+
+    from insights_radar.core.dynamo import MigrationLedger
+    from insights_radar.core.errors import SeedBundleError
+
+    ctx.s3.put_object(
+        Bucket="example-assets-111122223333-us-east-1", Key="b.json", Body=json.dumps({"version": 1}).encode()
+    )
+    ctx.settings = replace(ctx.settings, seed_bundle_key="b.json")
+    denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "PutItem")
+    with (
+        patch.object(ctx.modules, "seed_builtins", side_effect=_failing_builtin(ctx)),
+        patch("insights_radar.seed.bundle.Seeder.apply", side_effect=denied),
+        patch.object(MigrationLedger, "run", side_effect=TimeoutError("neptune timed out")),
+        pytest.raises(SeedBundleError) as raised,
+    ):
+        workers.seed({}, None, ctx)
+    assert "built-in modules not seeded: gap" in str(raised.value)
+    assert raised.value.details["failed"] == ["gap"]
+
+
+def test_a_passing_bundle_error_fails_the_seed_as_retryable(ctx: WorkerContext) -> None:
+    """A throttled S3 read of the bundle is not reported as a lasting fault."""
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from botocore.exceptions import ClientError
+
+    from insights_radar.core.errors import SeedBundleError, ServiceUnavailableError
+
+    ctx.settings = replace(ctx.settings, seed_bundle_key="b.json")
+    slow = ClientError({"Error": {"Code": "SlowDown"}, "ResponseMetadata": {"HTTPStatusCode": 503}}, "GetObject")
+    with patch.object(ctx.s3, "get_object", side_effect=slow), pytest.raises(ServiceUnavailableError) as raised:
+        workers.seed({}, None, ctx)
+    assert not isinstance(raised.value, SeedBundleError) and raised.value.retryable is True
+
+
+def test_a_migration_failure_names_the_built_ins_not_seeded(ctx: WorkerContext) -> None:
+    """Without a bundle error the message names the migration's error and the
+    built-ins not seeded, since the Lambda error shows only the message; the migration's error is the cause."""
+    from unittest.mock import patch
+
+    from insights_radar.core.dynamo import MigrationLedger
+    from insights_radar.core.errors import ServiceUnavailableError
+
+    with (
+        patch.object(ctx.modules, "seed_builtins", side_effect=_failing_builtin(ctx)),
+        patch.object(MigrationLedger, "run", side_effect=TimeoutError("x")),
+        pytest.raises(ServiceUnavailableError) as raised,
+    ):
+        workers.seed({}, None, ctx)
+    assert str(raised.value) == "the Seed failed: TimeoutError: x; built-in modules not seeded: gap"
+    assert isinstance(raised.value.__cause__, TimeoutError)
+
+
+@pytest.mark.parametrize(
+    ("code", "status", "retryable"),
+    [("AccessDeniedException", 400, False), ("ThrottlingException", 400, True), ("InternalServerError", 500, True)],
+)
+def test_a_wrapped_migration_failure_is_as_retryable_as_its_cause(
+    ctx: WorkerContext, code: str, status: int, retryable: bool
+) -> None:
+    """Naming the built-ins not seeded must not turn a refused call into a retry."""
+    from unittest.mock import patch
+
+    from botocore.exceptions import ClientError
+
+    from insights_radar.core.dynamo import MigrationLedger
+    from insights_radar.core.errors import SeedFailedError, ServiceUnavailableError
+
+    err = ClientError({"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "UpdateItem")
+    with (
+        patch.object(ctx.modules, "seed_builtins", side_effect=_failing_builtin(ctx)),
+        patch.object(MigrationLedger, "run", side_effect=err),
+        pytest.raises(ServiceUnavailableError) as raised,
+    ):
+        workers.seed({}, None, ctx)
+    assert raised.value.retryable is retryable
+    assert isinstance(raised.value, SeedFailedError) is not retryable
+    assert code in str(raised.value) and "built-in modules not seeded: gap" in str(raised.value)
+
+
+def test_a_passing_bundle_error_then_a_lasting_one_is_not_retryable(ctx: WorkerContext) -> None:
+    """A retry would meet the refused migration again, so the Seed is not retryable."""
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from botocore.exceptions import ClientError
+
+    from insights_radar.core.dynamo import MigrationLedger
+    from insights_radar.core.errors import SeedBundleError
+
+    ctx.settings = replace(ctx.settings, seed_bundle_key="b.json")
+    slow = ClientError({"Error": {"Code": "SlowDown"}, "ResponseMetadata": {"HTTPStatusCode": 503}}, "GetObject")
+    denied = ClientError({"Error": {"Code": "AccessDeniedException"}}, "PutItem")
+    with (
+        patch.object(ctx.s3, "get_object", side_effect=slow),
+        patch.object(MigrationLedger, "run", side_effect=denied),
+        pytest.raises(SeedBundleError) as raised,
+    ):
+        workers.seed({}, None, ctx)
+    assert "SlowDown" in str(raised.value) and "AccessDeniedException" in str(raised.value)
+    assert raised.value.retryable is False
+
+
+def test_a_refused_save_audits_what_the_bundle_wrote(ctx: WorkerContext) -> None:
+    """With no seed.applied row, the seed.failed row records the writes that landed."""
+    import json
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from botocore.exceptions import ClientError
+
+    from insights_radar.core.errors import SeedBundleError
+
+    ctx.s3.put_object(
+        Bucket="example-assets-111122223333-us-east-1", Key="b.json", Body=json.dumps({"version": 1}).encode()
+    )
+    ctx.settings = replace(ctx.settings, seed_bundle_key="b.json")
+    real_put = ctx.ops_table.put_item
+    rows: list[tuple[str, dict[str, Any]]] = []
+
+    def put(**kw: Any) -> Any:
+        if kw["Item"].get("pk") == "SEED" and kw["Item"].get("sk") == "STATE":
+            raise ClientError(
+                {"Error": {"Code": "AccessDeniedException", "Message": "arn:aws:iam::1:role/x"}}, "PutItem"
+            )
+        return real_put(**kw)
+
+    def step(bundle: Any, state: Any, result: Any) -> None:
+        result.modules["acme"] = "created"
+        result.sources_added = 2
+        raise RuntimeError("the module step broke")
+
+    def record(actor: str, ip: str, action: str, target: str, details: dict[str, Any]) -> None:
+        rows.append((action, details))
+
+    with (
+        patch("insights_radar.seed.bundle.Seeder._apply", side_effect=step),
+        patch.object(ctx.ops_table, "put_item", side_effect=put),
+        patch.object(ctx.audit, "record_actor", side_effect=record),
+        pytest.raises(SeedBundleError),
+    ):
+        workers.seed({}, None, ctx)
+    failed = [d for a, d in rows if a == "seed.failed"]
+    assert len(failed) == 1 and failed[0]["error"] == "AccessDeniedException"
+    assert failed[0]["applied"]["modules"] == {"acme": "created"} and failed[0]["applied"]["sources_added"] == 2
+    assert "arn:" not in json.dumps(failed[0])
 
 
 def test_seed_bundle_audit_failure_is_logged(ctx: WorkerContext, caplog: pytest.LogCaptureFixture) -> None:
@@ -651,3 +958,256 @@ def test_upsert_with_a_stale_key_and_a_live_racer_is_a_conflict(
     monkeypatch.setattr(ctx.graph, "_drop_stale_key", lambda key: False)
     with pytest.raises(ConflictError):
         ctx.graph.upsert_entity(Node(id="", type=NodeType.ORGANIZATION, title="Raced"), "u")
+
+
+def test_a_passing_bundle_read_then_a_corrupt_cursor_is_not_retryable(ctx: WorkerContext) -> None:
+    """A ValidationError from a migration is lasting, though domain errors default retryable."""
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from botocore.exceptions import ClientError
+
+    from insights_radar.core.dynamo import MigrationLedger
+    from insights_radar.core.errors import SeedBundleError, ValidationError
+
+    ctx.settings = replace(ctx.settings, seed_bundle_key="b.json")
+    slow = ClientError({"Error": {"Code": "SlowDown"}, "ResponseMetadata": {"HTTPStatusCode": 503}}, "GetObject")
+    with (
+        patch.object(ctx.s3, "get_object", side_effect=slow),
+        patch.object(MigrationLedger, "run", side_effect=ValidationError("cursor is invalid")),
+        pytest.raises(SeedBundleError) as raised,
+    ):
+        workers.seed({}, None, ctx)
+    assert raised.value.retryable is False and "cursor is invalid" in str(raised.value)
+
+
+@pytest.mark.parametrize("later", [None, TimeoutError("x")])
+def test_a_built_in_refused_for_good_is_not_retryable(ctx: WorkerContext, later: Exception | None) -> None:
+    """A built-in refused with AccessDenied makes the failure lasting, alone or with a
+    migration failure, and the message names it."""
+    import contextlib
+    from unittest.mock import patch
+
+    from botocore.exceptions import ClientError
+
+    from insights_radar.core.dynamo import MigrationLedger
+    from insights_radar.core.errors import SeedFailedError
+
+    denied = ClientError({"Error": {"Code": "AccessDeniedException"}}, "PutItem")
+    with (
+        patch.object(ctx.modules, "seed_builtins", side_effect=_failing_builtin(ctx, denied)),
+        patch.object(MigrationLedger, "run", side_effect=later) if later else contextlib.nullcontext(),
+        pytest.raises(SeedFailedError) as raised,
+    ):
+        workers.seed({}, None, ctx)
+    assert raised.value.retryable is False and "seeded: gap" in str(raised.value)
+
+
+def test_a_built_in_that_was_throttled_is_still_retryable(ctx: WorkerContext) -> None:
+    from unittest.mock import patch
+
+    from botocore.exceptions import ClientError
+
+    from insights_radar.core.errors import SeedFailedError, ServiceUnavailableError
+
+    slow = ClientError({"Error": {"Code": "ThrottlingException"}}, "PutItem")
+    with (
+        patch.object(ctx.modules, "seed_builtins", side_effect=_failing_builtin(ctx, slow)),
+        pytest.raises(ServiceUnavailableError) as raised,
+    ):
+        workers.seed({}, None, ctx)
+    assert not isinstance(raised.value, SeedFailedError) and raised.value.retryable is True
+    assert str(raised.value) == "some built-in modules could not be seeded: gap"
+
+
+def _client_error(code: str, status: int = 400) -> Exception:
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "UpdateItem")
+
+
+@pytest.mark.parametrize(
+    ("make", "passing"),
+    [
+        (lambda: TimeoutError("graph"), True),
+        (lambda: ConnectionError("reset"), True),
+        (lambda: _client_error("ThrottlingException"), True),
+        (lambda: _client_error("InternalServerError", 500), True),
+        (lambda: _client_error("AccessDeniedException"), False),
+        (lambda: RuntimeError("bug"), False),
+    ],
+)
+def test_which_causes_a_rerun_can_get_past(make: Any, passing: bool) -> None:
+    """A graph timeout or a dropped connection passes like a botocore one."""
+    assert workers._passing(make()) is passing
+
+
+def test_which_domain_errors_a_rerun_can_get_past() -> None:
+    """A concurrent admin save passes, a bad cursor lasts."""
+    from insights_radar.core.errors import (
+        ConcurrentWriteError,
+        ConflictError,
+        SeedBundleError,
+        ServiceUnavailableError,
+        ValidationError,
+    )
+
+    assert workers._passing(ConcurrentWriteError("saved first"))
+    # A lasting conflict: a retry meets the same deleted slug.
+    assert not workers._passing(ConflictError("slug 'x' was used by a deleted module; choose another"))
+    assert workers._passing(ServiceUnavailableError("busy"))
+    assert not workers._passing(ValidationError("cursor is invalid"))
+    assert not workers._passing(SeedBundleError("refused"))
+
+
+def test_a_migration_timeout_with_a_throttled_built_in_stays_retryable(ctx: WorkerContext) -> None:
+    from unittest.mock import patch
+
+    from insights_radar.core.dynamo import MigrationLedger
+    from insights_radar.core.errors import SeedFailedError, ServiceUnavailableError
+
+    with (
+        patch.object(
+            ctx.modules, "seed_builtins", side_effect=_failing_builtin(ctx, _client_error("ThrottlingException"))
+        ),
+        patch.object(MigrationLedger, "run", side_effect=TimeoutError("graph")),
+        pytest.raises(ServiceUnavailableError) as raised,
+    ):
+        workers.seed({}, None, ctx)
+    assert not isinstance(raised.value, SeedFailedError) and raised.value.retryable is True
+
+
+@pytest.mark.parametrize(
+    "message", ["module gap is being edited; seed again", "the graph is busy with concurrent writes; retry"]
+)
+def test_a_concurrent_edit_or_write_conflict_passes(message: str) -> None:
+    """Both conflicts the Seed can meet say to retry, and a retry gets past them."""
+    from insights_radar.core.errors import ConcurrentWriteError
+
+    assert workers._passing(ConcurrentWriteError(message))
+
+
+def test_credentials_that_could_not_be_fetched_pass() -> None:
+    """As graph/cypher.py treats the same error."""
+    from botocore.exceptions import CredentialRetrievalError
+
+    assert workers._passing(CredentialRetrievalError(provider="container-role", error_msg="timed out"))
+
+
+def test_the_later_error_is_in_the_details_too(ctx: WorkerContext) -> None:
+    """The error after the bundle one is in the details in full, as well as in the message."""
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from insights_radar.core.dynamo import MigrationLedger
+    from insights_radar.core.errors import ServiceUnavailableError
+
+    ctx.settings = replace(ctx.settings, seed_bundle_key="b.json")
+    slow = _client_error("SlowDown", 503)
+    with (
+        patch.object(ctx.s3, "get_object", side_effect=slow),
+        patch.object(MigrationLedger, "run", side_effect=TimeoutError("graph")),
+        pytest.raises(ServiceUnavailableError) as raised,
+    ):
+        workers.seed({}, None, ctx)
+    assert raised.value.retryable is True
+    assert "SlowDown" in raised.value.details["error"] and raised.value.details["later"] == "TimeoutError: graph"
+
+
+def test_the_built_in_error_texts_are_logged(ctx: WorkerContext, caplog: pytest.LogCaptureFixture) -> None:
+    """The message names the modules; the log keeps why each failed."""
+    from unittest.mock import patch
+
+    from insights_radar.core.errors import ServiceUnavailableError
+
+    with (
+        patch.object(
+            ctx.modules, "seed_builtins", side_effect=_failing_builtin(ctx, _client_error("ThrottlingException"))
+        ),
+        pytest.raises(ServiceUnavailableError),
+    ):
+        workers.seed({}, None, ctx)
+    assert '"event": "seed.builtins_failed"' in caplog.text and '"gap": "ClientError"' in caplog.text
+
+
+def test_a_step_validation_error_is_not_mistaken_for_an_invalid_file(ctx: WorkerContext) -> None:
+    """Only a file that does not parse is raised bare."""
+    import json
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from insights_radar.core.errors import SeedBundleError, ValidationError
+
+    ctx.s3.put_object(
+        Bucket="example-assets-111122223333-us-east-1", Key="b.json", Body=json.dumps({"version": 1}).encode()
+    )
+    ctx.settings = replace(ctx.settings, seed_bundle_key="b.json")
+    with (
+        patch("insights_radar.seed.bundle.Seeder.apply", side_effect=ValidationError("a step refused")),
+        pytest.raises(SeedBundleError) as raised,
+    ):
+        workers.seed({}, None, ctx)
+    assert "a step refused" in str(raised.value) and raised.value.retryable is False
+
+
+def test_an_unparsable_bundle_file_is_raised_as_its_own_error(ctx: WorkerContext) -> None:
+    from dataclasses import replace
+
+    from insights_radar.core.errors import ValidationError
+
+    ctx.s3.put_object(Bucket="example-assets-111122223333-us-east-1", Key="b.json", Body=b"{not json")
+    ctx.settings = replace(ctx.settings, seed_bundle_key="b.json")
+    with pytest.raises(ValidationError) as raised:
+        workers.seed({}, None, ctx)
+    assert isinstance(raised.value, workers.InvalidSeedBundleError) and "is not JSON" in str(raised.value)
+
+
+def test_a_bundle_nested_too_deep_is_an_invalid_file(ctx: WorkerContext) -> None:
+    """Json raises RecursionError, not ValueError, for deep nesting."""
+    from dataclasses import replace
+
+    ctx.s3.put_object(Bucket="example-assets-111122223333-us-east-1", Key="b.json", Body=b"[" * 200_000)
+    ctx.settings = replace(ctx.settings, seed_bundle_key="b.json")
+    with pytest.raises(workers.InvalidSeedBundleError, match="is not JSON"):
+        workers.seed({}, None, ctx)
+
+
+def test_a_skills_failure_still_runs_the_bundle_and_names_the_built_ins(ctx: WorkerContext) -> None:
+    """A skills failure is judged with the bundle error and the built-ins, after the bundle has run."""
+    from unittest.mock import patch
+
+    from insights_radar.core.errors import ServiceUnavailableError
+
+    with (
+        patch.object(ctx.modules, "seed_builtins", side_effect=_failing_builtin(ctx)),
+        patch.object(ctx.skills, "seed_defaults", side_effect=TimeoutError("skills")),
+        patch.object(workers, "_apply_bundle", wraps=workers._apply_bundle) as applied,
+        pytest.raises(ServiceUnavailableError) as raised,
+    ):
+        workers.seed({}, None, ctx)
+    assert applied.called
+    assert "TimeoutError: skills" in str(raised.value) and "built-in modules not seeded: gap" in str(raised.value)
+
+
+def test_an_invalid_bundle_names_its_bad_entries(ctx: WorkerContext) -> None:
+    """The Lambda message says which entries are wrong, alone or with a built-in."""
+    import json
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from insights_radar.core.errors import SeedBundleError
+
+    ctx.s3.put_object(
+        Bucket="example-assets-111122223333-us-east-1", Key="b.json", Body=json.dumps({"version": 99}).encode()
+    )
+    ctx.settings = replace(ctx.settings, seed_bundle_key="b.json")
+    with pytest.raises(workers.InvalidSeedBundleError) as bare:
+        workers.seed({}, None, ctx)
+    assert str(bare.value).startswith("the seed bundle is not valid: ") and bare.value.details["errors"]
+    with (
+        patch.object(ctx.modules, "seed_builtins", side_effect=_failing_builtin(ctx)),
+        pytest.raises(SeedBundleError) as wrapped,
+    ):
+        workers.seed({}, None, ctx)
+    assert wrapped.value.details["errors"] == bare.value.details["errors"]
+    assert str(bare.value) in str(wrapped.value)

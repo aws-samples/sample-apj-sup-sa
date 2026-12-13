@@ -218,7 +218,7 @@ SPECS: dict[str, ToolSpecDef] = {
             "source_update_cursor",
             "Save where you stopped in a source so the next run resumes there. Call as you finish each source.",
             {
-                "source_id": _s("Source id from source_list.", 64),
+                "source_id": _s("Source id from source_list.", 40),
                 "cursor": _s(
                     "Where the next run resumes: the RFC 3339 published time of the newest item you processed, "
                     "that item's address, or the source's own page token (no spaces). Anything else is refused.",
@@ -226,6 +226,18 @@ SPECS: dict[str, ToolSpecDef] = {
                 ),
             },
             ("source_id", "cursor"),
+        ),
+        ToolSpecDef(
+            "source_inbox_ack",
+            "Mark a source's inbox items as handled, by their fp from source_list: the items you recorded and the "
+            "ones you skipped on purpose, an item whose page answered for good (403, 404, not text) included. Leave "
+            "out an item whose save failed or whose fetch failed for now, and a failed listing's link-less items. "
+            "Call it after you have seen your other calls' results; it is shown again next run otherwise.",
+            {
+                "source_id": _s("Source id from source_list.", 40),
+                "fps": {"type": "array", "items": _s("An inbox item's fp.", 40), "maxItems": 100},
+            },
+            ("source_id", "fps"),
         ),
         ToolSpecDef("radar_list", "Radars that accept AI suggestions (assist, copilot or autopilot mode).", {}),
         ToolSpecDef(

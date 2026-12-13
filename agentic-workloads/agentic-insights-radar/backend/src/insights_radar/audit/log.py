@@ -14,6 +14,8 @@ import re
 from typing import Any
 
 from boto3.dynamodb.conditions import Key
+from boto3.dynamodb.types import TypeDeserializer
+from botocore.exceptions import ClientError
 
 from insights_radar.core.clock import Clock, SystemClock, iso
 from insights_radar.core.dynamo import TABLE_KEYS, decode_cursor, encode_cursor
@@ -95,20 +97,36 @@ class AuditLog:
         now = self._clock.now()
         main, continued = _split(details)
         for row_action, row in [(action, main), *((f"{action}.continued", c) for c in continued)]:
-            self._t.put_item(
-                Item={
-                    "pk": f"AUDIT#{now.strftime('%Y-%m-%d')}",
-                    "sk": f"{iso(now)}#{self._ids.uuid7()}",
-                    "kind": "audit",
-                    "actor": actor,
-                    "email": email,
-                    "action": row_action,
-                    "target": target[:300],
-                    "details": _details_json(row),
-                    "at": iso(now),
-                    "ttl": int(now.timestamp()) + AUDIT_TTL_DAYS * 86400,  # the tables' TTL attribute
-                }
-            )
+            item = {
+                "pk": f"AUDIT#{now.strftime('%Y-%m-%d')}",
+                "sk": f"{iso(now)}#{self._ids.uuid7()}",
+                "kind": "audit",
+                "actor": actor,
+                "email": email,
+                "action": row_action,
+                "target": target[:300],
+                "details": _details_json(row),
+                "at": iso(now),
+                "ttl": int(now.timestamp()) + AUDIT_TTL_DAYS * 86400,  # the tables' TTL attribute
+            }
+            try:
+                self._t.put_item(
+                    Item=item,
+                    # Never over an existing row: with the tool gate's PutItem-only grant, the audit log is
+                    # append-only (code review leo-relevance r14 #4).
+                    ConditionExpression="attribute_not_exists(pk)",
+                    # The row that stopped it comes back with the error, so no read (which the grant does not
+                    # allow) is needed to tell this call's own row from another's (code review r54 #4).
+                    ReturnValuesOnConditionCheckFailure="ALL_OLD",
+                )
+            except ClientError as err:
+                if err.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+                # An SDK retry of a put whose reply was lost finds this call's own row: it is written (r53 #1).
+                # Any other row at the key is a different event's, and losing this one is not silent.
+                held = _held_row(err.response.get("Item"))
+                if held is None or any(held.get(k) != item[k] for k in ("actor", "action", "target", "details")):
+                    raise
 
     def page(self, date: str, limit: int = 200, cursor: str | None = None) -> tuple[list[dict[str, Any]], str | None]:
         """One page of a day's rows, newest first, and the cursor for the next (a busy day has more than
@@ -147,3 +165,14 @@ def _parse_details(raw: Any) -> Any:
     except (TypeError, ValueError):
         return {"unparsed": str(raw)[:DETAILS_MAX]}
     return parsed if isinstance(parsed, dict) else {"unparsed": str(raw)[:DETAILS_MAX]}
+
+
+def _held_row(raw: Any) -> dict[str, Any] | None:
+    """The row a failed put condition returned (``ReturnValuesOnConditionCheckFailure``), in plain values."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    d = TypeDeserializer()
+    try:
+        return {k: d.deserialize(v) for k, v in raw.items()}
+    except (TypeError, ValueError):
+        return None

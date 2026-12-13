@@ -26,17 +26,22 @@ MAX_PARALLEL = 4  # insights_radar.core.fetch.SafeFetcher's pool size
 
 
 class WritesLastExecutor(ConcurrentToolExecutor):
-    def __init__(self, writes: frozenset[str], max_parallel: int = MAX_PARALLEL) -> None:
+    def __init__(
+        self, writes: frozenset[str], max_parallel: int = MAX_PARALLEL, last: frozenset[str] = frozenset()
+    ) -> None:
         super().__init__()
         self._writes = writes
+        self._last = last
         self._max_parallel = max_parallel
 
     def batches(self, tool_uses: list[ToolUse]) -> list[list[ToolUse]]:
-        """Reads in groups of at most ``max_parallel``, then each write on its own, in the model's order."""
-        reads = [u for u in tool_uses if str(u.get("name", "")) not in self._writes]
+        """Reads in groups of at most ``max_parallel``, then each write on its own, in the model's order, then each
+        ``last`` call on its own: an inbox acknowledgement after the saves it may depend on (code review r86 #1)."""
+        reads = [u for u in tool_uses if str(u.get("name", "")) not in self._writes | self._last]
         writes = [u for u in tool_uses if str(u.get("name", "")) in self._writes]
+        last = [u for u in tool_uses if str(u.get("name", "")) in self._last]
         step = self._max_parallel
-        return [reads[i : i + step] for i in range(0, len(reads), step)] + [[w] for w in writes]
+        return [reads[i : i + step] for i in range(0, len(reads), step)] + [[w] for w in writes + last]
 
     async def _execute(
         self,

@@ -63,7 +63,15 @@ from insights_radar.insights.delivery_transport import (
     UnsubscribeTokens,
     slack_ready,
 )
-from insights_radar.insights.digest import DigestService, ReaderView, custom_lists, reader_view
+from insights_radar.insights.digest import (
+    DigestService,
+    ReaderView,
+    custom_lists,
+    digest_fields,
+    digest_outputs,
+    reader_view,
+)
+from insights_radar.modules.attributes import AttributeField
 from insights_radar.profile.model import list_key
 
 log = logging.getLogger(__name__)
@@ -256,6 +264,8 @@ class DeliveryRunner:
         lists: Callable[[], tuple[dict[str, str], dict[str, str], tuple[str, ...], frozenset[str]]],
         app_name: Callable[[], str],
         channel_listed: Callable[[str], bool],
+        fields: Callable[[], dict[str, tuple[AttributeField, ...]]] | None = None,
+        outputs: Callable[[], dict[str, tuple[str, str | None]]] | None = None,
     ) -> None:
         self._config = config
         self._deliveries = deliveries
@@ -266,6 +276,8 @@ class DeliveryRunner:
         self._lists = lists
         self._app_name = app_name
         self._channel_listed = channel_listed
+        self._fields = fields or dict
+        self._outputs = outputs or dict
 
     @classmethod
     def of(cls, ctx: Any) -> DeliveryRunner:
@@ -343,6 +355,8 @@ class DeliveryRunner:
             lists=lists,
             app_name=lambda: ctx.profile.get(cached=True).app_name,
             channel_listed=lambda cid: ctx.deliveries.channel(cid) is not None,
+            fields=lambda: digest_fields(modules()),
+            outputs=lambda: digest_outputs(modules()),
         )
 
     # ---- one delivery ---------------------------------------------------------------------------------
@@ -358,6 +372,8 @@ class DeliveryRunner:
         audience = self._audience(d)
         self.check_target(d)
         custom, labels, order, off = self._lists()
+        fields = self._fields()
+        outputs = self._outputs()
         # A list the deployment hides is not read at all: it is not delivered, does not count, and a cut in it
         # does not hold the cursor back (scan cycle 1, M1).
         unseen = audience.unseen | {NodeType(k) for k in off if not k.startswith("insight:")}
@@ -371,9 +387,14 @@ class DeliveryRunner:
             read_point=(d.cursor,),
             watches=audience.watches,
             off_kinds=frozenset(k.removeprefix("insight:") for k in off if k.startswith("insight:")),
+            digest_keys={
+                (slug, *outputs[slug]): tuple(f.key for f in fs) for slug, fs in fields.items() if slug in outputs
+            },
         )
         # The profile's names win over a module's own nav label, as in the app (scan cycle 1, L1).
-        content = DigestContent(self._app_name(), self._config.app_url, digest, {**digest["labels"], **labels}, order)
+        content = DigestContent(
+            self._app_name(), self._config.app_url, digest, {**digest["labels"], **labels}, order, fields
+        )
         return Prepared(d, content, str(digest["until"]))
 
     def dispatch(self, p: Prepared) -> None:

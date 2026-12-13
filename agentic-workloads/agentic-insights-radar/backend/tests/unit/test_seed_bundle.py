@@ -835,6 +835,30 @@ def test_a_partly_applied_bundle_whose_save_fails_is_retried_without_a_read_back
 
 
 @pytest.mark.parametrize(
+    ("code", "status", "transient"),
+    [
+        ("ThrottlingException", 400, True),
+        ("TransactionConflictException", 400, True),
+        ("ExpiredTokenException", 400, True),  # credentials that ran out late in a long run
+        ("RequestTimeout", 408, True),
+        ("RequestTimeoutException", 400, True),
+        ("LimitExceededException", 400, True),
+        ("ServiceUnavailable", 503, True),
+        ("", 500, True),  # a 5xx with no listed code
+        ("AccessDeniedException", 400, False),
+        ("ValidationException", 400, False),
+    ],
+)
+def test_seed_state_errors_are_sorted_into_retry_or_fail(code: str, status: int, transient: bool) -> None:
+    from botocore.exceptions import ClientError
+
+    from insights_radar.seed.bundle import _transient
+
+    err = ClientError({"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "PutItem")
+    assert _transient(err) is transient
+
+
+@pytest.mark.parametrize(
     "response",
     [
         {"Error": {"Code": "AccessDeniedException"}, "ResponseMetadata": {"HTTPStatusCode": 400}},
@@ -940,10 +964,14 @@ def test_a_step_failure_survives_a_throttled_save(
     assert not [r for r in caplog.records if r.levelname == "ERROR"]
 
 
+@pytest.mark.parametrize("signal", [KeyboardInterrupt, SystemExit])
 def test_an_interrupt_stays_an_interrupt_when_the_save_is_refused(
-    parts: tuple[Seeder, ModuleRepository, ProfileRepository], monkeypatch: pytest.MonkeyPatch
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    signal: type[BaseException],
 ) -> None:
-    """Code review 8d71fb11: a refused save after a KeyboardInterrupt turned the interrupt into a ClientError."""
+    """Code review 8d71fb11: a refused save after a KeyboardInterrupt or exit turned it into a ClientError."""
     from botocore.exceptions import ClientError
 
     seeder, _, _ = parts
@@ -958,13 +986,43 @@ def test_an_interrupt_stays_an_interrupt_when_the_save_is_refused(
         return real_put(**kwargs)
 
     def interrupted(bundle: Any, state: Any, result: Any) -> None:
-        raise KeyboardInterrupt
+        raise signal
 
     monkeypatch.setattr(seeder._t, "put_item", put)
     monkeypatch.setattr(seeder, "_apply", interrupted)
-    with pytest.raises(KeyboardInterrupt) as raised:
+    with pytest.raises(signal) as raised:
         seeder.apply(parse_bundle(BUNDLE))
-    assert raised.value.__cause__ is denied
+    assert raised.value.__cause__ is None and raised.value.__context__ is denied
+    # The refused save is only on record in the log, since the interrupt is what gets raised.
+    assert any(r.levelname == "ERROR" and "while stopping" in r.getMessage() for r in caplog.records)
+
+
+def test_a_messageless_step_failure_is_named_without_a_trailing_colon(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Code review ec0de420: the note for a step failure with no message names its type only."""
+    from botocore.exceptions import ClientError
+
+    seeder, _, _ = parts
+    real_put = seeder._t.put_item
+    denied = ClientError(
+        {"Error": {"Code": "AccessDeniedException"}, "ResponseMetadata": {"HTTPStatusCode": 400}}, "PutItem"
+    )
+
+    def put(**kwargs: Any) -> Any:
+        if kwargs["Item"].get("pk") == "SEED":
+            raise denied
+        return real_put(**kwargs)
+
+    def broken(bundle: Any, state: Any, result: Any) -> None:
+        raise RuntimeError()
+
+    monkeypatch.setattr(seeder._t, "put_item", put)
+    monkeypatch.setattr(seeder, "_apply", broken)
+    with pytest.raises(ClientError) as raised:
+        seeder.apply(parse_bundle(BUNDLE))
+    notes = getattr(raised.value, "__notes__", [])
+    assert any(n.endswith("after a failed step: RuntimeError") for n in notes), notes
 
 
 def test_a_transaction_conflict_on_the_seed_state_save_is_retried(
@@ -978,14 +1036,65 @@ def test_a_transaction_conflict_on_the_seed_state_save_is_retried(
     real_put = seeder._t.put_item
 
     def put(**kwargs: Any) -> Any:
+        nonlocal saved
         if kwargs["Item"].get("pk") == "SEED":
+            saved = True
             raise ClientError(
                 {"Error": {"Code": "TransactionConflictException"}, "ResponseMetadata": {"HTTPStatusCode": 400}},
                 "PutItem",
             )
         return real_put(**kwargs)
 
+    real_get = seeder._t.get_item
+    saved = False
+    read_backs: list[dict[str, Any]] = []
+
+    def get(**kwargs: Any) -> Any:
+        if saved and kwargs.get("Key", {}).get("pk") == "SEED":
+            read_backs.append(kwargs)
+        return real_get(**kwargs)
+
     monkeypatch.setattr(seeder._t, "put_item", put)
+    monkeypatch.setattr(seeder._t, "get_item", get)
     result = seeder.apply(parse_bundle(BUNDLE))  # the save conflicts and nothing landed, so the read-back misses
+    assert len(read_backs) == 1, "the bundle was applied in full, so the stored digest is read back once"
     assert result.retry and not result.complete
     assert result.errors[-1] == "saving the seed state: TransactionConflictException"
+
+
+@pytest.mark.parametrize(
+    "code", ["ExpiredToken", "Throttling", "RequestThrottled", "TooManyRequestsException", "SlowDown"]
+)
+def test_s3_names_for_a_passing_cause_are_retried(code: str) -> None:
+    """S3 answers the bundle read with its own codes, some with a 400 status."""
+    from botocore.exceptions import ClientError
+
+    from insights_radar.seed.bundle import _transient
+
+    assert _transient(ClientError({"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": 400}}, "GetObject"))
+
+
+@pytest.mark.parametrize("step", [KeyboardInterrupt, RuntimeError])
+def test_a_bug_in_the_state_save_does_not_hide_the_step_failure(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository],
+    monkeypatch: pytest.MonkeyPatch,
+    step: type[BaseException],
+) -> None:
+    """A TypeError while saving is lasting, and the interrupt or step error is kept."""
+    seeder, _, _ = parts
+
+    def stopped(*_a: Any, **_k: Any) -> None:
+        raise step("stopped")
+
+    def broken(*_a: Any, **_k: Any) -> None:
+        raise TypeError("not serialisable")
+
+    monkeypatch.setattr(seeder, "_apply", stopped)
+    monkeypatch.setattr(seeder, "_save_state", broken)
+    with pytest.raises((step, TypeError)) as raised:
+        seeder.apply(parse_bundle(BUNDLE))
+    if step is KeyboardInterrupt:
+        assert isinstance(raised.value, KeyboardInterrupt)
+    else:
+        assert isinstance(raised.value, TypeError) and isinstance(raised.value.__cause__, RuntimeError)
+        assert hasattr(raised.value, "seed_result")

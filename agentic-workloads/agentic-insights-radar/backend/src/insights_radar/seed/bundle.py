@@ -32,7 +32,7 @@ from insights_radar.modules.model import ModuleDefinition, ModuleTemplate, Sourc
 from insights_radar.modules.repository import ModuleRepository
 from insights_radar.modules.templates import builtin_modules
 from insights_radar.profile.model import parse_profile
-from insights_radar.profile.repository import READ_ERRORS, ProfileRepository
+from insights_radar.profile.repository import NETWORK_ERRORS, READ_ERRORS, ProfileRepository
 
 log = logging.getLogger(__name__)
 
@@ -243,6 +243,11 @@ def parse_bundle(raw: Any) -> Bundle:
     )
 
 
+def error_text(err: BaseException) -> str:
+    """``Type: message``, or the type alone when the message is empty: one format for every seed error text."""
+    return f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
+
+
 def _error_code(err: Exception) -> str:
     """The AWS error code of a refused call, or the exception's type when there is none."""
     code = err.response.get("Error", {}).get("Code") if isinstance(err, ClientError) else None
@@ -256,6 +261,17 @@ _THROTTLED = frozenset(
         "RequestLimitExceeded",
         "TransactionConflictException",
         "InternalServerError",
+        "LimitExceededException",
+        "RequestTimeout",
+        "RequestTimeoutException",
+        # Credentials that ran out late in a long run: the next deploy's are fresh.
+        "ExpiredTokenException",
+        # S3's names for the same causes, for the bundle read.
+        "ExpiredToken",
+        "Throttling",
+        "RequestThrottled",
+        "TooManyRequestsException",
+        "SlowDown",
     }
 )
 
@@ -264,7 +280,7 @@ def _transient(err: Exception) -> bool:
     """A throttle, a 5xx or a network failure: worth trying again next deploy. Anything else (AccessDenied, a
     ValidationException such as a state item past 400 KB) is a fault the operator must see, so it fails the deploy."""
     if not isinstance(err, ClientError):
-        return True  # READ_ERRORS holds only ClientError and network errors
+        return isinstance(err, NETWORK_ERRORS)  # anything else is a fault, not passing
     code = err.response.get("Error", {}).get("Code")
     status = err.response.get("ResponseMetadata", {}).get("HTTPStatusCode") or 0
     return code in _THROTTLED or int(status) >= 500
@@ -318,6 +334,9 @@ class Seeder:
             self._apply(bundle, state, result)
         except BaseException as err:
             failure = err
+            # What already landed (created modules with their grants, added and retired sources) stays visible to the
+            # caller's audit row and log line though the result is not returned.
+            err.seed_result = result  # type: ignore[attr-defined]
             raise
         finally:
             # What was written is recorded even when a later step fails, or the next deploy would read the
@@ -325,25 +344,33 @@ class Seeder:
             # marks a bundle applied in full, so a failed one is tried again.
             try:
                 self._save_state(bundle, state, done=result.complete)
-            except READ_ERRORS as err:
+            except Exception as err:
                 # A throttle, a 5xx or a lost reply does not say whether the put landed, so for a bundle applied
-                # in full the stored digest is read back to settle it; a partly applied one is retried without it.
-                # Any other error (AccessDenied, a state item past 400 KB) fails the deploy so the operator sees it.
-                if not _transient(err):
+                # in full the stored digest is read back to settle it; a partly applied one is retried without
+                # it, and the deploy's later steps still run.
+                # Any other error (AccessDenied, a state item past 400 KB, a bug while building the item) fails the
+                # deploy so the operator sees it, and an interrupt or a step failure is still not lost.
+                if not (isinstance(err, READ_ERRORS) and _transient(err)):
+                    err.seed_result = result  # type: ignore[attr-defined]  # as for a step failure
                     if failure is not None and not isinstance(failure, Exception):
                         # An interrupt or exit stays one: the refused save is logged, the signal goes on.
                         log.error("could not save the seed state while stopping", exc_info=err)
-                        raise failure from err
+                        # Its own cause kept, not replaced by the save error (`from` would): that is its context and
+                        # in the log line above.
+                        raise failure  # noqa: B904
                     if failure is not None:
                         # Name the step that broke too, or the operator fixes the grant and only then meets it.
                         # Lambda reports only the outermost error, so the step failure is logged with its traceback
                         # and named in the note as well as chained.
                         log.error("seed bundle step failed before the seed state save", exc_info=failure)
-                        detail = f"{type(failure).__name__}: {failure}" if str(failure) else type(failure).__name__
-                        err.add_note(f"raised while saving the seed state after a failed step: {detail}")
+                        err.add_note(f"raised while saving the seed state after a failed step: {error_text(failure)}")
                         raise err from failure
                     raise
                 code = _error_code(err)
+                if failure is not None:
+                    # The step's error goes on and the result with it, so the unsaved state is logged here: the
+                    # next deploy then retries the bundle.
+                    log.warning("seed state not saved after a failed step: %s", code)
                 stored: str | None = None
                 if result.complete:
                     try:

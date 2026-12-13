@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 
 from insights_radar.core.clock import iso, parse_iso
 from insights_radar.core.defang import Defang
-from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent, HookProvider, HookRegistry
+from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent, BeforeToolsEvent, HookProvider, HookRegistry
 
 MAX_TOKEN = 200
 MAX_INSTRUCTION = 4000
@@ -63,9 +63,11 @@ def scout_passes(listing: Any) -> list[list[dict[str, Any]] | None]:
     if not work:
         return [] if found else [None]
     if len(work) <= SCOUT_PASS_SIZE:
-        # One unnamed pass only when nothing is watched (as before the watcher): a watched source's pass is named,
-        # so its inbox is acknowledged when the pass finishes.
-        return [None] if not any(s.get("watched") for s in found) else [work]
+        # One unnamed pass only when nothing is watched and no inbox holds items (as before the watcher): any other
+        # pass is named, so the Scout is told which sources hold inbox items to triage and acknowledge (r79 #1).
+        # Watched over every listed source: a watched one with an empty inbox still makes the pass named (r81 #1).
+        named = any(s.get("watched") for s in found) or any(inbox_items(s) for s in work)
+        return [work] if named else [None]
     found = work
     # Last attempt, read or not (falling back to the last read): a source that keeps failing goes to the back
     # like one that was read, instead of taking the first pass every run (code review r15).
@@ -87,7 +89,8 @@ def pass_note(batch: list[dict[str, Any]], number: int, total: int) -> str:
     for s in batch:
         sid = Defang.neutralize(str(s.get("id", "")), 40)
         n = len(inbox_items(s))
-        parts.append(f"{sid} ({n} new item{'s' if n != 1 else ''} in its inbox)" if s.get("watched") else sid)
+        # Any source with items, a failed one's too: the Scout triages and acknowledges them (code review r81 #5).
+        parts.append(f"{sid} ({n} new item{'s' if n != 1 else ''} in its inbox)" if s.get("watched") or n else sid)
     return (
         f"THIS PASS ({number} of {total}) covers these sources: {', '.join(parts)}. The other sources belong to "
         "other passes."
@@ -108,11 +111,116 @@ def instructions_block(listing: Any) -> str:
     return "SOURCE NOTES (from the administrator, one per source):\n" + "\n".join(lines)
 
 
+class InboxAckHook(HookProvider):
+    """Guards the Scout's own inbox acknowledgement (code review leo-relevance r87 #2, #3, #5). The model picks the
+    fps before any call of its response has run, so an ack that shares its response with any other work call, or
+    one where another call failed or was refused, is refused: it acknowledges after it has seen the results. A
+    source outside the current pass is refused too: its pass triages it. A successful ack tells ``on_ack``, as
+    triage is work even when every item was skipped."""
+
+    def __init__(self, on_ack: Callable[[], None] | None = None) -> None:
+        self.batch: set[str] | None = None  # the current pass's source ids; None for an unnamed pass
+        self._failed = False
+        self._expected = 0  # the response's other calls, and how many of them have come back
+        self._done = 0
+        self._work = 0
+        self._on_ack = on_ack
+
+    def register_hooks(self, registry: HookRegistry, **kwargs: Any) -> None:
+        registry.add_callback(BeforeToolsEvent, self.new_response)
+        registry.add_callback(BeforeToolCallEvent, self.before_tool)
+        registry.add_callback(AfterToolCallEvent, self.after_tool)
+
+    def new_response(self, event: BeforeToolsEvent) -> None:
+        self._failed = False
+        self._done = 0
+        content = (getattr(event, "message", None) or {}).get("content") or []
+        uses = [b.get("toolUse") or {} for b in content if isinstance(b, dict) and "toolUse" in b]
+        self._expected = sum(1 for u in uses if str(u.get("name", "")) != "source_inbox_ack")
+        # Work calls (a fetch, a save) sharing the response: the model chose the fps before their results came
+        # back, so the ack waits for its own response, as the prompt says (code review 7d6a3cc1 L3).
+        self._work = sum(1 for u in uses if str(u.get("name", "")) not in BOOKKEEPING)
+
+    def before_tool(self, event: BeforeToolCallEvent) -> None:
+        if str(event.tool_use.get("name", "")) != "source_inbox_ack" or event.cancel_tool:
+            return  # another hook's refusal stands, with its own reason (code review r88 #3)
+        args = event.tool_use.get("input")
+        source_id = str((args if isinstance(args, dict) else {}).get("source_id", ""))[:40]
+        # A call that never came back (one Strands rejected before running it) counts as failed (r88 #7).
+        if self._work:
+            event.cancel_tool = (
+                "source_inbox_ack refused: send it in its own response, after you have seen the results of the "
+                "fetches and saves it depends on"
+            )
+        elif self._failed or self._done < self._expected:
+            event.cancel_tool = (
+                "source_inbox_ack refused: a call in this response failed or was refused; acknowledge in a later "
+                "turn, after you have seen the results, and leave out what was not saved"
+            )
+        elif self.batch is not None and source_id not in self.batch:
+            event.cancel_tool = "source_inbox_ack refused: that source belongs to another pass, which triages it"
+
+    def after_tool(self, event: AfterToolCallEvent) -> None:
+        name = str((getattr(event, "tool_use", None) or {}).get("name", ""))
+        result = event.result if isinstance(event.result, dict) else {}
+        ok = not getattr(event, "cancel_message", None) and result.get("status") == "success"
+        if name == "source_inbox_ack":
+            # Triage only when the ack cleared something: an empty or stale one is no work (r88 #1).
+            if ok and self._on_ack is not None and _acked(result) > 0:
+                self._on_ack()
+            return
+        self._done += 1
+        if not ok and name not in BOOKKEEPING:  # a refused budget_status says nothing about a save (r88 #5)
+            self._failed = True
+
+
+# Calls a run makes to keep its own books, whatever its work: they say nothing about whether it did any. The
+# runner's checks use this set; it lives here so the ack hook's set cannot drift from it (code review r90 #6).
+BOOKKEEPING_TOOLS = frozenset(
+    {
+        "run_context",
+        "run_definition",
+        "budget_status",
+        "progress_update",
+        "source_update_cursor",
+        "source_inbox_ack",
+        "kg_schema",
+    }
+)
+# Calls whose refusal says nothing about a save: the bookkeeping above and skill_load. A refused cursor save does
+# not block the ack (code review r89 #3).
+BOOKKEEPING = BOOKKEEPING_TOOLS | {"skill_load"}
+_ACKED = re.compile(r'"acked"\s*:\s*(\d+)')
+
+
+def _stored_cursor(result: dict[str, Any]) -> str:
+    """The cursor a source_update_cursor result says the backend stored (code review r91 #7), or ''."""
+    for block in result.get("content") or []:
+        try:
+            body = json.loads(str(block.get("text", ""))) if isinstance(block, dict) else None
+        except ValueError:
+            continue
+        body = body.get("result", body) if isinstance(body, dict) else None
+        if isinstance(body, dict) and isinstance(body.get("cursor"), str):
+            return str(body["cursor"])[:200]
+    return ""
+
+
+def _acked(result: Any) -> int:
+    """The count a source_inbox_ack result reports: its JSON text, or 0."""
+    for block in (result.get("content") if isinstance(result, dict) else None) or []:
+        found = _ACKED.search(str(block.get("text", "")) if isinstance(block, dict) else "")
+        if found:
+            return int(found.group(1))
+    return 0
+
+
 class SourceHook(HookProvider):
     def __init__(self, read_hosts: Callable[[], set[str]], now: Callable[[], datetime] | None = None) -> None:
         self._read_hosts = read_hosts
         self._now = now or (lambda: datetime.now(UTC))
         self.cursors: dict[str, str] = {}
+        self._asked: dict[str, tuple[str, str]] = {}
 
     def register_hooks(self, registry: HookRegistry, **kwargs: Any) -> None:
         registry.add_callback(BeforeToolCallEvent, self.before_tool)
@@ -129,14 +237,17 @@ class SourceHook(HookProvider):
             return
         if cursor != args.get("cursor"):
             event.tool_use = {**event.tool_use, "input": {**args, "cursor": cursor}}
-        self.cursors[str(args.get("source_id", ""))[:40]] = cursor
+        # Counted as set only once the backend has saved it (code review r90 #4).
+        # Strands' ToolUse requires a toolUseId; one without could not be matched to its result (r91 #7, r92 #5).
+        if event.tool_use.get("toolUseId"):
+            self._asked[str(event.tool_use["toolUseId"])] = (str(args.get("source_id", ""))[:40], cursor)
 
     def checked(self, cursor: str) -> tuple[str, str | None]:
         """The cursor to save, or why it is refused."""
         text = cursor.strip()
         try:
             at = parse_iso(text)
-        except ValueError:
+        except ValueError:  # parse_iso answers a time with no UTC value so too (code review r93 #1, r94 #1)
             pass
         else:
             return iso(min(at, self._now())), None  # a cursor in the future would skip every later item
@@ -157,8 +268,16 @@ class SourceHook(HookProvider):
 
     def after_tool(self, event: AfterToolCallEvent) -> None:
         """``source_list`` without the administrator instructions, which the run message already carries.
-        Registered after the fence, so it runs before it (``AfterToolCallEvent`` runs in reverse)."""
-        if str(event.tool_use.get("name", "")) != "source_list" or not isinstance(event.result, dict):
+        Registered after the fence, so it runs before it (``AfterToolCallEvent`` runs in reverse). A cursor
+        save the backend accepted is recorded for the run summary (code review r90 #4)."""
+        name = str(event.tool_use.get("name", ""))
+        if name == "source_update_cursor":
+            asked = self._asked.pop(str(event.tool_use.get("toolUseId") or ""), None)
+            result = event.result if isinstance(event.result, dict) else {}
+            if asked and result.get("status") == "success" and not getattr(event, "cancel_message", None):
+                self.cursors[asked[0]] = _stored_cursor(result) or asked[1]
+            return
+        if name != "source_list" or not isinstance(event.result, dict):
             return
         content = []
         for block in event.result.get("content") or []:

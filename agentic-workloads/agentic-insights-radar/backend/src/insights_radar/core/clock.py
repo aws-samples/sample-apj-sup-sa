@@ -39,11 +39,16 @@ def iso(dt: datetime) -> str:
 
 
 def parse_iso(value: str) -> datetime:
-    """Parse an RFC 3339 timestamp into an aware UTC datetime."""
+    """Parse an RFC 3339 timestamp into an aware UTC datetime. A time with no UTC value (the first or last hours of
+    the calendar, "0001-01-01T00:00:00+01:00") is a ValueError like any other bad timestamp, so a caller's
+    validation answers it rather than a 500 (code review leo-relevance r94 #1)."""
     text = value.strip()
-    if text.endswith("Z"):
+    if text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"
     parsed = datetime.fromisoformat(text)
     if parsed.tzinfo is None:
         raise ValueError(f"timestamp has no timezone: {value!r}")
-    return parsed.astimezone(UTC)
+    try:
+        return parsed.astimezone(UTC)
+    except OverflowError as err:
+        raise ValueError(f"timestamp has no UTC time: {value!r}") from err
