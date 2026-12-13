@@ -22,7 +22,7 @@ import json
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 from insights_radar.core.clock import iso, parse_iso
@@ -273,7 +273,7 @@ class SourceHook(HookProvider):
         name = str(event.tool_use.get("name", ""))
         if name == "source_update_cursor":
             asked = self._asked.pop(str(event.tool_use.get("toolUseId") or ""), None)
-            result = event.result if isinstance(event.result, dict) else {}
+            result: dict[str, Any] = cast(dict[str, Any], event.result) if isinstance(event.result, dict) else {}
             if asked and result.get("status") == "success" and not getattr(event, "cancel_message", None):
                 self.cursors[asked[0]] = _stored_cursor(result) or asked[1]
             return
