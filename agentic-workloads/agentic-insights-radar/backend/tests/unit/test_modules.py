@@ -240,13 +240,17 @@ def test_custom_create_update_delete(repo: ModuleRepository, clock: FixedClock) 
 
 
 def test_deleting_a_module_removes_its_whole_watch_partition(repo: ModuleRepository, ops_table: Any) -> None:
-    """A source's checkpoint and inbox go with the module, and so do rows a source deleted earlier left behind."""
-    m = repo.create(custom(), "user:admin")
-    for sk in ("SRC#kept", "SRC#orphan", "INBOX#orphan#1"):
+    """A live source and its checkpoint (which holds its inbox) go with the module, and so does any other row in
+    the WATCH partition, such as the checkpoint of a source deleted earlier (pagination is not exercised: three
+    rows fit one page)."""
+    m = repo.create(custom(grants=custom().grants | {ToolGrant.SOURCES}), "user:admin")
+    live = repo.add_source(m.slug, "Desk forum", SourceType.WEB_PAGE, "https://forum.example.com/desks")
+    for sk in (f"SRC#{live.id}", "SRC#deleted-earlier", "OTHER#row"):
         ops_table.put_item(Item={"pk": f"WATCH#{m.slug}", "sk": sk, "status": "ok"})
     ops_table.put_item(Item={"pk": "WATCH#other", "sk": "SRC#x", "status": "ok"})
     repo.delete(m.slug)
     assert ops_table.query(KeyConditionExpression=Key("pk").eq(f"WATCH#{m.slug}"))["Items"] == []
+    assert ops_table.query(KeyConditionExpression=Key("pk").eq(f"MODULE#{m.slug}"))["Items"] == []
     assert "Item" in ops_table.get_item(Key={"pk": "WATCH#other", "sk": "SRC#x"})
 
 

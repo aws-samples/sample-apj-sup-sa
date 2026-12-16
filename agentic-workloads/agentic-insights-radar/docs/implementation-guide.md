@@ -550,9 +550,12 @@ takes a few minutes with 16 parallel fetches, each limited to 20 seconds.
 A table call the watcher cannot finish fails the sweep once the rest are checked, so its alarm fires,
 with two exceptions. A checkpoint the table rejects for its content (too large) becomes that source's
 error, and the sweep goes on. A passing failure, such as a throttle, a transaction conflict, a 5xx reply,
-a timeout, a dropped connection, a reply cut short or a bad checksum, does not fail the sweep either: where
-it stops a check, a module or the whole sweep, that shows in the sweep's `watch` log lines, and the next
-sweep tries again; where it only stops a double-check or a cleanup step, the check keeps its result.
+a timeout, a dropped connection, a reply cut short or a bad checksum, does not fail the sweep either. Where
+it stops a check (the re-reads of the source and of the checkpoint just before a write included), a
+module or the whole sweep, that shows in the sweep's `watch` log lines,
+which list up to 50 sources that are not ok per module beside full counts, and the next sweep tries again.
+Where it only stops a re-read of the source just after a write or a cleanup step, such as taking out the
+checkpoint of a source that went or marking a rejected one, the check keeps its result.
 Unlike the Seed, the watcher treats an endpoint it cannot reach as lasting: the SDK has already retried
 it, and under VPC networking it usually means a missing endpoint or route.
 
