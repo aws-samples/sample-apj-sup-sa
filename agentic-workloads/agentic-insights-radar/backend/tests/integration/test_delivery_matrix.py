@@ -3013,7 +3013,10 @@ def test_l5_two_racing_creates_keep_one(w: World) -> None:
         w.later(seconds=1)
     service, subject, viewer = w.ctx.deliveries, w.subject("viewer"), w.people["viewer"]
     real = service.for_user
-    counted, recounted = threading.Barrier(2, timeout=20), threading.Barrier(2, timeout=20)
+    # The timeout only stops a hang. Under the full suite with coverage one thread can trail the other by about
+    # 20 seconds; a 20-second barrier then broke after the late thread had already passed it, so one create
+    # recorded BrokenBarrierError instead of its outcome.
+    counted, recounted = threading.Barrier(2, timeout=120), threading.Barrier(2, timeout=120)
 
     def in_step(subj: str, *, consistent: bool = False) -> list[Any]:
         (recounted if consistent else counted).wait()
@@ -3042,7 +3045,7 @@ def test_l5_two_racing_creates_keep_one(w: World) -> None:
         for t in threads:
             t.start()
         for t in threads:
-            t.join(30)
+            t.join(300)
     assert sorted(outcomes) == ["created", "refused"]
     assert len(service.for_user(subject)) == 5
 
