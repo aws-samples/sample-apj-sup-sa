@@ -19,6 +19,7 @@ import itertools
 import json
 import re
 import threading
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -3013,9 +3014,9 @@ def test_l5_two_racing_creates_keep_one(w: World) -> None:
         w.later(seconds=1)
     service, subject, viewer = w.ctx.deliveries, w.subject("viewer"), w.people["viewer"]
     real = service.for_user
-    # The timeout only stops a hang. Under the full suite with coverage one thread can trail the other by about
-    # 20 seconds; a 20-second barrier then broke after the late thread had already passed it, so one create
-    # recorded BrokenBarrierError instead of its outcome.
+    # The timeout only stops a hang. Under the full suite with coverage one thread can reach a barrier about
+    # 20 seconds after the other; a 20-second barrier then timed out in the waiting thread and broke, and the
+    # creates recorded BrokenBarrierError instead of their outcomes.
     counted, recounted = threading.Barrier(2, timeout=120), threading.Barrier(2, timeout=120)
 
     def in_step(subj: str, *, consistent: bool = False) -> list[Any]:
@@ -3041,11 +3042,13 @@ def test_l5_two_racing_creates_keep_one(w: World) -> None:
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(service, "for_user", in_step)
-        threads = [threading.Thread(target=one) for _ in range(2)]
+        threads = [threading.Thread(target=one, daemon=True) for _ in range(2)]
         for t in threads:
             t.start()
+        deadline = time.monotonic() + 300  # one shared wait, so a hang costs 300 s rather than 300 s per thread
         for t in threads:
-            t.join(300)
+            t.join(max(0.0, deadline - time.monotonic()))
+        assert not any(t.is_alive() for t in threads), "a racing create hung past the 300-second deadline"
     assert sorted(outcomes) == ["created", "refused"]
     assert len(service.for_user(subject)) == 5
 
