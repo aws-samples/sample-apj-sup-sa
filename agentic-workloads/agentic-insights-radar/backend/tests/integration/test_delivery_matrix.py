@@ -3048,6 +3048,8 @@ def test_l5_two_racing_creates_keep_one(w: World) -> None:
         deadline = time.monotonic() + 300  # one shared wait, so a hang costs 300 s rather than 300 s per thread
         for t in threads:
             t.join(max(0.0, deadline - time.monotonic()))
+        counted.abort()  # frees a thread still stuck in a barrier, so it does not run on into later tests
+        recounted.abort()
         assert not any(t.is_alive() for t in threads), "a racing create hung past the 300-second deadline"
     assert sorted(outcomes) == ["created", "refused"]
     assert len(service.for_user(subject)) == 5
