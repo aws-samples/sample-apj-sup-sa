@@ -407,9 +407,12 @@ def test_audit_log_records_admin_actions(api: dict[str, Api], ai_on: None) -> No
     assert any(e["action"] == "andon.set" and str(e.get("at", "")) >= before for e in log["items"])
 
 
-def test_the_sweep_reports_the_kill_switch_to_its_alarm(deployment: Deployment, ai_on: None) -> None:
+def test_the_sweep_reports_the_kill_switch_to_its_alarm(
+    deployment: Deployment, api: dict[str, Api], ai_on: None
+) -> None:
     """The GenAiDisabled alarm is deployed, notifies when raised and when cleared, and the sweep (every
     5 minutes) has published the switch's state recently, 0 while AI is on."""
+    _ai_on_now(api["admin"])  # an admin may have switched AI off since the session started (code review 8e9ded41 L2)
     name = deployment.stack_resource("AWS::CloudWatch::Alarm", "MonitoringGenAiDisabled")
     cw = boto3.client("cloudwatch", region_name=deployment.region)
     found = cw.describe_alarms(AlarmNames=[name], AlarmTypes=["MetricAlarm"])["MetricAlarms"]

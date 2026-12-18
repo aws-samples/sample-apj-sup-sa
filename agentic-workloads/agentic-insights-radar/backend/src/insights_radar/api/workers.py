@@ -165,8 +165,8 @@ def _report_andon(c: Any) -> bool:
         log.exception(json.dumps({"event": "sweep.andon_unreadable"}))
         disabled = True
     if c.settings.metrics_namespace:
-        # A metric that cannot be published is logged, and the sweep still reports the state it read: the
-        # rest of the sweep acts on that state (code review f9f0706a L1).
+        # A metric that cannot be published is logged, and the sweep still reports the state it read in its
+        # result; the autopilot step reads the switch itself (code review f9f0706a L1, 6be327b4 NIT).
         try:
             _emit_metric(c.settings.metrics_namespace, c.clock.now(), "GenAiDisabled", 1 if disabled else 0, "Count")
         except Exception:

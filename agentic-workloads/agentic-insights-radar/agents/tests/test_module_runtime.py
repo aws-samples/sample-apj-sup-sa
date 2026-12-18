@@ -242,6 +242,9 @@ def test_kill_switch_mid_run_stops_and_cancels() -> None:
     ("budget", "status"),
     [
         ({"genai_enabled": False, "state": "open", "remaining": 9}, "cancelled"),
+        # Only a boolean true is on: a missing field or a string "false" stops the run (code review 8e9ded41 L4).
+        ({"state": "open", "remaining": 9}, "cancelled"),
+        ({"genai_enabled": "false", "state": "open", "remaining": 9}, "cancelled"),
         ({"genai_enabled": True, "state": "closed", "remaining": 0}, "budget_exhausted"),
     ],
 )
@@ -594,6 +597,22 @@ def test_p2002_the_live_state_check_stops_a_run_an_admin_paused_with_no_gated_to
         # Paused right after the run started. No backend-gated tool call would reveal it: this run
         # only uses runtime-side tools, and the model is about to write a long answer.
         return 200, {"genai_enabled": seen[0] == 1, "state": "open", "remaining": 10**9}
+
+    backend = FakeBackend(tools=["kg_search"], handlers={"budget_status": budget})
+    model = ScriptedModel([use("kg_search", {"query": "x"}), say("never")])
+    out = runner(backend, model).run(payload())
+    assert out.status == "cancelled" and model.calls == [] and seen[0] == 2
+
+
+@pytest.mark.parametrize("live", [{}, {"genai_enabled": "false"}, {"genai_enabled": 1}])
+def test_the_live_state_check_counts_only_a_boolean_true_as_on(live: dict[str, Any]) -> None:
+    """A live state without the field, or with a non-boolean, stops the run (code review 8e9ded41 L4)."""
+    seen = [0]
+
+    def budget(body: dict[str, Any]) -> tuple[int, Any]:
+        seen[0] += 1
+        start = {"genai_enabled": True}
+        return 200, {**(start if seen[0] == 1 else live), "state": "open", "remaining": 10**9}
 
     backend = FakeBackend(tools=["kg_search"], handlers={"budget_status": budget})
     model = ScriptedModel([use("kg_search", {"query": "x"}), say("never")])

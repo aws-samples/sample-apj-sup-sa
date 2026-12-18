@@ -527,7 +527,8 @@ class ModuleRunner:
             if not isinstance(module, dict) or not module:  # fail closed: never trust the unsigned payload
                 return RunOutcome("failed", error="the backend sent no module definition", model_calls=0)
             budget = api.call("budget_status", {})
-            if not budget.get("genai_enabled", True):
+            # Only a boolean true is on: a missing field or a string "false" stops the run (code review 8e9ded41 L4).
+            if budget.get("genai_enabled") is not True:
                 return RunOutcome("cancelled", "GenAI is paused by an administrator.", model_calls=0)
             if budget.get("state") == "closed":
                 return RunOutcome("budget_exhausted", "Daily token budget is used up.", model_calls=0)
@@ -817,7 +818,7 @@ def live_stop_code(api: ToolApi) -> str | None:
         return None
     if not isinstance(state, dict):
         return None
-    if not state.get("genai_enabled", True):
+    if state.get("genai_enabled") is not True:  # only a boolean true is on (code review 8e9ded41 L4)
         return "genai_disabled"
     if state.get("run_ended") is True:
         # Finalized already (its task timed out, or an operator ended it): its hold was released, so

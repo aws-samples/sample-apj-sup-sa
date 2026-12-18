@@ -146,6 +146,8 @@ def test_every_sweep_reports_the_kill_switch_while_it_is_off(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    emit = workers._emit_metric
+
     def published() -> list[Any]:
         lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x.startswith('{"_aws"')]
         return [
@@ -188,8 +190,8 @@ def test_every_sweep_reports_the_kill_switch_while_it_is_off(
         workers.sweep({}, None, ctx)
     assert published() == [("AgenticInsightsRadar/air", 1)]
 
-    # A metric that cannot be published is logged, and the sweep reports the state it read, which the
-    # rest of the sweep acts on (port Leo 6f762c27; code review f9f0706a L1, L2).
+    # A metric that cannot be published is logged, and the sweep reports the state it read in its
+    # result (port Leo 6f762c27; code review f9f0706a L1, L2; 6be327b4 NIT).
     def emit_fails(*args: Any) -> None:
         raise OSError("stdout closed")
 
@@ -203,12 +205,18 @@ def test_every_sweep_reports_the_kill_switch_while_it_is_off(
     ctx.modules.set_andon(False, "incident", "user:a")
     assert workers.sweep({}, None, ctx)["genai_disabled"] is True
 
-    # A step that fails outright still reports a bool: off (code review d6305c02 N2).
+    # A step that fails outright still reports a bool: off (code review d6305c02 N2). The real emitter is
+    # back, so a GenAiDisabled metric from any other step would show (port Leo e7cc6fd8; code review
+    # 8e9ded41 L1).
     def andon_step_fails(c: Any) -> bool:
         raise RuntimeError("a step that fails")
 
+    ctx.modules.set_andon(True, None, "user:a")
+    monkeypatch.setattr(workers, "_emit_metric", emit)
+    capsys.readouterr()
     monkeypatch.setattr(workers, "_report_andon", andon_step_fails)
     assert workers.sweep({}, None, ctx)["genai_disabled"] is True
+    assert published() == []
 
 
 def test_tool_branches_without_optional_inputs(ctx: TestContext) -> None:

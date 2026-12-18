@@ -1740,7 +1740,10 @@ class ModuleRepository:
     ANDON_CACHE_SECONDS = 5
 
     def andon(self, cached: bool = False) -> AndonState:
-        """Fail closed: an unreadable state reports GenAI as disabled; an absent row means enabled."""
+        """A state DynamoDB refuses to read (a ClientError) reports GenAI as disabled; any other failure
+        raises: the sweep reports it as off, a route answers with an error (except the switch itself, which
+        still writes), and a run's mid-run check keeps the budget cap and tries again. An absent row means
+        enabled (code review 8e9ded41 N1, cf850391 L1; port Leo 599d5734 N-1)."""
         now = self._clock.now().timestamp()
         if cached and self._andon_cache is not None and now - self._andon_cache[0] <= self.ANDON_CACHE_SECONDS:
             return self._andon_cache[1]

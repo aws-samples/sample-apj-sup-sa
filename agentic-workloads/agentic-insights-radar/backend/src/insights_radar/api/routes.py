@@ -1522,8 +1522,14 @@ def build_router(ctx: Any) -> Router:
         Policy.require(p, Action.ANDON_MANAGE)
         b = Body(req.json())
         b.only("genai_enabled", "reason")
-        before = ctx.modules.andon().genai_enabled
         reason = b.opt_text("reason", 500)
+        # An admin can always throw the switch: a state that cannot be read is audited as unknown, not a
+        # 500 that leaves AI on during an incident (code review 599d5734 N-2).
+        try:
+            before: bool | None = ctx.modules.andon().genai_enabled
+        except Exception:
+            log.exception(json.dumps({"event": "andon.before_unreadable"}))
+            before = None
         state = ctx.modules.set_andon(b.flag("genai_enabled"), reason, p.actor)
         audit(
             p,

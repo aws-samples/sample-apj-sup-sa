@@ -446,8 +446,9 @@ def test_the_platform_alarms_cover_index_lag_api_errors_runtimes_and_sessions(
     )  # errors, throttles, user errors, auth failures, sessions per runtime
     assert (
         len(alarms) == 56
-    )  # 10 functions x 2, 8 workflow, queue, rate ceiling and kill switch, 2 API, 4 function URL, 10 runtime,
-    # 1 account sessions, 1 web-search gateway, 2 edge, 8 CloudTrail detections
+    )  # 10 functions x 2; 8 workflow (runs failed and timed out, rate ceiling, indexer DLQ, backlog and failures,
+    # failed events, kill switch); 2 API; 4 function URL; 10 runtime; 1 account sessions; 1 web-search gateway;
+    # 2 edge; 8 CloudTrail detections
     assert len(default.resources("AWS::CloudWatch::Dashboard")) == 1
     for a in alarms.values():
         assert a["AlarmActions"], a["AlarmDescription"]
