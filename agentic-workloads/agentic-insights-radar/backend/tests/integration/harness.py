@@ -35,6 +35,7 @@ from insights_radar.insights.delivery_transport import (
 )
 from insights_radar.insights.digest import DigestService
 from insights_radar.insights.service import InsightService
+from insights_radar.insights.topics import TopicMatcher, TopicStore
 from insights_radar.modules.repository import ModuleRepository, ModuleRun
 from insights_radar.modules.service import ModuleService
 from insights_radar.modules.skills import SkillRepository
@@ -267,6 +268,8 @@ class TestContext:
         self.insights = InsightService(self.graph, self.search, ops_table, clock)
         self.radars = RadarService(ops_table, MemoryBlobStore(), clock)
         self.digests = DigestService(ops_table, self.graph, clock)
+        self.topics = TopicStore(ops_table, clock)
+        self.topic_matcher = TopicMatcher(self.graph, self.index, HashEmbedder())
         self.audit = AuditLog(ops_table, clock)
         # After the graph, the insights and the audit log, which finalize's orphan cleanup uses.
         self.module_service = ModuleService(

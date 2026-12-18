@@ -56,7 +56,9 @@ def test_missing_subject_is_unauthorized(claims: dict[str, object]) -> None:
 def test_module_principal() -> None:
     p = Principal.for_module("scout", "r1", frozenset({"kg_read"}))
     assert p.actor == "module:scout" and not p.is_admin and not p.at_least(Role.VIEWER)
-    assert not Policy.allows(p, Action.READ)
+    # Every action, so a later rule letting runs READ over the API cannot quietly open writes gated by it
+    # (Leo code review 5d03c7c6 L1). A list, so a failure names the actions that leaked (code review portleo12 NIT-2).
+    assert [a for a in Action if Policy.allows(p, a)] == []
 
 
 ALL = list(Action)

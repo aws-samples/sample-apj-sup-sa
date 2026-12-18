@@ -200,7 +200,7 @@ describe('F2-109, F2-110, F2-111, F2-112: the product page', () => {
     await vi.advanceTimersByTimeAsync(10 * PRODUCT_POLL_MS);
     expect(calls.length).toBe(exhausted); // it gave up instead of asking for ever
     vi.useRealTimers();
-  });
+  }, 60_000); // fake-timer polling over many renders: seconds alone, past 20 s on a loaded box under coverage
 
   it('names the modules that would lose the product, and the file going up', async () => {
     const { api } = fakeApi({

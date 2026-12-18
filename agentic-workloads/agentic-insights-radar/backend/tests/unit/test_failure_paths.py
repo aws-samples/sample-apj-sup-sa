@@ -241,7 +241,7 @@ def test_delete_custom_module_removes_its_sources(ops_table: Any, clock: FixedCl
 
 
 def test_source_cap(ops_table: Any, clock: FixedClock, monkeypatch: pytest.MonkeyPatch) -> None:
-    from insights_radar.core.errors import ValidationError
+    from insights_radar.core.errors import ConflictError
     from insights_radar.modules import repository as mod_repo
     from insights_radar.modules.model import SourceType
 
@@ -249,8 +249,9 @@ def test_source_cap(ops_table: Any, clock: FixedClock, monkeypatch: pytest.Monke
     repo = ModuleRepository(ops_table, clock)
     repo.seed_builtins()
     repo.add_source("scout", "A", SourceType.RSS, "https://a.example.com/rss")
-    with pytest.raises(ValidationError, match="at most 1"):
+    with pytest.raises(ConflictError, match="at most 1") as e:
         repo.add_source("scout", "B", SourceType.RSS, "https://b.example.com/rss")
+    assert e.value.details == {"code": "too_many_sources"}
 
 
 def test_stale_runs_do_not_hold_a_slot(ops_table: Any, clock: FixedClock) -> None:

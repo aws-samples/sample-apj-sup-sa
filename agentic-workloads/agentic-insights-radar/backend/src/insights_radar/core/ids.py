@@ -45,6 +45,7 @@ class Slug:
             "agent",
             "chat",
             "create",
+            "digest-judge",  # the delivered digest's topic judge ledger (BUDGET#digest-judge)
             "docs",
             "entries",  # GET /api/radars/entries is the cross-radar entry search
             "help",

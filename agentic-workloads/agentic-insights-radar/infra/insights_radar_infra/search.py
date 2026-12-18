@@ -77,6 +77,9 @@ GRAPH_MAPPING = {
             "indexed_at": {"type": "long"},
             "embedding": _KNN,
             "embedding_model": {"type": "keyword"},
+            # The digest of the model and text the vector came from: an unchanged one reuses the stored vector
+            # (the internal radar's re-embed gate). Added to a live index by the mapping update below.
+            "embedding_input": {"type": "keyword"},
         }
     },
 }

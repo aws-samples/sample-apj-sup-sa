@@ -230,7 +230,30 @@ class DigestContent:
         return self.labels.get(key) or key.removeprefix("insight:").replace("_", " ").capitalize()
 
     def watched(self) -> list[dict[str, Any]]:
-        return [w for w in self.digest.get("watched") or [] if int(w.get("count", 0)) > 0]
+        """The watched records, then the watched topics, that have something new. A topic is shown as a watched
+        entry headed by its own words, with no id, so it is never a link and is escaped like any title."""
+        records = [w for w in self.digest.get("watched") or [] if int(w.get("count", 0)) > 0]
+        topics = [
+            {"node": {"id": "", "title": _topic_heading(t)}, **t}
+            for t in self.digest.get("watched_topics") or []
+            if int(t.get("count", 0)) > 0
+        ]
+        return records + topics
+
+    @property
+    def watched_heading(self) -> str:
+        """Watched records, Watched topics, or both, as the digest holds."""
+        kinds = self._watched_kinds()
+        return "Watched " + " and ".join(f"{k}s" for k in ("record", "topic") if k in kinds)
+
+    @property
+    def watched_noun(self) -> str:
+        """One entry of that section: a watched record, a watched topic, or with both a watched item."""
+        kinds = self._watched_kinds()
+        return f"watched {next(iter(kinds))}" if len(kinds) == 1 else "watched item"
+
+    def _watched_kinds(self) -> set[str]:
+        return {"record" if w["node"].get("id") else "topic" for w in self.watched()} or {"record"}
 
     @property
     def since_label(self) -> str:
@@ -250,6 +273,13 @@ class RenderedEmail:
     subject: str
     text: str
     html: str
+
+
+def _topic_heading(t: dict[str, Any]) -> str:
+    """A watched topic's heading: its words, and how many matches the judge never saw (code review a98dfa5b N3)."""
+    heading = f'Topic "{(t.get("topic") or {}).get("topic", "")}"'
+    unjudged = int(t.get("unjudged") or 0)
+    return f"{heading} ({unjudged} more near it not checked)" if unjudged > 0 else heading
 
 
 def _count(n: int, more: bool) -> str:
@@ -404,7 +434,9 @@ class SlackRenderer:
             # As many sections as watched records, as on main where each had its own (scan cycle 14); bytes and
             # blocks still bound it.
             sections = max(LIST_SECTIONS, len(watched))
-            groups.append(_Group("*Watched records*", units, watched_more, False, order, sections, node_of, places))
+            groups.append(
+                _Group(f"*{c.watched_heading}*", units, watched_more, False, order, sections, node_of, places)
+            )
         room = MAX_BLOCKS - len(blocks) - len(footer) - 1  # one left for "More in the app"
         fallback = slack_escape(plain(f"{name}: {summary}", FALLBACK_MAX))
         lists = sum(1 for group in groups if group.node_of is None)
@@ -424,7 +456,9 @@ class SlackRenderer:
     def _more_block(self, c: DigestContent, lists: int, watched: bool) -> dict[str, Any]:
         """What a message that leaves whole groups out ends with: how many lists, and whether the watched records,
         are only in the app (scan cycle 16)."""
-        parts = ([_plural(lists, "more list")] if lists else []) + (["the watched records"] if watched else [])
+        parts = ([_plural(lists, "more list")] if lists else []) + (
+            [f"the {c.watched_heading.lower()}"] if watched else []
+        )
         words = "\u2026 and " + " and ".join(parts) + " in the app" if parts else "More in the app"
         return {"type": "section", "text": _mrkdwn(self._tail_link(c, words) if c.digest_url else words + ".")}
 
@@ -567,7 +601,7 @@ class SlackRenderer:
         else:
             missing = len(set(node_of)) - len({node_of[i] for i in picked})
             if missing:
-                tail = self._tail_link(c, f"\u2026 and {_plural(missing, 'more watched record')} in the app")
+                tail = self._tail_link(c, f"\u2026 and {_plural(missing, f'more {c.watched_noun}')} in the app")
             else:
                 tail = self._tail(c, 0) if left or more else ""
         texts: list[str] = []
@@ -632,8 +666,8 @@ class EmailRenderer:
             text.append("")
         watched = c.watched()
         if watched:
-            text.append("Watched records")
-            parts.append('<h2 style="font-size:16px">Watched records</h2>')
+            text.append(c.watched_heading)
+            parts.append(f'<h2 style="font-size:16px">{c.watched_heading}</h2>')
             for w in watched[:EMAIL_WATCHED_MAX]:
                 node = w.get("node") or {}
                 count = int(w.get("count", 0))
@@ -652,8 +686,8 @@ class EmailRenderer:
                     parts.append(self._more(c))
             if len(watched) > EMAIL_WATCHED_MAX:
                 rest = len(watched) - EMAIL_WATCHED_MAX
-                text.append(f"... and {_plural(rest, 'more watched record')} in the app")
-                parts.append(f"<p>\u2026 and {_plural(rest, 'more watched record')} in the app.</p>")
+                text.append(f"... and {_plural(rest, f'more {c.watched_noun}')} in the app")
+                parts.append(f"<p>\u2026 and {_plural(rest, f'more {c.watched_noun}')} in the app.</p>")
             text.append("")
         if c.digest_url:
             text.append(f"Open the digest: {c.digest_url}")

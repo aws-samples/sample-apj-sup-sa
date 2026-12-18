@@ -529,7 +529,11 @@ def test_no_other_role_may_read_the_secrets_send_mail_or_assume_the_directory_ro
     ("role", "writes", "reads"),
     [
         ("BackendDigestScheduleRole", ["USER#*"], ["DELIVERY_DUE"]),
-        ("BackendDigestSendRole", ["USER#*"], ["PROFILE", "MODULES", "DIGEST"]),
+        (
+            "BackendDigestSendRole",
+            ["USER#*", "BUDGET#digest-judge"],
+            ["PROFILE", "MODULES", "DIGEST"],
+        ),
         ("BackendDigestFeedbackRole", ["USER#*"], None),
     ],
 )
@@ -541,15 +545,16 @@ def test_the_workers_touch_only_subscription_partitions(
         for st in _statements(full, role)
         if st["Effect"] == "Allow" and "DataOpsTable" in json.dumps(st["Resource"])
     ]
-    keys = {
-        "dynamodb:PutItem" in st["Action"]: st["Condition"]["ForAllValues:StringLike"][
-            "dynamodb:LeadingKeys"
-        ]
-        for st in ops
-    }
+    keys: dict[bool, list[str]] = {}
+    for st in ops:
+        leading = st["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"]
+        keys.setdefault("dynamodb:PutItem" in st["Action"], []).extend(
+            [leading] if isinstance(leading, str) else leading
+        )
     assert keys.get(True) == writes
     assert keys.get(False) == reads
-    assert len(ops) == (2 if reads else 1)
+    write_statements = len(writes) if role == "BackendDigestSendRole" else 1
+    assert len(ops) == write_statements + (1 if reads else 0)
 
 
 def test_the_sender_reads_users_of_this_pool_only(full: Synth) -> None:
@@ -1178,3 +1183,83 @@ def test_c61_a_single_channel_stack_reads_only_its_own_secret(
         slack_only
     )
     assert "UnsubscribeKey" in read(mail_only) and "SlackSecret" not in read(mail_only)
+
+
+def _sender(s: Synth) -> dict[str, Any]:
+    (fn,) = [
+        f
+        for f in s.props("AWS::Lambda::Function")
+        if "digest_send" in json.dumps(f.get("Handler", ""))
+    ]
+    return fn
+
+
+def test_the_sender_may_ask_the_topic_judge_through_the_guardrail(full: Synth) -> None:
+    env = _sender(full)["Environment"]["Variables"]
+    assert env["AIR_TOPIC_JUDGE_BUDGET"] == "200000"
+    assert env["AIR_TOPIC_JUDGE_MODEL_KEY"] == "haiku-4-5"
+    assert "AIR_GUARDRAIL_ID" in env and "AIR_GUARDRAIL_VERSION" in env
+    statements = _statements(full, "BackendDigestSendRole")
+    invoke = [st for st in statements if st["Action"] == "bedrock:InvokeModel"]
+    text = json.dumps([st["Resource"] for st in invoke])
+    assert (
+        "claude-haiku-4-5" in text
+    )  # the judge's model, and Titan for the topic search
+    assert "sonnet" not in text and "opus" not in text and "nova" not in text
+    assert any(st["Action"] == "bedrock:ApplyGuardrail" for st in statements)
+    assert "bedrock:InvokeModelWithResponseStream" not in _actions(statements)
+    # The API never runs the judge, so it is not granted the model.
+    assert "bedrock:ApplyGuardrail" not in _actions(
+        _statements(full, "BackendApiHandlerRole")
+    )
+
+
+def test_a_zero_judge_budget_grants_nothing(bundles: None) -> None:
+    s = _synth(FULL, topicJudgeBudget="0")
+    env = _sender(s)["Environment"]["Variables"]
+    assert "AIR_TOPIC_JUDGE_BUDGET" not in env and "AIR_GUARDRAIL_ID" not in env
+    statements = _statements(s, "BackendDigestSendRole")
+    assert "bedrock:ApplyGuardrail" not in _actions(statements)
+    invoke = [st for st in statements if st["Action"] == "bedrock:InvokeModel"]
+    text = json.dumps([st["Resource"] for st in invoke])
+    assert "titan-embed-text-v2" in text  # the topic search still embeds
+    assert "claude" not in text and "anthropic" not in text  # but no judge model
+    assert "BUDGET#digest-judge" not in json.dumps(statements)
+
+
+@pytest.mark.parametrize("bad", ["-1", "1.5", "lots", "10000001"])
+def test_a_bad_judge_budget_is_refused(bad: str) -> None:
+    with pytest.raises(ValueError, match="topicJudgeBudget"):
+        DeployConfig.from_context(
+            {"adminEmail": "a@example.com", "topicJudgeBudget": bad}.get
+        )
+
+
+def test_the_sender_may_search_for_records_near_each_topic(full: Synth) -> None:
+    """Layer 1 of topic watches embeds the topic and queries the graph index, judge or not."""
+    statements = _statements(full, "BackendDigestSendRole")
+    embed = [
+        st
+        for st in statements
+        if st["Action"] == "bedrock:InvokeModel"
+        and "titan-embed-text-v2" in json.dumps(st["Resource"])
+    ]
+    assert embed
+    (aoss,) = [st for st in statements if st["Action"] == "aoss:APIAccessAll"]
+    assert "Collection" in json.dumps(aoss["Resource"])
+    assert "aoss:CreateIndex" not in _actions(statements)
+    (role,) = [
+        r
+        for r in full.resources("AWS::IAM::Role")
+        if r.startswith("BackendDigestSendRole")
+    ]
+    (policy,) = full.props("AWS::OpenSearchServerless::AccessPolicy")
+    parts = policy["Policy"]["Fn::Join"][1]
+    text = "".join(
+        p if isinstance(p, str) else f"<{p['Fn::GetAtt'][0]}>" for p in parts
+    )
+    holding = [r for r in json.loads(text) if f"<{role}>" in r["Principal"]]
+    assert holding, "the sender is a reader in the collection's data access policy"
+    for rule in holding:
+        for x in rule["Rules"]:
+            assert not {"aoss:WriteDocument", "aoss:CreateIndex"} & set(x["Permission"])

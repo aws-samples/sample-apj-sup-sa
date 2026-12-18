@@ -1143,6 +1143,11 @@ class AgentTools:
         watch = self._ctx.watch.many(module.slug, [s.id for s in enabled])
         for s in enabled:
             body = s.to_public()
+            # Who proposed a source is a person's account id: the model has no use for it.
+            body.pop("proposed_by", None)
+            body.pop("pending", None)
+            body.pop("proposer_email", None)
+            body.pop("auto_approved", None)
             origin = UrlGuard.origin(s.address)
             body["address"] = origin
             if s.address.rstrip("/") != origin:

@@ -15,6 +15,7 @@ import DigestDeliveries from '@/components/DigestDelivery';
 import { LoadError, PageLoading } from '@/components/ErrorState';
 import NodeLink from '@/components/NodeLink';
 import { useNotify } from '@/components/Notifications';
+import TopicWatches from '@/components/TopicWatches';
 import { useAsync } from '@/hooks/useAsync';
 import { ago, plural, when } from '@/lib/format';
 import { usePageTitle } from '@/lib/pageTitle';
@@ -54,6 +55,10 @@ export default function WhatsNewPage() {
   }
   if (!digest.data) return <PageLoading />;
   const d = digest.data;
+  const topics = d.watched_topics ?? [];
+  // Marking read while the topics were refused by the rate limit would skip their window for good (code review
+  // b0a3d890 #2), so the button waits for a reload that matches them.
+  const limited = topics.some((t) => t.reason === 'rate_limited');
   const markRead = async () => {
     setBusy(true);
     try {
@@ -73,7 +78,7 @@ export default function WhatsNewPage() {
           variant="h1"
           description={`${plural(d.total, 'new record')} since ${when(d.since)}.`}
           actions={
-            <Button onClick={() => void markRead()} loading={busy} disabled={d.total === 0 && !Object.values(d.more ?? {}).some(Boolean)}>
+            <Button onClick={() => void markRead()} loading={busy} disabled={limited || (d.total === 0 && !Object.values(d.more ?? {}).some(Boolean))}>
               Mark as read
             </Button>
           }
@@ -99,6 +104,33 @@ export default function WhatsNewPage() {
             </SpaceBetween>
           )}
         </Container>
+        {topics.length > 0 && (
+          <Container header={<Header variant="h2" description="New records close in meaning to the topics you watch.">News on your topics</Header>}>
+            <SpaceBetween size="m">
+              {topics.map((t) => (
+                <div key={t.topic.id}>
+                  <Box variant="h3">
+                    {t.topic.topic} ({plural(t.count, 'new record')})
+                  </Box>
+                  {t.error && t.reason === 'rate_limited' ? (
+                    <SpaceBetween size="xs" direction="horizontal" alignItems="center">
+                      <Box color="text-status-error">Too many reads just now. Try again in a minute to see this topic&apos;s matches; Mark as read waits until then.</Box>
+                      {/* One read at a time: each click is charged against the limit that caused this. */}
+                      <Button variant="inline-link" loading={digest.loading} onClick={() => digest.reload()}>
+                        Try again
+                      </Button>
+                    </SpaceBetween>
+                  ) : t.error ? (
+                    <Box color="text-status-error">This topic could not be matched this time, so its matches in this digest are not shown.</Box>
+                  ) : (
+                    <Rows rows={t.new} empty="Nothing new near it." />
+                  )}
+                </div>
+              ))}
+            </SpaceBetween>
+          </Container>
+        )}
+        <TopicWatches onChange={digest.reload} />
         {[...SECTIONS, ...Object.entries(d.labels ?? {}).map(([kind, label]): [string, string] => [kind, `New: ${label}`])].map(([type, title]) => (
           <Container key={type} header={<Header variant="h2">{title}</Header>}>
             <Rows rows={d.new[type] ?? []} empty="None." />

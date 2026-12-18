@@ -146,7 +146,9 @@ Queue Service (Amazon SQS) queue. A sender function takes one message at a time,
 with what its reader may see, and posts it to Slack with a bot token or incoming-webhook URL kept in
 AWS Secrets Manager, or emails it through Amazon Simple Email Service (Amazon SES). A send that fails
 three times goes to a dead-letter queue that alarms. SES bounces and complaints reach a feedback
-function through an Amazon SNS topic, which suppresses that subscription.
+function through an Amazon SNS topic, which suppresses that subscription. For a person's topic
+watches, the sender asks Claude Haiku 4.5 in Amazon Bedrock, through the guardrail and within a daily
+token budget, which of the records near each topic are about it.
 
 ### AWS Well-Architected Pillars
 
@@ -159,11 +161,11 @@ possible.
 `./deployment/deploy.sh` and removed with `./deployment/destroy.sh`, so every environment is
 reproducible from code. Lambda functions and the Step Functions workflow send traces to AWS X-Ray,
 every function writes to a CloudWatch Logs group kept for 365 days by default (the agent runtimes'
-logs, which hold chat questions and page text, for 30), and 47 CloudWatch alarms (function errors
-and throttles, failed and timed-out runs, dead-letter queues, the search indexer's backlog and failures, API 5xx and refused-request
+logs, which hold chat questions and page text, for 30), and 56 CloudWatch alarms (54 outside us-east-1; function errors
+and throttles, failed and timed-out runs, dead-letter queues, the search indexer's backlog and failures, the kill switch while it is off, API 5xx and refused-request
 rate, the two agent tool gates' function URLs, AgentCore errors, throttles, refused requests,
 rejected tokens and open sessions per runtime, the account's AgentCore session quota, web-search gateway errors, and -- in a us-east-1 deployment -- WAF blocked
-requests and the CloudFront error rate) notify an Amazon SNS topic; a CloudWatch dashboard shows the
+requests and the CloudFront error rate, plus 8 CloudTrail detections of security-control changes) notify an Amazon SNS topic; a CloudWatch dashboard shows the
 same signals, including the edge metrics, which CloudFront and WAF publish only in us-east-1. AWS WAF logs every request with credentials redacted. Every change made through the
 API (modules, budgets, radars, products, users, documents, feedback) is written to an audit log, and
 a kill switch stops all agent work: new work at once, a run already in flight within a minute.
@@ -235,7 +237,7 @@ the log retention period, and the indexer embeds only the graph entries that cha
 You are responsible for the cost of the AWS services used while running this sample. As of
 October 2026, the cost for running this sample with the default settings in the US East
 (N. Virginia) Region for 10 users, with the six scheduled built-in modules enabled, is
-approximately **USD 670 per month**, of which about USD 352 is fixed (mostly the Neptune Serverless
+approximately **USD 670 per month**, of which about USD 353 is fixed (mostly the Neptune Serverless
 and OpenSearch Serverless floors) and the rest scales with use.
 The full breakdown, every assumption and how to cap spend are in
 [docs/cost-estimate.md](docs/cost-estimate.md).
@@ -258,7 +260,7 @@ data services' floors dominate; the per-module and chat budgets cap the tokens.
 | Amazon Bedrock AgentCore Runtime | 730 module runs of about 25 minutes and 220 chat sessions of about 10 minutes, 2 GB each | 13.00 |
 | AWS WAF | 1 web ACL, 4 rules, 200,000 requests | 9.12 |
 | Amazon Bedrock Guardrails | 40,000 text units of content and prompt-attack filters, 20,000 of the sensitive information filter | 8.00 |
-| Amazon CloudWatch | 45 alarms reading 49 metrics, 1 dashboard; 2.3 GB of logs ingested (including WAF request logs), 10 GB stored | 6.35 |
+| Amazon CloudWatch | 56 alarms reading 60 metrics, 1 dashboard; 2.3 GB of logs ingested (including WAF request logs), 10 GB stored | 7.45 |
 | AWS Key Management Service (AWS KMS) | 2 customer managed keys, 200,000 requests | 2.60 |
 | AWS Lambda | 8,640 sweep runs, 43,200 index drains, 150,000 API requests, crawler and run functions (arm64) | 2.04 |
 | Amazon Bedrock AgentCore Memory, Gateway, Browser, Code Interpreter | 2,200 memory events, 2,400 tool calls, 10 browser hours | 1.21 |
@@ -271,7 +273,7 @@ data services' floors dominate; the per-module and chat budgets cap the tokens.
 | Amazon SNS, Amazon SQS, Amazon EventBridge | Alarm notifications, dead-letter queues, one schedule | 0.01 |
 | Amazon Cognito | 10 monthly active users, Essentials | 0.00 |
 | Amazon CloudFront | Within the free allowance | 0.00 |
-| **Total** | | **670.69** |
+| **Total** | | **671.79** |
 
 ## Prerequisites
 
@@ -413,6 +415,7 @@ the models you choose.
     | `AIR_PRICE_CLASS` | `100` | CloudFront price class: `100` (North America and Europe), `200` (adds Asia, the Middle East and Africa) or `All`. |
     | `AIR_WAF_RATE_LIMIT` | `2000` | AWS WAF requests per 5 minutes per source IP before blocking. Everyone behind one NAT address shares one limit; raise it if users see "Too many requests from this network address" (a 429 from WAF). |
     | `AIR_GUARDRAIL_GENERATION` | `1` | Raise it by one to recreate the Bedrock guardrail when it was deleted outside CloudFormation (runs then fail with "The guardrail identifier or version provided in the request does not exist"). The new guardrail is named `<prefix>-guardrail-<n>`. |
+    | `AIR_TOPIC_JUDGE_BUDGET` | `200000` | Tokens a day the digest sender may spend judging which records near a person's watched topics are about them (Claude Haiku 4.5, through the guardrail). `0` turns the judge off; delivered digests then show the similarity matches. |
     | `AIR_SLACK_SECRET_GENERATION`, `AIR_UNSUBSCRIBE_KEY_GENERATION` | `0` | Raise one by one to recreate that digest secret when it was deleted for good outside CloudFormation (the implementation guide's `digestDelivery` row says what each replaces). While digest delivery is on, lowering one needs `--allow-data-loss`. |
     | `AIR_RESERVED_CONCURRENCY` | `false` | `true` reserves Lambda concurrency for the run bookkeeping functions. Needs a Regional concurrent-execution quota above the 10 a new account often starts with; an established account has 1,000. |
 
@@ -545,7 +548,9 @@ controls they cannot use turned off.
 3. **Point the Scout at sources.** In **Modules**, open **Scout**, add sources (type `web_page`,
    `dynamic_web_page`, `rss` or `public_api`, an https address and an optional instruction), choose
    the product, and turn the module on. Each source keeps a cursor so the next run resumes where
-   the last one stopped.
+   the last one stopped. Readers can propose sources too: a proposal waits on the module's page
+   until an administrator approves or rejects it (or rejects all of one person's at once), unless
+   **Add proposed sources without approval** is switched on.
 4. **Turn on the analysis modules.** Turn on **Signals**, **Trends**, **Gaps**, **Content ideas**
    and **Radar curator**, and attach your product where offered. Scheduled modules run every
    6 hours by default; **Run now** starts a run at once. Review runs and budgets under

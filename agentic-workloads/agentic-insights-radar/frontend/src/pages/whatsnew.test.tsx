@@ -135,3 +135,58 @@ describe('What\'s new with a cut list and nothing visible (code review r10)', ()
     expect(await screen.findByRole('button', { name: 'Mark as read' })).not.toBeDisabled();
   });
 });
+
+describe("What's new: news on watched topics", () => {
+  const topic = (id: string, words: string) => ({ id, topic: words, threshold: 0.3, types: [], label: '', at: '2026-10-01T00:00:00.000Z' });
+
+  it('lists each topic with its new records, says when one failed, and hides the section when empty', async () => {
+    const { api } = fakeApi({
+      'GET /api/me/digest': digest({
+        watched_topics: [
+          { topic: topic('a'.repeat(16), 'port congestion'), new: [{ ...row('signal/s9', 'Queues at Busan'), similarity: 0.71 }], count: 3, judged: false },
+          { topic: topic('b'.repeat(16), 'bread prices'), new: [], count: 0, judged: false },
+          { topic: topic('c'.repeat(16), 'tariffs'), new: [], count: 0, judged: false, error: true },
+        ],
+      }),
+      'GET /api/me/watches/topics': { items: [], max: 20 },
+    });
+    render(wrap(<WhatsNewPage />, { api }));
+    expect(await screen.findByText('News on your topics')).toBeInTheDocument();
+    expect(screen.getByText('Queues at Busan')).toBeInTheDocument();
+    expect(screen.getByText(/port congestion \(3 new records\)/)).toBeInTheDocument();
+    expect(screen.getByText('Nothing new near it.')).toBeInTheDocument();
+    expect(screen.getByText(/could not be matched this time/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Mark as read' })).not.toBeDisabled();
+  });
+
+  it('holds Mark as read while the topics were refused by the rate limit (code review b0a3d890 #2)', async () => {
+    let reads = 0;
+    const { api } = fakeApi({
+      'GET /api/me/digest': () =>
+        digest({
+          watched_topics:
+            reads++ === 0
+              ? [{ topic: topic('a'.repeat(16), 'tariffs'), new: [], count: 0, judged: false, error: true, reason: 'rate_limited' }]
+              : [{ topic: topic('a'.repeat(16), 'tariffs'), new: [{ ...row('signal/s9', 'Duty on steel'), similarity: 0.6 }], count: 1, judged: false }],
+        }),
+      'GET /api/me/watches/topics': { items: [], max: 20 },
+    });
+    render(wrap(<WhatsNewPage />, { api }));
+    expect(await screen.findByText(/Too many reads just now/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Mark as read' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('Duty on steel')).toBeInTheDocument(); // the held window's match, once the limit clears
+    expect(screen.getByRole('button', { name: 'Mark as read' })).not.toBeDisabled();
+  });
+
+  it('shows no topic section without topics', async () => {
+    const { api } = fakeApi({ 'GET /api/me/digest': digest(), 'GET /api/me/watches/topics': { items: [], max: 20 } });
+    render(wrap(<WhatsNewPage />, { api }));
+    await screen.findByText('Acme recalls');
+    expect(screen.queryByText('News on your topics')).not.toBeInTheDocument();
+    const { api: empty } = fakeApi({ 'GET /api/me/digest': digest({ watched_topics: [] }), 'GET /api/me/watches/topics': { items: [], max: 20 } });
+    render(wrap(<WhatsNewPage />, { api: empty }));
+    await waitFor(() => expect(screen.getAllByText('Acme recalls')).toHaveLength(2));
+    expect(screen.queryByText('News on your topics')).not.toBeInTheDocument();
+  });
+});

@@ -32,6 +32,8 @@ from insights_radar.insights.delivery import DeliveryConfig, DeliveryService
 from insights_radar.insights.delivery_runner import AwsOutlets, DeliveryRunner, Outlets
 from insights_radar.insights.digest import DigestService
 from insights_radar.insights.service import InsightService
+from insights_radar.insights.topic_judge import SubjectTokens, TopicJudge
+from insights_radar.insights.topics import TopicMatcher, TopicStore
 from insights_radar.modules.catalog import ModelCatalog
 from insights_radar.modules.repository import ModuleRepository
 from insights_radar.modules.service import ModuleService, StepFunctionsLauncher
@@ -92,6 +94,12 @@ class Settings:
     mcp_audience: str = ""
     # The deploy option digestDelivery (Slack, email): all off unless the infrastructure set it.
     digest: DeliveryConfig = field(default_factory=DeliveryConfig)
+    # The deploy option topicJudgeBudget: the delivered digest's topic judge (a Converse call through the guardrail)
+    # and its daily token budget. 0, or no guardrail, keeps the judge off: topics then go out as layer 1.
+    topic_judge_model_key: str = "haiku-4-5"
+    topic_judge_budget: int = 0
+    guardrail_id: str = ""
+    guardrail_version: str = ""
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
@@ -134,6 +142,10 @@ class Settings:
             mcp_issuer=get("AIR_MCP_ISSUER"),
             mcp_audience=get("AIR_MCP_AUDIENCE"),
             digest=DeliveryConfig.from_env(e),
+            topic_judge_model_key=get("AIR_TOPIC_JUDGE_MODEL_KEY", "haiku-4-5"),
+            topic_judge_budget=max(int(get("AIR_TOPIC_JUDGE_BUDGET") or 0), 0),
+            guardrail_id=get("AIR_GUARDRAIL_ID"),
+            guardrail_version=get("AIR_GUARDRAIL_VERSION"),
         )
 
 
@@ -217,8 +229,33 @@ class AppContext:
         return HybridSearch(self.graph, self.search_index, TitanEmbedder(self.client("bedrock-runtime")))
 
     @cached_property
+    def topics(self) -> TopicStore:
+        return TopicStore(self.ops_table, self.clock)
+
+    @cached_property
+    def topic_matcher(self) -> TopicMatcher:
+        """Layer 1 of the topic watches, sharing the search's index and embedder settings."""
+        return TopicMatcher(self.graph, self.search_index, TitanEmbedder(self.client("bedrock-runtime")))
+
+    @cached_property
     def modules(self) -> ModuleRepository:
         return ModuleRepository(self.ops_table, self.clock)
+
+    @cached_property
+    def topic_judge(self) -> TopicJudge | None:
+        """The delivered digest's topic judge, or None: switched off (no budget or no guardrail), or in the API,
+        whose 29-second answer cannot wait on one model call per topic, so a test send shows layer 1."""
+        s = self.settings
+        if self.request_scoped or s.topic_judge_budget <= 0 or not (s.guardrail_id and s.guardrail_version):
+            return None
+        return TopicJudge(
+            self.client("bedrock-runtime"),
+            ModelCatalog.get(s.topic_judge_model_key).profile_id,
+            self.modules,
+            s.topic_judge_budget,
+            guardrail=(s.guardrail_id, s.guardrail_version),
+            subjects=SubjectTokens(self.ops_table, self.clock),
+        )
 
     @cached_property
     def skills(self) -> SkillRepository:

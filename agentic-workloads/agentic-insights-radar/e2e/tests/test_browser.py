@@ -16,7 +16,7 @@ from browser import console_errors, sign_in
 from session import Deployment
 
 PAGES = ["/", "/insights/signals", "/insights/trends", "/insights/gaps", "/insights/content", "/radars", "/graph",
-         "/products", "/modules"]
+         "/products", "/modules", "/docs", "/docs/propose-source"]
 
 
 @pytest.fixture(scope="module")
@@ -76,6 +76,40 @@ def test_viewers_get_no_edit_controls(signed_in: tuple[str, Page, list[str]], de
         expect(create).to_have_count(0)
     else:
         expect(create).to_be_visible()
+
+
+@pytest.mark.browser
+def test_the_documentation_searches_and_hides_admin_articles(signed_in: tuple[str, Page, list[str]],
+                                                             deployment: Deployment) -> None:
+    role, page, _ = signed_in
+    page.goto(f"{deployment.app_url}/docs")
+    page.get_by_placeholder("Search the documentation").fill("propose source")
+    expect(page.get_by_role("link", name="Proposing a source")).to_be_visible()
+    page.get_by_role("link", name="Proposing a source").click()
+    expect(page.get_by_text("A module manager approves the proposal")).to_be_visible()
+    page.goto(f"{deployment.app_url}/docs/admin")
+    if role == "admin":
+        expect(page.get_by_text("No such article")).to_have_count(0)
+    else:
+        expect(page.get_by_text("No such article")).to_be_visible()
+
+
+@pytest.mark.browser
+def test_readers_propose_sources_and_admins_add_them(signed_in: tuple[str, Page, list[str]],
+                                                     deployment: Deployment) -> None:
+    role, page, _ = signed_in
+    page.goto(f"{deployment.app_url}/modules/scout")
+    page.wait_for_load_state("networkidle")
+    if role == "admin":
+        expect(page.get_by_role("button", name="Add source")).to_be_visible()
+        expect(page.get_by_text("Add proposed sources without approval")).to_be_visible()
+        expect(page.get_by_role("button", name="Propose a source")).to_have_count(0)
+    else:
+        page.get_by_role("button", name="Propose a source").click()
+        dialog = page.get_by_role("dialog")
+        expect(dialog.get_by_text("Instruction (optional)")).to_have_count(0)  # only a manager writes one
+        dialog.get_by_role("button", name="Cancel").click()
+        expect(page.get_by_role("button", name="Add source")).to_have_count(0)
 
 
 @pytest.mark.browser

@@ -90,6 +90,8 @@ PRICE_CLASSES = ("100", "200", "All")
 # deletes every user's chat history (CR2-01).
 CHAT_MEMORY_KEYS = ("data-key", "aws-owned")
 MAX_MONTHLY_BUDGET_USD = 1_000_000
+DEFAULT_TOPIC_JUDGE_BUDGET = 200_000
+MAX_TOPIC_JUDGE_BUDGET = 10_000_000
 # AWS WAF's own range for a rate-based rule's limit, requests per 5 minutes per IP.
 # The API's per-minute ceiling for each model-backed bucket across all users (SR2-11).
 MIN_WORKSPACE_RATE = 60
@@ -338,6 +340,34 @@ class DigestDelivery:
         )
 
 
+MAX_DETECTION_ALLOW = 10
+# An IAM role ARN in a named account, its name starting with a literal character: role names are what
+# EventBridge matches (the session issuer), because a caller chooses its own STS session name.
+_ALLOW_GLOB = re.compile(
+    r"arn:aws[a-z-]*:iam::\d{12}:role/[A-Za-z0-9+=,.@_-][A-Za-z0-9+=,.@_/*-]*"
+)
+
+
+def _detection_allow(raw: Any) -> tuple[str, ...]:
+    """securityDetectionsAllow: comma-separated IAM role ARN globs (``*`` allowed inside the name) whose
+    calls the detections ignore. Security review 4287d97f #3: a glob that matches every role, every user
+    or every account (``assumed-role/*``, ``iam::*:``) blinded the detections and looked legitimate."""
+    items = tuple(i.strip() for i in str(raw or "").split(",") if i.strip())
+    if len(items) > MAX_DETECTION_ALLOW:
+        raise ValueError(
+            f"securityDetectionsAllow takes at most {MAX_DETECTION_ALLOW} patterns"
+        )
+    for item in items:
+        path = item.split(":role/", 1)[-1]
+        if not _ALLOW_GLOB.fullmatch(item) or "*" in path.split("/"):
+            raise ValueError(
+                f"securityDetectionsAllow: {item!r} is not an IAM role ARN glob such as "
+                "arn:aws:iam::111122223333:role/PipelineExecRole-* (a 12-digit account, and a role "
+                "name that starts with a literal character)"
+            )
+    return items
+
+
 def _flag(get: Any, key: str, default: bool) -> bool:
     """A boolean context value. Only ``true`` and ``false`` (any case) are accepted: ``0``, ``no``
     and ``yes`` used to mean different things for different options, so ``AIR_WEB_SEARCH=0`` left
@@ -409,8 +439,14 @@ class DeployConfig:
     # non-admin user: what a few viewers at their own per-user limit can use up for everyone.
     workspace_rate_per_minute: int = 600
     monthly_budget_usd: int = 0  # 0: no AWS Budget
+    # Tokens a day the delivered digest's topic judge may use (0: off, topics go out as similarity matches).
+    topic_judge_budget: int = DEFAULT_TOPIC_JUDGE_BUDGET
     reserved_concurrency: bool = False
     backup_plan: bool = False
+    # CloudTrail detections (detections.py): on unless turned off; extra principals whose calls are expected,
+    # as globs on the caller's ARN (a pipeline's CloudFormation execution role).
+    security_detections: bool = True
+    security_detections_allow: tuple[str, ...] = ()
     # An upgrade from 1.0: keep its DynamoDB graph table (same logical ID, unchanged) so the seed can
     # import it into Neptune. deploy.sh sets it when the stack has the table.
     legacy_graph_table: bool = False
@@ -526,8 +562,19 @@ class DeployConfig:
                 "unsubscribeKeyGeneration": str(self.unsubscribe_key_generation),
                 "workspaceRatePerMinute": str(self.workspace_rate_per_minute),
                 "monthlyBudgetUsd": str(self.monthly_budget_usd),
+                "topicJudgeBudget": str(self.topic_judge_budget),
                 "reservedConcurrency": str(self.reserved_concurrency).lower(),
                 "backupPlan": str(self.backup_plan).lower(),
+                "securityDetections": str(self.security_detections).lower(),
+                **(
+                    {
+                        "securityDetectionsAllow": ",".join(
+                            self.security_detections_allow
+                        )
+                    }
+                    if self.security_detections_allow
+                    else {}
+                ),
                 "legacyGraphTable": str(self.legacy_graph_table).lower(),
                 "suppressInvitation": str(self.suppress_invitation).lower(),
                 "e2eSignIn": str(self.e2e_sign_in).lower(),
@@ -659,6 +706,12 @@ class DeployConfig:
             raise ValueError(
                 f"workspaceRatePerMinute must be a whole number of calls per minute, "
                 f"{MIN_WORKSPACE_RATE} to {MAX_WORKSPACE_RATE}"
+            )
+        judge_raw = _raw(get, "topicJudgeBudget", str(DEFAULT_TOPIC_JUDGE_BUDGET))
+        if not _digits(judge_raw) or int(judge_raw) > MAX_TOPIC_JUDGE_BUDGET:
+            raise ValueError(
+                "topicJudgeBudget must be a whole number of tokens a day, "
+                f"0 (off) to {MAX_TOPIC_JUDGE_BUDGET}"
             )
         budget_raw = _raw(get, "monthlyBudgetUsd", "0")
         if not _digits(budget_raw) or int(budget_raw) > MAX_MONTHLY_BUDGET_USD:
@@ -824,8 +877,11 @@ class DeployConfig:
             unsubscribe_key_generation=secret_generations[1],
             workspace_rate_per_minute=int(workspace_raw),
             monthly_budget_usd=int(budget_raw),
+            topic_judge_budget=int(judge_raw),
             reserved_concurrency=_flag(get, "reservedConcurrency", False),
             backup_plan=_flag(get, "backupPlan", False),
+            security_detections=_flag(get, "securityDetections", True),
+            security_detections_allow=_detection_allow(get("securityDetectionsAllow")),
             legacy_graph_table=_flag(get, "legacyGraphTable", False),
             suppress_invitation=_flag(get, "suppressInvitation", False),
             e2e_sign_in=_flag(get, "e2eSignIn", False),

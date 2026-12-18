@@ -73,7 +73,7 @@ describe('F2-032: Remove says how many, and only what is on screen', () => {
     expect(await screen.findByRole('button', { name: 'Remove 1' })).toBeInTheDocument();
     createWrapper(container).findPagination()!.findNextPageButton().click();
     await waitFor(() => expect(screen.getByRole('button', { name: 'Remove' })).toBeDisabled());
-  });
+  }, 60_000); // four renders of a 30-row table: about 5 s alone, past 20 s on a loaded box under coverage
 });
 
 describe('F2-070: the editor checks the limits the API enforces', () => {

@@ -71,6 +71,7 @@ from insights_radar.insights.digest import (
     digest_outputs,
     reader_view,
 )
+from insights_radar.insights.topics import topic_watches
 from insights_radar.modules.attributes import AttributeField
 from insights_radar.profile.model import list_key
 
@@ -266,6 +267,7 @@ class DeliveryRunner:
         channel_listed: Callable[[str], bool],
         fields: Callable[[], dict[str, tuple[AttributeField, ...]]] | None = None,
         outputs: Callable[[], dict[str, tuple[str, str | None]]] | None = None,
+        topics: Callable[..., Callable[[str, str], list[dict[str, Any]]]] | None = None,
     ) -> None:
         self._config = config
         self._deliveries = deliveries
@@ -278,6 +280,7 @@ class DeliveryRunner:
         self._channel_listed = channel_listed
         self._fields = fields or dict
         self._outputs = outputs or dict
+        self._topics = topics
 
     @classmethod
     def of(cls, ctx: Any) -> DeliveryRunner:
@@ -357,11 +360,12 @@ class DeliveryRunner:
             channel_listed=lambda cid: ctx.deliveries.channel(cid) is not None,
             fields=lambda: digest_fields(modules()),
             outputs=lambda: digest_outputs(modules()),
+            topics=topic_watches(ctx),
         )
 
     # ---- one delivery ---------------------------------------------------------------------------------
 
-    def prepare(self, d: Delivery) -> Prepared:
+    def prepare(self, d: Delivery, remaining_ms: Callable[[], int] | None = None) -> Prepared:
         """The digest this delivery would send now, from its own cursor, for its reader.
 
         The checks run in one order, here only: the kind is switched on; the owner's account (so a gone owner is
@@ -390,12 +394,35 @@ class DeliveryRunner:
             digest_keys={
                 (slug, *outputs[slug]): tuple(f.key for f in fs) for slug, fs in fields.items() if slug in outputs
             },
+            topics=self._topic_section(d, audience, frozenset(unseen), off, remaining_ms),
         )
         # The profile's names win over a module's own nav label, as in the app (scan cycle 1, L1).
         content = DigestContent(
             self._app_name(), self._config.app_url, digest, {**digest["labels"], **labels}, order, fields
         )
         return Prepared(d, content, str(digest["until"]))
+
+    def _topic_section(
+        self,
+        d: Delivery,
+        audience: Audience,
+        unseen: frozenset[NodeType],
+        off: frozenset[str],
+        remaining_ms: Callable[[], int] | None = None,
+    ) -> Callable[[str, str], list[dict[str, Any]]] | None:
+        """The subscriber's topic watches for this digest, as the reader may see them; none in a channel post."""
+        if self._topics is None or not audience.watches:
+            return None
+        kinds = frozenset(k.removeprefix("insight:") for k in off if k.startswith("insight:"))
+
+        def hidden(n: Node) -> bool:  # a list the deployment hides is not delivered by way of a topic either
+            return audience.hidden(n) or (n.insight_kind is not None and n.insight_kind in kinds)
+
+        # The judge also stops when the run itself is nearly over (code review a98dfa5b N1).
+        # The judge must finish before the send reserve, not before the run ends: past the reserve the send is
+        # retried and every judge call paid again (code review b0a3d890 #1).
+        remaining = None if remaining_ms is None else (lambda: (remaining_ms() - SEND_RESERVE_MS) / 1000)
+        return self._topics(d.subject, hidden=hidden, unseen=unseen, remaining=remaining)
 
     def dispatch(self, p: Prepared) -> None:
         d = p.delivery
@@ -494,7 +521,7 @@ class DeliveryRunner:
             log.warning(json.dumps({"event": "digest.duplicate", "delivery": delivery_id}))
             return "duplicate"
         try:
-            p = self.prepare(d)
+            p = self.prepare(d, remaining_ms)
             if p.total:
                 if remaining_ms is not None and remaining_ms() < SEND_RESERVE_MS:
                     # Building the digest took most of the run: try again in a fresh one before anything is sent.

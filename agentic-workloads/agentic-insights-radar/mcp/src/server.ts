@@ -256,6 +256,20 @@ function assemble(
     () => call('list_navigation', 'GET', '/api/nav'),
   );
 
+  // The internal radar's kg_about: what the graph holds, so an agent knows which types and links to ask for.
+  define(
+    'graph_schema',
+    {
+      description:
+        'The node types this graph holds (each an entity, evidence or output type) and its link types, with ' +
+        'which node types each link joins. ' +
+        'Call this first when unsure what to search for or what neighbors can return.',
+      annotations: READ,
+      inputSchema: {},
+    },
+    () => call('graph_schema', 'GET', '/api/graph/schema'),
+  );
+
   define(
     'list_radars',
     {

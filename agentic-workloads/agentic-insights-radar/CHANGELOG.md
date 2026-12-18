@@ -18,6 +18,10 @@ so cancelling it during the rollout leaves its entities in place, as in 1.0.
 
 ### Changed permissions
 
+- Viewers (the `read` action) can now propose sources in any module that reads sources: rows that
+  wait switched off for a `module.manage` holder, or go live at once (SSRF-guarded and capped, so
+  the watcher and runs fetch an address a viewer chose) only where such a holder switches the
+  module's auto-approval on. No IAM change.
 - The agent tool gate (`AgentTools`) no longer has read/write on every ops-table row. It reads and
   writes only module, budget, per-run meter, probe, link and audit-counter, watch-inbox and radar
   rows. It reads, adds and updates (never deletes) the graph delete queue. It reads the kill switch,
@@ -142,6 +146,28 @@ so cancelling it during the rollout leaves its entities in place, as in 1.0.
   | CloudWatch log groups | `KmsKeyId` | Yes (`AssociateKmsKey`) | Unchanged: already on the data key |
 
 ### Added
+
+- The `GenAiDisabled` alarm (the internal radar's andon-currently-pulled alarm): every sweep publishes
+  whether the kill switch is off, so the alarm stays raised for as long as it is, however it was
+  turned off, including a write straight to the operations table, which no route audits. 56 alarms
+  in a us-east-1 deployment, 54 elsewhere. It keeps its state while sweeps fail (those raise their own
+  alarms) and notifies again when the switch is back on, and once when a new deployment's first sweep
+  reports it on. Unlike the internal radar, which publishes
+  nothing when it cannot read the switch, a state that cannot be read counts as off, as every reader
+  of it does.
+- Any signed-in reader proposes sources for a module from its page (the Tech Radar `/sources`
+  suggestion flow): a proposal waits switched off until a `module.manage` holder approves or rejects
+  it, or goes live at once when that holder has switched the module's auto-approval on (off by
+  default), within per-person and per-module caps. Every stored proposal, refused or duplicate
+  address, decision and Reject all is audited; caps, the day's allowance and a module that does not
+  exist or takes no sources are not
+  ([Source watcher](docs/implementation-guide.md#source-watcher)). A seed bundle that adds an
+  address a reader proposed first takes the proposal over while no manager has saved it (any save
+  marks it `reviewed`): it deletes the reader's row, waiting or live, with its read position, adds
+  the bundle's source in its place and audits a `source.reject` row by `system:seed`. One a manager
+  saved while it waits leaves the bundle not applied, retried each deploy, until they decide, and in
+  a full module the proposal stays and the bundle is retried. No IAM or role change: proposing uses
+  the existing `read` action (see Changed permissions).
 
 - MCP sign-in without a browser for federated deployments (deploy options `mcpIssuer`, `mcpAudience`,
   `mcpProviderArn`; MCP settings `AIR_MCP_WEB_IDENTITY_COMMAND`, `AIR_MCP_ROLE_ARN`): the MCP server

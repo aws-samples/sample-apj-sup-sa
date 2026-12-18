@@ -152,11 +152,29 @@ def _autopilot(c: Any) -> dict[str, int]:
     return result
 
 
+def _report_andon(c: Any) -> bool:
+    """Whether GenAI is switched off, published every sweep as ``GenAiDisabled`` (1 or 0) for the
+    ``GenAiDisabled`` alarm, the internal radar's andon-currently-pulled gauge. The admin route audits a
+    switch, but a direct write to the operations table leaves no other trace, so the alarm stays raised
+    for as long as the switch is off, however it was turned off. A state that cannot be read, for any
+    reason, counts as off, as every reader of it does (the internal radar publishes nothing then): the
+    sweep reports it first, before steps that can use up its time."""
+    try:
+        disabled = not c.modules.andon().genai_enabled
+    except Exception:
+        log.exception(json.dumps({"event": "sweep.andon_unreadable"}))
+        disabled = True
+    if c.settings.metrics_namespace:
+        _emit_metric(c.settings.metrics_namespace, c.clock.now(), "GenAiDisabled", 1 if disabled else 0, "Count")
+    return disabled
+
+
 def sweep(event: dict[str, Any], context: Any, ctx: Any = None) -> dict[str, Any]:
     """Each step is isolated: one broken radar, an unreachable knowledge base or a failing crawl
     request used to abort the whole sweep, so module dispatch, the status refresh and the crawls all
     stopped with it. Module dispatch is a step like the others (B3-024)."""
     c = ctx or _ctx()
+    disabled = _step(_report_andon, "andon", c)
     decisions = [
         {"module": d.module, "dispatched": d.dispatched, "reason": d.reason}
         for d in _step(c.module_service.sweep, "modules") or []
@@ -176,6 +194,7 @@ def sweep(event: dict[str, Any], context: Any, ctx: Any = None) -> dict[str, Any
         "abandoned_uploads": abandoned or 0,
         "nodes_deleted": deleted or 0,
         "dedupes_expired": expired or 0,
+        "genai_disabled": disabled,
     }
     log.info(
         json.dumps(
@@ -442,6 +461,7 @@ def index(event: dict[str, Any], context: Any, ctx: Any = None) -> dict[str, Any
         backlog = None
     summary: dict[str, Any] = {
         "indexed": report.indexed,
+        "reused": report.reused,
         "deleted": report.deleted,
         "skipped": report.skipped,
         "settled": report.settled,
@@ -458,8 +478,12 @@ def index(event: dict[str, Any], context: Any, ctx: Any = None) -> dict[str, Any
 
 
 def _emit_backlog(namespace: str, now: datetime, seconds: float) -> None:
-    """How far the search index is behind the graph, as an embedded metric: a line of its own on stdout,
-    which CloudWatch Logs turns into ``OutboxAgeSeconds`` (the ``IndexerBacklog`` alarm)."""
+    """How far the search index is behind the graph, as ``OutboxAgeSeconds`` (the ``IndexerBacklog`` alarm)."""
+    _emit_metric(namespace, now, "OutboxAgeSeconds", round(seconds), "Seconds")
+
+
+def _emit_metric(namespace: str, now: datetime, name: str, value: int, unit: str) -> None:
+    """One embedded metric: a line of its own on stdout, which CloudWatch Logs turns into the metric."""
     sys.stdout.write(
         json.dumps(
             {
@@ -469,11 +493,11 @@ def _emit_backlog(namespace: str, now: datetime, seconds: float) -> None:
                         {
                             "Namespace": namespace,
                             "Dimensions": [[]],
-                            "Metrics": [{"Name": "OutboxAgeSeconds", "Unit": "Seconds"}],
+                            "Metrics": [{"Name": name, "Unit": unit}],
                         }
                     ],
                 },
-                "OutboxAgeSeconds": round(seconds),
+                name: value,
             }
         )
         + "\n"
@@ -584,7 +608,23 @@ def _apply_bundle(c: Any) -> dict[str, Any] | None:
         message = str(err) if isinstance(err, ValidationError) else f"seed bundle {key} is not JSON"
         # The bad entries in the message itself, which is all the Lambda error shows.
         raise InvalidSeedBundleError(f"{message}: {problems}"[:2000] if problems else message, details) from err
-    result = Seeder(c.ops_table, c.modules, c.profile).apply(bundle).to_public()
+
+    def rejected(proposal: dict[str, Any]) -> None:
+        """The row the API's reject writes, by the seed, as soon as the seed rejects a reader's proposal: a manager
+        sees who lost which one, and why, even if the seed fails or is killed later (ported from Leo)."""
+        target = f"{proposal['module']}/{proposal['id']}"
+        try:
+            c.audit.record_actor(
+                "system:seed",
+                "",
+                "source.reject",
+                target,
+                {k: v for k, v in proposal.items() if k not in ("module", "id")} | {"reason": "seed_bundle"},
+            )
+        except Exception:
+            log.exception(json.dumps({"event": "audit.write_failed", "action": "source.reject", "target": target}))
+
+    result = Seeder(c.ops_table, c.modules, c.profile, on_reject=rejected).apply(bundle).to_public()
     try:
         c.audit.record_actor(
             "system:deploy",
@@ -596,6 +636,8 @@ def _apply_bundle(c: Any) -> dict[str, Any] | None:
                 "sources_added": result["sources_added"],
                 "sources_skipped": result["sources_skipped"],
                 "sources_retired": result["sources_retired"],
+                # How many readers' proposals the seed rejected; each has its own source.reject row.
+                "proposals_rejected": result["proposals_rejected"],
                 "errors": len(result["errors"]),
                 "retry": result["retry"],
             },
@@ -788,7 +830,8 @@ def seed(event: dict[str, Any], context: Any, ctx: Any = None) -> dict[str, Any]
     }
     if bundle is not None and bundle.get("retry"):
         # Some of the bundle was not applied, or its seed state could not be read or saved, for a reason a
-        # later run may clear (throttled, a 5xx, a network failure), or a profile, module or source step failed
+        # later run may clear (throttled, a 5xx, a network failure), a profile read or save failed, a module was
+        # full, a reader's proposal awaits a decision or a source at its address changed meanwhile
         # (see the Seed log's ``bundle.errors``): it is applied again when the Seed next runs, which the deploy
         # output now says instead of only the log. A refused seed-state read or save fails the deploy instead.
         out["seed_bundle_retry"] = True

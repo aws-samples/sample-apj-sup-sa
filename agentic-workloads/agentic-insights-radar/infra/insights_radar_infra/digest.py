@@ -206,6 +206,8 @@ class Digest(Construct):
         )
         backend.only_partitions(send, SUBSCRIPTIONS, read_only=SENDER_READS)
         backend.grant_graph(send, write=False)  # the digest's records
+        # Topic watches: embed each topic and query the search index for records near it.
+        backend.grant_search_read(send)
         send.add_to_role_policy(
             iam.PolicyStatement(
                 actions=SENDER_USER_READS, resources=[backend.user_pool_arn]

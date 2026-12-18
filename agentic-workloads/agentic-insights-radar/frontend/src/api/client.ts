@@ -11,6 +11,9 @@ import type {
   DigestChannelList,
   NewDelivery,
   WatchedNode,
+  TopicChanges,
+  TopicPreview,
+  TopicWatch,
   SampleDataResult,
   Andon,
   AppConfig,
@@ -42,6 +45,7 @@ import type {
   Neighborhood,
   Passage,
   Product,
+  ProposalsState,
   Radar,
   RadarDiffChanges,
   RadarEntry,
@@ -428,6 +432,16 @@ export class ApiClient {
   watches = (): Promise<{ items: WatchedNode[] }> => this.get('/api/me/watches');
   setWatch = (id: string, on: boolean): Promise<{ id: string; watching: boolean }> =>
     this.request(on ? 'PUT' : 'DELETE', `/api/me/watches/nodes/${nodePath(id)}`, on ? {} : undefined);
+  topics = (): Promise<{ items: TopicWatch[]; max: number }> => this.get('/api/me/watches/topics');
+  createTopic = (body: TopicChanges & { topic: string }): Promise<TopicWatch> =>
+    this.request('POST', '/api/me/watches/topics', body);
+  updateTopic = (id: string, changes: TopicChanges): Promise<TopicWatch> =>
+    this.request('PATCH', `/api/me/watches/topics/${seg(id)}`, changes);
+  deleteTopic = (id: string): Promise<{ id: string; watching: boolean }> =>
+    this.request('DELETE', `/api/me/watches/topics/${seg(id)}`);
+  /** The records near a topic since ``since`` (default the last week); changes nothing. */
+  simulateTopic = (body: TopicChanges & { topic: string; since?: string }): Promise<TopicPreview> =>
+    this.request('POST', '/api/me/watches/topics/simulate', body);
   /** What is new since ``since`` or the last read; reading it does not mark it read. */
   digest = (since?: string): Promise<Digest> => this.get('/api/me/digest', since ? { since } : undefined);
   /** Marks read up to ``upto`` (the digest's ``until``), so what arrived after it shows next time. */
@@ -582,6 +596,18 @@ export class ApiClient {
     this.request('PATCH', `/api/modules/${seg(slug)}/sources/${seg(id)}`, changes);
   deleteSource = (slug: string, id: string): Promise<unknown> =>
     this.request('DELETE', `/api/modules/${seg(slug)}/sources/${seg(id)}`);
+  /** Anyone signed in: suggest a source, which waits for a manager unless the module approves on its own. */
+  /** No instruction: only a manager writes the note a run follows for a source. */
+  proposeSource = (slug: string, body: Pick<Source, 'type' | 'name' | 'address'>): Promise<Source> =>
+    this.request('POST', `/api/modules/${seg(slug)}/sources/proposals`, body);
+  decideSource = (slug: string, id: string, approve: boolean): Promise<Source | { rejected: true }> =>
+    this.request('POST', `/api/modules/${seg(slug)}/sources/${seg(id)}/decision`, { approve });
+  /** Managers: reject every proposal still waiting from one person. */
+  rejectProposalsFrom = (slug: string, proposedBy: string): Promise<{ rejected: number }> =>
+    this.request('POST', `/api/modules/${seg(slug)}/sources/proposals/reject`, { proposed_by: proposedBy });
+  /** Kept apart from the module's definition, so its version does not move and an open editor saves cleanly. */
+  setAutoApprove = (slug: string, on: boolean): Promise<ProposalsState> =>
+    this.request('PUT', `/api/modules/${seg(slug)}/sources/auto-approve`, { on });
 
   // ---- administration --------------------------------------------------------------------
   // Every page, USERS_LIMIT at a time: the Users table filters and pages them in the browser.

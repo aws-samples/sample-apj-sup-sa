@@ -31,7 +31,7 @@ import React from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 
 import { ApiError } from '@/api/client';
-import type { Module, ModuleRun, RunStatus, Source, SourceWatch } from '@/api/types';
+import type { Module, ModuleRun, ProposalsState, RunStatus, Source, SourceWatch } from '@/api/types';
 import { can, useSession } from '@/auth/session';
 import ConfirmDelete from '@/components/ConfirmDelete';
 import { Crumbs, LoadError, PageLoading, ReloadFailed, TableLoadError } from '@/components/ErrorState';
@@ -652,7 +652,7 @@ const SOURCE_TYPES: Record<Source['type'], string> = {
 };
 const SOURCE_TYPE_OPTIONS = Object.entries(SOURCE_TYPES).map(([value, label]) => ({ value, label }));
 
-type SourceDraft = Pick<Source, 'type' | 'name'> & { address: string; instruction: string; id?: string };
+type SourceDraft = Pick<Source, 'type' | 'name'> & { address: string; instruction: string; id?: string; propose?: boolean };
 
 /** Backend limits (modules/model.py), checked here so Add or Save does not fail with a server message. */
 export const SOURCE_NAME_MAX = 120;
@@ -744,6 +744,41 @@ function Sources({ module }: { module: Module }) {
     setDraft(d);
   };
   const close = () => (draft && JSON.stringify(draft) !== opened ? setLeaving(true) : setDraft(null));
+  /** Whether this module adds proposals straight away; null until a manager changes it here. The switch is kept
+   *  apart from the module's definition, so it never makes the Configuration form's version stale. */
+  const [proposals, setProposals] = React.useState<ProposalsState | null>(null);
+  const state = proposals ?? module.proposals ?? { auto_approve: false, paused: false };
+  const autoOn = state.auto_approve;
+  const [switching, setSwitching] = React.useState(false);
+  const switchAuto = (on: boolean) => {
+    setSwitching(true);
+    void api
+      .setAutoApprove(module.slug, on)
+      .then(setProposals, fail)
+      .finally(() => setSwitching(false));
+  };
+  const [deciding, setDeciding] = React.useState<string | null>(null);
+  const approve = (s: Source) => {
+    setDeciding(s.id);
+    void api
+      .decideSource(module.slug, s.id, true)
+      .then(() => notify('success', `"${s.name}" is approved and switched on.`), fail)
+      .finally(() => {
+        setDeciding(null);
+        list.reload(); // after a 409 too: another administrator decided first
+      });
+  };
+  /** Rejecting deletes the proposal, so it asks first, as Delete does (code review 517f84b0 L3). */
+  const [rejecting, setRejecting] = React.useState<Source | null>(null);
+  const waiting = all.filter((s) => s.pending).length;
+  /** Waiting proposals per proposer: a few readers can fill the waiting places, so one action clears a person's. */
+  const waitingFrom = (who: string) => all.filter((s) => s.pending && s.proposed_by === who).length;
+  /** The person Reject all is asked about: their subject, and the email or subject the dialog names them by. */
+  const [rejectingFrom, setRejectingFrom] = React.useState<{ who: string; label: string } | null>(null);
+  const rejectAllFrom = (who: string, label: string) =>
+    waitingFrom(who) > 1 && (
+      <Button variant="inline-link" ariaLabel={`Reject all from ${label}`} disabled={deciding !== null} onClick={() => setRejectingFrom({ who, label })}>Reject all from this person</Button>
+    );
   const toggle = (s: Source, on: boolean) => {
     setToggled((t) => ({ ...t, [s.id]: on }));
     void api
@@ -768,6 +803,22 @@ function Sources({ module }: { module: Module }) {
       setDraft(null);
       return;
     }
+    if (d.propose) {
+      void api
+        .proposeSource(module.slug, { type: body.type, name: body.name, address: body.address })
+        .then((s) => {
+          notify(
+            'success',
+            s.pending
+              ? `Thanks. "${s.name}" waits for a module manager to approve it, and is not read until then.`
+              : `"${s.name}" is added and is read from the next check.`,
+          );
+          setDraft(null);
+          list.reload();
+        }, fail)
+        .finally(() => setBusy(false));
+      return;
+    }
     void (d.id ? api.updateSource(module.slug, d.id, changed) : api.addSource(module.slug, body))
       .then(() => {
         setDraft(null);
@@ -788,11 +839,13 @@ function Sources({ module }: { module: Module }) {
             counter={list.data ? `(${all.length})` : undefined}
             description="Where this module reads. The source watcher checks every source for new items every two hours, and each run reads only what is new."
             actions={
-              manage && (
+              manage ? (
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button loading={checking} onClick={checkNow}>Check now</Button>
                   <Button onClick={() => open({ type: 'rss', name: '', address: '', instruction: '' })}>Add source</Button>
                 </SpaceBetween>
+              ) : (
+                <Button onClick={() => open({ type: 'rss', name: '', address: '', instruction: '', propose: true })}>Propose a source</Button>
               )
             }
           >
@@ -816,6 +869,15 @@ function Sources({ module }: { module: Module }) {
                 Only sources with problems
               </Toggle>
             )}
+            {manage && (
+              <Toggle checked={autoOn} disabled={switching} onChange={({ detail }) => switchAuto(detail.checked)}>
+                Add proposed sources without approval
+              </Toggle>
+            )}
+            {manage && state.paused && (
+              <StatusIndicator type="info">Paused: 50 sources were added without approval. New proposals wait until you delete some.</StatusIndicator>
+            )}
+            {manage && waiting > 0 && <StatusIndicator type="pending">{`${waiting} waiting for approval`}</StatusIndicator>}
           </SpaceBetween>
         }
         pagination={<Pagination currentPageIndex={at} pagesCount={pages} onChange={({ detail }) => setPage(detail.currentPageIndex)} />}
@@ -828,6 +890,7 @@ function Sources({ module }: { module: Module }) {
               <SpaceBetween size="xxxs">
                 <Box fontSize="body-s">{s.address ?? '-'}</Box>
                 {s.instruction && <Box fontSize="body-s" color="text-body-secondary">{s.instruction}</Box>}
+                {manage && s.proposed_by && <Box fontSize="body-s" color="text-body-secondary">{`Proposed by ${s.proposer_email || s.proposed_by}`}</Box>}
                 {narrow && (
                   // What the hidden columns said, so a source's problem stays visible (code review r20).
                   <>
@@ -856,20 +919,33 @@ function Sources({ module }: { module: Module }) {
             header: 'On',
             width: 72, // the switch plus cell padding
             // Named per source: a screen reader read "switch, on" five times (r3 F3-057).
-            cell: (s) => <Toggle ariaLabel={`Read ${s.name}`} checked={toggled[s.id] ?? s.enabled} disabled={!manage || s.id in toggled} onChange={({ detail }) => toggle(s, detail.checked)} />,
+            cell: (s) =>
+              s.pending ? (
+                <StatusIndicator type="pending">Waiting</StatusIndicator>
+              ) : (
+                <Toggle ariaLabel={`Read ${s.name}`} checked={toggled[s.id] ?? s.enabled} disabled={!manage || s.id in toggled} onChange={({ detail }) => toggle(s, detail.checked)} />
+              ),
           },
           {
             id: 'act',
             header: 'Actions', // a named column header, for screen readers (CTR QA-090)
             width: manage ? 190 : 80, // Edit, Start over and Delete on one line; Name and Address take the rest
             cell: (s) =>
-              manage && (
+              manage && s.pending ? (
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button variant="inline-link" ariaLabel={`Approve ${s.name}`} disabled={deciding !== null} onClick={() => approve(s)}>Approve</Button>
+                  <Button variant="inline-link" ariaLabel={`Reject ${s.name}`} disabled={deciding !== null} onClick={() => setRejecting(s)}>Reject</Button>
+                  {s.proposed_by && rejectAllFrom(s.proposed_by, s.proposer_email || s.proposed_by)}
+                </SpaceBetween>
+              ) : (
+                manage && (
                 <SpaceBetween direction="horizontal" size="xs">
                   {/* Editing keeps the source's read position, which deleting and re-adding would lose. */}
                   <Button variant="inline-link" ariaLabel={`Edit ${s.name}`} onClick={() => open({ id: s.id, type: s.type, name: s.name, address: s.address ?? '', instruction: s.instruction ?? '' })}>Edit</Button>
                   <Button variant="inline-link" ariaLabel={`Start ${s.name} over`} onClick={() => setRestarting(s)}>Start over</Button>
                   <Button variant="inline-link" ariaLabel={`Delete ${s.name}`} onClick={() => setDeleting(s)}>Delete</Button>
                 </SpaceBetween>
+                )
               ),
           },
         ]}
@@ -885,13 +961,13 @@ function Sources({ module }: { module: Module }) {
         <Modal
           visible
           onDismiss={close}
-          header={draft.id ? 'Edit source' : 'Add source'}
+          header={draft.id ? 'Edit source' : draft.propose ? 'Propose a source' : 'Add source'}
           footer={
             <Box float="right">
               <SpaceBetween direction="horizontal" size="xs">
                 <Button variant="link" onClick={close}>Cancel</Button>
                 <Button variant="primary" loading={busy} disabled={Boolean(problem)} disabledReason={problem} onClick={() => save(draft)}>
-                  {draft.id ? 'Save' : 'Add'}
+                  {draft.id ? 'Save' : draft.propose ? 'Propose' : 'Add'}
                 </Button>
               </SpaceBetween>
             </Box>
@@ -899,6 +975,13 @@ function Sources({ module }: { module: Module }) {
         >
           <SpaceBetween size="m">
             {leaving && <DiscardWarning what="this source" onKeep={() => setLeaving(false)} onDiscard={() => setDraft(null)} />}
+            {draft.propose && (
+              <Box color="text-body-secondary">
+                {autoOn && !state.paused
+                  ? 'This module usually adds proposed sources straight away.'
+                  : 'A module manager approves it before the module reads it. You can see it here while it waits.'}
+              </Box>
+            )}
             <FormField
               label="Name"
               constraintText={`${draft.name.trim().length} of ${SOURCE_NAME_MAX} characters.`}
@@ -910,16 +993,58 @@ function Sources({ module }: { module: Module }) {
             <FormField label="Address" description="Public https URL." errorText={draft.address.trim() && problem.includes('https') ? problem : undefined}>
               <Input value={draft.address} onChange={({ detail }) => setDraft({ ...draft, address: detail.value })} />
             </FormField>
-            <FormField
-              label="Instruction (optional)"
-              description="What to read here and what to skip."
-              constraintText={`${draft.instruction.trim().length} of ${SOURCE_INSTRUCTION_MAX} characters.`}
-              errorText={draft.instruction.trim() && problem.includes('instruction') ? problem : undefined}
-            >
-              <Textarea value={draft.instruction} onChange={({ detail }) => setDraft({ ...draft, instruction: detail.value })} />
-            </FormField>
+            {/* A proposal has no instruction: the module follows a source's instruction as its manager's note. */}
+            {!draft.propose && (
+              <FormField
+                label="Instruction (optional)"
+                description="What to read here and what to skip."
+                constraintText={`${draft.instruction.trim().length} of ${SOURCE_INSTRUCTION_MAX} characters.`}
+                errorText={draft.instruction.trim() && problem.includes('instruction') ? problem : undefined}
+              >
+                <Textarea value={draft.instruction} onChange={({ detail }) => setDraft({ ...draft, instruction: detail.value })} />
+              </FormField>
+            )}
           </SpaceBetween>
         </Modal>
+      )}
+      {rejecting && (
+        <ConfirmDelete
+          header="Reject proposal"
+          confirmLabel="Reject"
+          onDismiss={() => setRejecting(null)}
+          onConfirm={() =>
+            api.decideSource(module.slug, rejecting.id, false).then(
+              () => notify('success', `"${rejecting.name}" is rejected and removed.`),
+              fail, // another administrator decided first (409): the list shows what they did
+            ).finally(() => {
+              setRejecting(null);
+              list.reload();
+            })
+          }
+        >
+          {`Reject "${rejecting.name}"? The proposal is removed and the module never reads it. This cannot be undone.`}
+        </ConfirmDelete>
+      )}
+      {rejectingFrom && (
+        <ConfirmDelete
+          header="Reject all proposals from this person"
+          confirmLabel="Reject all"
+          onDismiss={() => setRejectingFrom(null)}
+          onConfirm={() => {
+            // The rows' own Approve and Reject wait while the bulk call runs (code review 71cddecc nit 2).
+            setDeciding('bulk');
+            return api.rejectProposalsFrom(module.slug, rejectingFrom.who).then(
+              (r) => notify('success', `${r.rejected} proposal${r.rejected === 1 ? ' is' : 's are'} rejected and removed.`),
+              fail,
+            ).finally(() => {
+              setDeciding(null);
+              setRejectingFrom(null);
+              list.reload();
+            });
+          }}
+        >
+          {`Reject all ${waitingFrom(rejectingFrom.who)} proposals waiting from ${rejectingFrom.label}? They are removed and the module never reads them. This cannot be undone.`}
+        </ConfirmDelete>
       )}
       {deleting && (
         <ConfirmDelete
@@ -927,8 +1052,12 @@ function Sources({ module }: { module: Module }) {
           onDismiss={() => setDeleting(null)}
           onConfirm={() =>
             api.deleteSource(module.slug, deleting.id).then(() => {
+              const freed = deleting.auto_approved;
               setDeleting(null);
               list.reload();
+              // It held a share of the proposals added without approval: the Paused note may now be gone
+              // (code review 6615dcd7 #6).
+              if (freed) void api.module(module.slug).then((m) => m.proposals && setProposals(m.proposals), () => undefined);
             }, fail)
           }
         >
@@ -1275,7 +1404,8 @@ export function ModulePage() {
         )}
         {manage && m.template !== 'draft' && <PromptPanel module={m} onSaved={module.reload} />}
         {manage && !runsSources && m.template !== 'draft' && <ReadingPosition module={m} onChanged={module.reload} />}
-        {runsSources && <Sources module={m} />}
+        {/* Keyed: its state (the auto-approve switch, a draft, the page) belongs to one module (code review 517f84b0 M5). */}
+        {runsSources && <Sources key={m.slug} module={m} />}
         {can(me, 'module.manage') && <Runs module={m} version={runTick} />}
       </SpaceBetween>
       {deleting && (

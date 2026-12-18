@@ -14,6 +14,7 @@ treating 0.016 as "weak" (the internal radar's contract C5).
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import logging
 import math
@@ -140,11 +141,20 @@ class Embedder(Protocol):
     def embed(self, text: str) -> list[float]: ...
 
 
+def embedder_fingerprint(embedder: object) -> str | None:
+    """What makes an embedder's vectors comparable (model, dimensions, settings), or None for one that does not
+    say: its vectors are never reused (code review 4287d97f #6)."""
+    value = getattr(embedder, "fingerprint", None)
+    return value if isinstance(value, str) and value else None
+
+
 class TitanEmbedder:
     def __init__(self, bedrock_runtime: Any, model_id: str = EMBED_MODEL, dimensions: int = DIMENSIONS) -> None:
         self._client = bedrock_runtime
         self._model = model_id
         self._dims = dimensions
+        # Bump the trailing version when the request changes in a way that changes vectors.
+        self.fingerprint = f"{model_id}|dims={dimensions}|normalize=true|v1"
 
     def embed(self, text: str) -> list[float]:
         body = json.dumps({"inputText": text[:30_000] or " ", "dimensions": self._dims, "normalize": True})
@@ -189,6 +199,17 @@ class VectorIndex(Protocol):
         stops once ``expired()``."""
         ...
 
+    def stored_vector(self, key: str, embedding_input: str) -> list[float] | None:
+        """The vector of ``key``'s newest document when that document was embedded from ``embedding_input``
+        (``embedding_input_digest``), else None: the indexer then embeds again. The internal radar's re-embed
+        gate (its F-24): an edit that leaves the search text alone costs no embedding call."""
+        ...
+
+
+def embedding_input_digest(text: str, fingerprint: str) -> str:
+    """What a stored vector was made from: the embedder's fingerprint and the exact text it embedded."""
+    return hashlib.sha256(f"{fingerprint}\n{text}".encode()).hexdigest()
+
 
 class InMemoryVectorIndex:
     """Exact cosine index, and a plain keyword match over the documents' text, for tests and local runs."""
@@ -211,13 +232,22 @@ class InMemoryVectorIndex:
     def settle_many(self, keeps: dict[str, bool], expired: Callable[[], bool] = lambda: False) -> set[str]:
         return {key for key, keep in keeps.items() if self.settle(key, keep)}
 
+    def stored_vector(self, key: str, embedding_input: str) -> list[float] | None:
+        found = self.vectors.get(key)
+        if found is None or found[1].get("embedding_input") != embedding_input:
+            return None
+        return list(found[0])
+
     @staticmethod
     def _matches(metadata: dict[str, Any], filters: dict[str, Any] | None) -> bool:
         if not filters:
             return True
         for field, cond in filters.items():
             value = metadata.get(field)
-            if isinstance(cond, dict) and "$in" in cond:
+            if isinstance(cond, dict) and "$gt" in cond:
+                if not value or str(value) <= str(cond["$gt"]):
+                    return False
+            elif isinstance(cond, dict) and "$in" in cond:
                 if value not in cond["$in"]:
                     return False
             elif isinstance(cond, dict) and "$eq" in cond:
@@ -226,6 +256,11 @@ class InMemoryVectorIndex:
             elif value != cond:
                 return False
         return True
+
+    @staticmethod
+    def cosine(distance: float) -> float:
+        """A hit's ``distance`` (1 - cosine here) as the cosine similarity."""
+        return 1.0 - distance
 
     def query(self, vector: Sequence[float], top_k: int, filters: dict[str, Any] | None) -> list[VectorHit]:
         def cos(a: Sequence[float], b: Sequence[float]) -> float:
@@ -259,6 +294,7 @@ class HashEmbedder:
 
     def __init__(self, dims: int = 64) -> None:
         self._dims = dims
+        self.fingerprint = f"hash|dims={dims}|v1"
 
     def embed(self, text: str) -> list[float]:
         vec = [0.0] * self._dims

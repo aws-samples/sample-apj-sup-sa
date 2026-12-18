@@ -1211,3 +1211,63 @@ def test_an_invalid_bundle_names_its_bad_entries(ctx: WorkerContext) -> None:
         workers.seed({}, None, ctx)
     assert wrapped.value.details["errors"] == bare.value.details["errors"]
     assert str(bare.value) in str(wrapped.value)
+
+
+def test_the_seed_audits_each_readers_proposal_it_rejects(ctx: WorkerContext) -> None:
+    # Ported from Leo (92c9d130, 336890ac): a source.reject row by the seed, as the API's reject writes one.
+    import json
+    from dataclasses import replace
+
+    from insights_radar.modules.model import SourceType
+
+    address = "https://www.federalregister.gov/api/v1/documents.json"
+    prop = ctx.modules.propose_source("scout", "u-reader", "A reader's feed", SourceType.PUBLIC_API, address)
+    bundle = {
+        "version": 1,
+        "sources": [{"module": "scout", "name": "Federal Register", "type": "public_api", "address": address}],
+    }
+    ctx.s3.put_object(
+        Bucket="example-assets-111122223333-us-east-1", Key="seed/bundle.json", Body=json.dumps(bundle).encode()
+    )
+    ctx.settings = replace(ctx.settings, seed_bundle_key="seed/bundle.json")
+    workers.seed({}, None, ctx)
+    rows = ctx.audit.page(ctx.clock.now().strftime("%Y-%m-%d"), 100)[0]
+    (reject,) = [r for r in rows if r["action"] == "source.reject"]
+    assert reject["target"] == f"scout/{prop.id}" and reject["actor"] == "system:seed"
+    assert reject["details"]["reason"] == "seed_bundle" and reject["details"]["proposed_by"] == "u-reader"
+    assert "documents.json" not in reject["details"]["address"]
+    (applied,) = [r for r in rows if r["action"] == "seed.applied"]
+    assert applied["details"]["proposals_rejected"] == 1 and applied["details"]["sources_added"] == 1
+
+
+def test_a_seed_reject_whose_audit_row_cannot_be_written_is_logged_and_the_seed_goes_on(
+    ctx: WorkerContext, caplog: pytest.LogCaptureFixture
+) -> None:
+    import json
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from insights_radar.modules.model import SourceType
+
+    address = "https://www.federalregister.gov/api/v1/documents.json"
+    ctx.modules.propose_source("scout", "u-reader", "A reader's feed", SourceType.PUBLIC_API, address)
+    bundle = {
+        "version": 1,
+        "sources": [{"module": "scout", "name": "Federal Register", "type": "public_api", "address": address}],
+    }
+    ctx.s3.put_object(
+        Bucket="example-assets-111122223333-us-east-1", Key="seed/bundle.json", Body=json.dumps(bundle).encode()
+    )
+    ctx.settings = replace(ctx.settings, seed_bundle_key="seed/bundle.json")
+    real = ctx.audit.record_actor
+
+    def broken(*a: Any, **k: Any) -> Any:
+        if a[2] == "source.reject":
+            raise RuntimeError("audit down")
+        return real(*a, **k)
+
+    with patch.object(ctx.audit, "record_actor", side_effect=broken):
+        out = workers.seed({}, None, ctx)
+    assert "audit.write_failed" in caplog.text
+    assert "seed_bundle_retry" not in out
+    assert [s.address for s in ctx.modules.list_sources("scout", consistent=True) if s.address == address]

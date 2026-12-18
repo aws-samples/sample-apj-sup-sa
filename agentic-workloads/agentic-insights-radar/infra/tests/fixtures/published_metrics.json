@@ -1,5 +1,5 @@
 {
-  "_source": "aws cloudwatch list-metrics --namespace <ns>, us-east-1 and us-west-2, 2026-10-08 (r3 P3-028): the dimension names each AWS service publishes each metric under. Only names, never values. Add a metric here only from real list-metrics output.",
+  "_source": "aws cloudwatch list-metrics --namespace <ns>, us-east-1 and us-west-2, 2026-10-08 (r3 P3-028): the dimension names each AWS service publishes each metric under. Only names, never values. Add a metric here only from real list-metrics output. AWS/Events TriggeredRules added 2026-12-17 from list-metrics in us-east-1.",
   "AWS/ApiGateway": {
     "4xx": [["ApiId"], ["ApiId", "Stage"]],
     "5xx": [["ApiId"], ["ApiId", "Stage"]],
@@ -18,6 +18,9 @@
     "4xxErrorRate": [["DistributionId", "Region"]],
     "5xxErrorRate": [["DistributionId", "Region"]],
     "Requests": [["DistributionId", "Region"]]
+  },
+  "AWS/Events": {
+    "TriggeredRules": [[], ["EventBusName", "RuleName"], ["RuleName"]]
   },
   "AWS/Lambda": {
     "Errors": [[], ["ExecutedVersion", "FunctionName", "Resource"], ["FunctionName"], ["FunctionName", "Resource"]],

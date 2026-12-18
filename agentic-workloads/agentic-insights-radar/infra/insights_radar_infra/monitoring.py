@@ -330,7 +330,9 @@ class Monitoring(Construct):
             log_group=w.indexer.log_group,
             metric_namespace=f"{NAMESPACE}/{self._prefix}",
             metric_name="IndexFailures",
-            filter_pattern=logs.FilterPattern.any_term("index failure for", "reindex failed for"),
+            filter_pattern=logs.FilterPattern.any_term(
+                "index failure for", "reindex failed for"
+            ),
             metric_value="1",
         )
         self._alarm(
@@ -346,6 +348,26 @@ class Monitoring(Construct):
             ),
             "A documentation crawl or a scheduled sweep failed after its retries",
         )
+        # A state alarm, not an event one (the internal radar's andon-currently-pulled): every sweep publishes
+        # GenAiDisabled, so the alarm stays raised while the kill switch is off and clears when it is back on,
+        # including a switch written straight to the operations table, which no route audits. Missing data keeps
+        # the alarm's state (the internal radar's notBreaching cleared it after three failed sweeps while the switch
+        # stayed off; failed sweeps raise the SweepErrors and FailedEvents alarms), and it notifies on OK too, so the
+        # topic hears that the switch is back on (code review cb7381a7 M1, L1).
+        andon = self._alarm(
+            "GenAiDisabled",
+            cw.Metric(
+                namespace=f"{NAMESPACE}/{self._prefix}",
+                metric_name="GenAiDisabled",
+                period=Duration.minutes(15),
+                statistic="Maximum",
+            ),
+            "The kill switch is off: every model call is refused. Expected during an incident; if no one says they"
+            " turned it off, read Admin > Kill switch for who and why (a write straight to the operations table"
+            " names no one), or its state could not be read",
+            missing=cw.TreatMissingData.IGNORE,
+        )
+        andon.add_ok_action(self._action)
         if w.digest_dlq is not None:
             self._alarm(
                 "DigestDlq",

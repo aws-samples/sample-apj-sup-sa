@@ -375,6 +375,12 @@ class Backend(Construct):
             apply_to_children=True,
         )
 
+    def grant_search_read(self, fn: lambda_.Function) -> None:
+        """Vector search for a function another construct made: query the collection and embed the query
+        with Titan (topic watches in the digest sender). Grant before ``search.seal()``."""
+        self._search_access(fn, write=False)
+        self._allow(fn, ["bedrock:InvokeModel"], [self._search.embed_model_arn])
+
     def _search_access(self, fn: lambda_.Function, write: bool) -> None:
         """Query (and with ``write``, index) the OpenSearch Serverless collection."""
         if write:
@@ -1032,6 +1038,8 @@ class Backend(Construct):
             timeout=120,
             env={
                 "AIR_STATE_MACHINE_ARN": self.state_machine.state_machine_arn,
+                # The kill switch's state each sweep, for the GenAiDisabled alarm.
+                "AIR_METRICS_NAMESPACE": f"{NAMESPACE}/{self._config.prefix}",
                 **crawler_env,
             },
             dlq=self.failed_events,
@@ -1144,6 +1152,9 @@ class Backend(Construct):
         )
         self._neptune(index, write=True)  # deletes the outbox entries it drained
         self._search_access(index, write=True)
+        # New code writes after the index mappings are updated: a new field written first is mapped
+        # dynamically (as text), and the mapping update then fails every later deploy.
+        index.node.add_dependency(search.indexes)
         data.ops_table.grant_read_write_data(index)
         self._allow(index, ["bedrock:InvokeModel"], [search.embed_model_arn])
         events.Rule(

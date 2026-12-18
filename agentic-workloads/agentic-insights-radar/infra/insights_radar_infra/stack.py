@@ -13,7 +13,7 @@ from aws_cdk import aws_logs as logs
 from aws_cdk import aws_s3 as s3
 from constructs import Construct
 
-from insights_radar_infra.agents import Agents
+from insights_radar_infra.agents import TOPIC_JUDGE_LEDGER, Agents
 from insights_radar_infra.auth import Auth
 from insights_radar_infra.backend import Backend
 from insights_radar_infra.backups import Backups
@@ -24,6 +24,7 @@ from insights_radar_infra.config import (
     DeployConfig,
 )
 from insights_radar_infra.data import Data
+from insights_radar_infra.detections import Detections
 from insights_radar_infra.edge import EDGE_REGION, WebAcl, logs_key_statement
 from insights_radar_infra.frontend import Frontend
 from insights_radar_infra.graph import Graph
@@ -125,6 +126,11 @@ class AgenticInsightsRadarStack(Stack):
             zones=frontend.zones,
         )
         agents.grant(backend.state_machine, backend.agent_tools, backend.chat_usage)
+        if backend.digest is not None and config.topic_judge_budget > 0:
+            agents.grant_topic_judge(backend.digest.send, config.topic_judge_budget)
+            backend.only_partitions(
+                backend.digest.send, [f"BUDGET#{TOPIC_JUDGE_LEDGER}"]
+            )
         search.seal()  # every search consumer is granted by now
         data.assets.add_cors_rule(
             allowed_methods=[s3.HttpMethods.POST],
@@ -170,6 +176,16 @@ class AgenticInsightsRadarStack(Stack):
                 ),
             )
         )
+        if config.security_detections:
+            Detections(
+                self,
+                "Detections",
+                prefix=config.prefix,
+                topic=monitoring.topic,
+                key=data.key,
+                failed_events=backend.failed_events,
+                allow=config.security_detections_allow,
+            )
         if config.backup_plan:
             Backups(self, "Backups", data, graph.cluster_arn)
 

@@ -414,8 +414,22 @@ class Source:
     # When a run last tried to fetch it, read or not: the pass order, so a source that keeps failing does not
     # take the first pass every run (code review r15).
     tried_at: str = ""
+    # A reader's proposal (the internal radar's source proposals): who proposed it, and whether it still waits
+    # for a module manager. A pending proposal is stored switched off, so no run reads it before approval.
+    proposed_by: str = ""
+    pending: bool = False
+    # The proposer's email when they proposed it, so managers see a person rather than an account id.
+    proposer_email: str = ""
+    # Switched on by auto-approval rather than by a manager: it holds one of the module's slots for proposals.
+    auto_approved: bool = False
+    # A manager has saved a reader's source since, live or waiting (update_source writes it): read only, never
+    # written from here or shown, so the seed can tell from a list that it must leave the source alone (code review
+    # 01946b9c L-2, security review 936dfb51 LOW-2).
+    reviewed: bool = False
 
     def to_public(self) -> dict[str, Any]:
+        # Leaves out ``reviewed`` on purpose: add_source stores this dict, and only update_source may mark a source
+        # reviewed (code review 936dfb51 LOW-2; test_reviewed_is_never_shown_or_stored_by_add pins it).
         return {
             "id": self.id,
             "module": self.module,
@@ -429,6 +443,10 @@ class Source:
             "updated_at": self.updated_at,
             "read_at": self.read_at,
             "tried_at": self.tried_at,
+            "proposed_by": self.proposed_by,
+            "pending": self.pending,
+            "proposer_email": self.proposer_email,
+            "auto_approved": self.auto_approved,
         }
 
     @staticmethod

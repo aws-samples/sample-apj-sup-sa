@@ -20,16 +20,19 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from botocore.exceptions import ClientError
 
 from insights_radar.core.errors import ConflictError, DomainError, NotFoundError, ValidationError
+from insights_radar.core.urls import UrlGuard
 from insights_radar.graph.registry import NodeType, Registry
+from insights_radar.modules import repository as module_repository
 from insights_radar.modules.attributes import parse_schema
-from insights_radar.modules.model import ModuleDefinition, ModuleTemplate, SourceType, ToolGrant
-from insights_radar.modules.repository import ModuleRepository
+from insights_radar.modules.model import ModuleDefinition, ModuleTemplate, Source, SourceType, ToolGrant
+from insights_radar.modules.repository import ModuleRepository, address_key
 from insights_radar.modules.templates import builtin_modules
 from insights_radar.profile.model import parse_profile
 from insights_radar.profile.repository import NETWORK_ERRORS, READ_ERRORS, ProfileRepository
@@ -77,10 +80,19 @@ class SeedResult:
     sources_added: int = 0
     sources_skipped: int = 0
     sources_retired: int = 0
+    # Readers' waiting proposals the seed rejected to add the bundle's source at their address; each is handed to
+    # the Seeder's on_reject as it happens, for its own audit row.
+    proposals_rejected: int = 0
     errors: list[str] = field(default_factory=list)
-    # Every step ran (with or without per-item errors); False when one raised.
+    # True when the bundle applied in full: every step ran (per-item errors that are not retried allowed), or none
+    # had to because the bundle is unchanged, and nothing set retry; False when a step raised or retry is set
+    # (Leo reviews 6f9034d2 N1, 60ac092f N1).
     complete: bool = False
-    # A read or save of the seed state the table refused: the bundle is left to be tried again next deploy.
+    # The bundle is left to be tried again next deploy: a read or save of the seed state that was throttled or failed
+    # in passing (a refusal fails the deploy), a failed profile read or save, a full module, a reader's proposal a
+    # manager is reviewing, a reader's proposal at its address the seed could not take over, or a source at its
+    # address that changed or went away while the seed added it (reviews portleo14b NIT-3, portleo14c L2, N1,
+    # portleo17 LOW-1).
     retry: bool = False
 
     def to_public(self) -> dict[str, Any]:
@@ -90,8 +102,9 @@ class SeedResult:
             "sources_added": self.sources_added,
             "sources_skipped": self.sources_skipped,
             "sources_retired": self.sources_retired,
+            "proposals_rejected": self.proposals_rejected,
             "errors": self.errors,
-            # True: a read or save of the seed state failed, so the next deploy applies the bundle again.
+            # True: something left the bundle not applied (see the field), so the next deploy applies it again.
             "retry": self.retry,
         }
 
@@ -287,10 +300,17 @@ def _transient(err: Exception) -> bool:
 
 
 class Seeder:
-    def __init__(self, ops_table: Any, modules: ModuleRepository, profile: ProfileRepository) -> None:
+    def __init__(
+        self,
+        ops_table: Any,
+        modules: ModuleRepository,
+        profile: ProfileRepository,
+        on_reject: Callable[[dict[str, str]], None] = lambda _proposal: None,
+    ) -> None:
         self._t = ops_table
         self._modules = modules
         self._profile = profile
+        self._on_reject = on_reject
 
     def _state(self) -> dict[str, Any]:
         item = self._t.get_item(Key=_STATE_KEY, ConsistentRead=True).get("Item") or {}
@@ -409,9 +429,11 @@ class Seeder:
         )
 
     def _apply(self, bundle: Bundle, state: dict[str, Any], result: SeedResult) -> None:
-        # A profile save that failed for a passing reason leaves the bundle not applied in full, so the next
-        # deploy tries it again (code review r23).
-        transient = bundle.profile is not None and self._apply_profile(bundle.profile, state, result)
+        # A failed profile read or save, passing or permanent, leaves the bundle not applied in full, so the next
+        # deploy tries it again (code review r23); said as retry, so seed.applied and the deploy's
+        # seed_bundle_retry show it (code reviews portleo14c L2, portleo14d N1).
+        profile_failed = bundle.profile is not None and self._apply_profile(bundle.profile, state, result)
+        result.retry = result.retry or profile_failed
         for raw in bundle.custom_modules:
             self._create_custom(raw, state, result)
         for raw in bundle.modules:
@@ -420,7 +442,9 @@ class Seeder:
             self._add_source(raw, state, result)
         for raw in bundle.retired_sources:
             self._retire_source(raw, state, result)
-        result.complete = not transient
+        # A source put off by a full module leaves the bundle not applied in full too, or the next deploy of the
+        # same bundle would find its digest and never add it (code review 71cddecc #3).
+        result.complete = not result.retry
 
     def _apply_profile(self, profile: dict[str, Any], state: dict[str, Any], result: SeedResult) -> bool:
         """Apply the bundle's profile; True when a read or the save failed. Any failure, passing or permanent, leaves
@@ -564,8 +588,27 @@ class Seeder:
     def _add_source(self, raw: dict[str, Any], state: dict[str, Any], result: SeedResult) -> None:
         key = f"{raw['module']} {raw['address']}"
         if key in state["sources"] or key in state["existing"]:
-            result.sources_skipped += 1  # added by an earlier run (kept, edited or deleted: theirs now), or theirs
+            # Added by an earlier run (kept, edited or deleted: theirs now), or an administrator's: final, so a
+            # reader proposing the address after a manager deleted that source cannot bring the bundle's back
+            # (security review 01946b9c M-1). No seed that ran before the takeover recorded a reader's source
+            # here: reader proposals and the takeover shipped together.
+            result.sources_skipped += 1
             return
+        self._try_add(raw, key, state, result, may_take_over=True)
+
+    def _at_address(self, raw: dict[str, Any]) -> Source | None:
+        return next(
+            (
+                s
+                for s in self._modules.list_sources(raw["module"], consistent=True)
+                if address_key(s.address) == address_key(raw["address"])
+            ),
+            None,
+        )
+
+    def _try_add(
+        self, raw: dict[str, Any], key: str, state: dict[str, Any], result: SeedResult, *, may_take_over: bool
+    ) -> None:
         try:
             self._modules.add_source(
                 raw["module"],
@@ -577,7 +620,39 @@ class Seeder:
             )
             state["sources"].append(key)
             result.sources_added += 1
-        except ConflictError:
+        except ConflictError as err:
+            code = err.details.get("code")
+            if code == "too_many_sources" and any(
+                address_key(s.address) == address_key(raw["address"])
+                for s in self._modules.list_sources(raw["module"], consistent=True)
+            ):
+                # Full, but the address is already there: decided as a duplicate is, so a module that stays at its
+                # cap does not leave the bundle to be applied again on every deploy (code review 980617f9 #4).
+                code = "duplicate_source"
+            if code != "duplicate_source":
+                # A full module (too_many_sources) is not an administrator's source: reported, and tried again
+                # on the next deploy (code review 6615dcd7 #2).
+                result.errors.append(
+                    f"source {raw['name']!r} for {raw['module']}: {err.message} {err.details or ''}".strip()
+                )
+                result.retry = code == "too_many_sources" or result.retry
+                return
+            if may_take_over and self._take_over_proposal(raw, key, state, result):
+                return
+            if not may_take_over and (
+                (now := self._at_address(raw)) is None or _takes_over(now) or (now.pending and bool(now.proposed_by))
+            ):
+                # The seed had just removed a reader's proposal at this address and someone put one back before
+                # the add: not an administrator's, so tried again on the next deploy (code review 980617f9 #5).
+                # So is an address that emptied again meanwhile (security review 01946b9c L-2). An
+                # administrator's source added in that window is theirs, as below (code review 97e84332 N-2).
+                what = "went away" if now is None else "came back"  # code review 936dfb51 NIT-1
+                result.errors.append(
+                    f"source {raw['name']!r} for {raw['module']}: a source at its address {what} while the seed"
+                    " added it; a later deploy tries again"
+                )
+                result.retry = True
+                return
             # An administrator's own source at that address: left alone, and not the bundle's, so a later
             # retired_sources entry never turns it off.
             state["existing"].append(key)
@@ -586,6 +661,111 @@ class Seeder:
             result.errors.append(
                 f"source {raw['name']!r} for {raw['module']}: {err.message} {err.details or ''}".strip()
             )
+
+    def _take_over_proposal(self, raw: dict[str, Any], key: str, state: dict[str, Any], result: SeedResult) -> bool:
+        """A reader's proposal at a bundle address is not an administrator's source (ported from Leo, code review
+        b275bc3f M1 and the reviews after it): one no manager has touched since, waiting or switched on by
+        auto-approval, is deleted (security review 980617f9 L1, 936dfb51 LOW-2) and audited as rejected, and the
+        bundle's source added. One a manager approved, or switched off or gave an instruction after auto-approval
+        let it in, stays the manager's, as any administrator's source does; one a manager saved in any way while
+        it still waits is retried until it is decided (code review 8a6e0d40 NIT-2).
+        The delete checks that itself (``delete_unreviewed``), so a manager's save racing the seed wins. True
+        when the address was handled here."""
+        module = raw["module"]
+        listed = self._modules.list_sources(module, consistent=True)
+        row = next((s for s in listed if address_key(s.address) == address_key(raw["address"])), None)
+        if row is None:
+            # The source that made the add a duplicate is gone again: nobody's, so tried again on the next deploy
+            # rather than recorded as an administrator's for good (code review 01946b9c LOW-1).
+            result.errors.append(
+                f"source {raw['name']!r} for {module}: the source at its address went away while the seed added"
+                " it; a later deploy tries again"
+            )
+            result.retry = True
+            return True
+        if not _takes_over(row):
+            return self._wait_for_decision(raw, row, result)
+        # The live one's place is freed by its own delete, so only the others count toward the cap.
+        if sum(1 for s in listed if not s.pending and s.id != row.id) >= module_repository.MAX_SOURCES:
+            # A full module could not take the bundle's: the reader's proposal stays, and the bundle is not marked
+            # applied, so a later deploy adds its source once there is room.
+            result.errors.append(
+                f"source {raw['name']!r} for {module}: the module is full, so a reader's proposal at its address"
+                " waits; a later deploy adds the source once there is room"
+            )
+            result.retry = True
+            return True
+        try:
+            # Waiting or auto-approved, through the repository, so its slots are given back, and only while no
+            # manager has touched it since the list; audited as it was when deleted, not as listed (code review
+            # 01946b9c NIT-2, security review 936dfb51 LOW-2).
+            gone = self._modules.delete_unreviewed(module, row.id)
+        except (ConflictError, NotFoundError):
+            # Decided, reviewed or deleted meanwhile: what is at the address now decides.
+            now = self._at_address(raw)
+            if now is not None and _takes_over(now):
+                # A reader proposed it again after a manager's decision (code review 97e84332 L-2), or the delete
+                # failed with the row still a reader's untouched one (code review 936dfb51 LOW-1): not the
+                # manager's, so tried again on the next deploy rather than kept as an administrator's for good.
+                what = "came back while the seed took it over" if now.id != row.id else "could not be taken over"
+                result.errors.append(
+                    f"source {raw['name']!r} for {module}: a reader's proposal at its address {what};"
+                    " a later deploy tries again"
+                )
+                result.retry = True
+                return True
+            if now is not None:
+                return self._wait_for_decision(raw, now, result)  # edited while waiting: retried; else the manager's
+            # Rejected or deleted by someone else: theirs to record, not the seed's.
+        else:
+            log.info(
+                "seed: took over a reader's proposal at a bundle address (deleted, audited as rejected)",
+                extra={"source": key, "source_id": gone.id, "proposed_by": gone.proposed_by, "action": "rejected"},
+            )
+            result.proposals_rejected += 1
+            # What the API's reject records (name, type, address in audit form, proposer), written as it happens so
+            # a manager sees who lost which one even if the seed fails later.
+            self._on_reject(
+                {
+                    "module": module,
+                    "id": gone.id,
+                    "name": gone.name[:200],
+                    "type": gone.type.value,
+                    "proposed_by": gone.proposed_by,
+                    **UrlGuard.audit_fields(gone.address),
+                    "was": "waiting" if gone.pending else "auto_approved",
+                }
+            )
+        self._try_add(raw, key, state, result, may_take_over=False)
+        return True
+
+    @staticmethod
+    def _wait_for_decision(raw: dict[str, Any], row: Source, result: SeedResult) -> bool:
+        """A reader's proposal a manager edited but has not decided is not yet an administrator's source: the
+        bundle is not marked applied, so a later deploy adds its source if the manager rejects the proposal, and
+        finds an administrator's source if they approve it (code review 5db4bbe1 LOW-1). False for anything
+        else at the address, which is the administrator's. True when the address was handled here."""
+        if not (row.pending and row.proposed_by):
+            return False
+        result.errors.append(
+            # Names the proposal, so an operator can find it and ask for a decision (security review 8a6e0d40 NIT-2).
+            f"source {raw['name']!r} for {raw['module']}: a manager is reviewing a reader's proposal at its"
+            f" address ({row.id}); a later deploy adds the source once it is decided"
+        )
+        result.retry = True
+        return True
+
+
+def _takes_over(row: Source | None) -> bool:
+    """A reader's row no manager has saved since (``reviewed``), which the seed may take over: still waiting, or
+    let in by auto-approval and still on with no instruction. A save after the list is checked again by
+    ``delete_unreviewed``."""
+    return (
+        row is not None
+        and bool(row.proposed_by)
+        and not row.reviewed
+        and (row.pending or (row.auto_approved and row.enabled and not row.instruction))
+    )
 
 
 def _record_profile_error(err: Exception, result: SeedResult) -> None:

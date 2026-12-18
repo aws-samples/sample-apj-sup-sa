@@ -51,12 +51,12 @@ global_settings:
         Test fixtures named secret, secret_url, SECRET or oidcClientSecret*: example.com URLs, the
         documentation account 111122223333, and config keys whose rejection the tests check. No
         credential value is in any test.
-    - path: "**/infra/tests/test_scripts.py"
+    - path: "*infra/tests/test_scripts.py"
       rule_id: SECRET-BASE64-HIGH-ENTROPY-STRING
       reason: >-
         A faked `aws backup list-backup-vaults` stdout: CDK logical ids (BackupsVault8AB9676D) read as
         high-entropy text.
-    - path: "**/frontend/src/pages/AdminPage.tsx"
+    - path: "*frontend/src/pages/AdminPage.tsx"
       rule_id: SECRET-SECRET-KEYWORD
       reason: >-
         FORCE_CHANGE_PASSWORD is the Cognito user status name, mapped to its label "Invited, first
@@ -66,7 +66,7 @@ global_settings:
       reason: >-
         Test helpers build a RegExp from a literal entry name the test passes, with regex metacharacters
         escaped first; nothing reaches it from users.
-    - path: "**/.github/workflows/deploy-validate.yml"
+    - path: "*.github/workflows/deploy-validate.yml"
       rule_id: CKV_GHA_7
       reason: >-
         A manual validation run whose two inputs (region, whether to run e2e) choose where the stack is

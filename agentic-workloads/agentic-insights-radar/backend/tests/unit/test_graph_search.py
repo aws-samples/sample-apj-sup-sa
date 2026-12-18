@@ -706,6 +706,9 @@ def test_hc074_hc106_failed_nodes_are_recorded_and_reindexed(cypher: Any, ops_ta
     good = HashEmbedder()
 
     class Down:
+        # The same model as ``good``, unreachable: its stored vectors still count (the re-embed gate).
+        fingerprint = good.fingerprint
+
         def embed(self, text: str) -> list[float]:
             raise RuntimeError("bedrock throttled")
 
@@ -740,6 +743,10 @@ def test_hc074_hc106_failed_nodes_are_recorded_and_reindexed(cypher: Any, ops_ta
     recorder.record_failure("signal/stale")
     assert healthy.failed()["failed"] == [] and "signal/stale" not in idx.vectors
     broken = Reindexer(ops_table, repo, OutboxIndexer(repo, idx, Down()))  # type: ignore[arg-type]
+    # Nodes whose stored vectors still match their text need no embedding (the re-embed gate), so a reindex
+    # with the embedder down still indexes them: the failure shows once there is nothing to reuse.
+    assert broken.all(None)["failed"] == []
+    idx.vectors.clear()
     assert broken.all(None)["failed"] and broken.failed()["failed"]
 
 

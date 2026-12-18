@@ -33,7 +33,7 @@ from botocore.exceptions import ConnectionError as BotoConnectionError
 from botocore.exceptions import ConnectTimeoutError, EndpointConnectionError, HTTPClientError
 from botocore.httpsession import URLLib3Session
 
-from insights_radar.graph.search import EMBED_MODEL, IndexUnavailableError, VectorHit
+from insights_radar.graph.search import DIMENSIONS, EMBED_MODEL, IndexUnavailableError, VectorHit
 
 # Matched against the analysed text fields, as the internal radar does: a title hit counts most, a
 # title phrase more again, and fuzziness finds "tariff" in "tariffs" without an n-gram analyser.
@@ -166,6 +166,39 @@ class OpenSearchIndex:
         if older:
             self._bulk_delete(older)
 
+    def stored_vector(self, key: str, embedding_input: str) -> list[float] | None:
+        """The vector of a document of ``key`` embedded from ``embedding_input``, or None. A vector depends only
+        on its model and text (both in the digest), so any such document's vector is the one a new embedding
+        would give. A refused lookup is None: the indexer then embeds, as it did before this gate. An unreachable
+        collection raises instead, since the write after it would fail the same way, and an embedding made for
+        it would be wasted."""
+        try:
+            res = self._request(
+                "POST",
+                f"/{self._index}/_search",
+                {
+                    "size": 1,
+                    "_source": ["embedding"],
+                    "query": {
+                        "bool": {"filter": [{"term": {"node_id": key}}, {"term": {"embedding_input": embedding_input}}]}
+                    },
+                },
+            )
+        except SearchIndexUnavailable:
+            raise
+        except SearchIndexError:
+            return None
+        for hit in (res or {}).get("hits", {}).get("hits", []):
+            vector = (hit.get("_source") or {}).get("embedding")
+            # The mapping's length, and numbers only (a bool is an int to isinstance): code review 4287d97f #7.
+            if (
+                isinstance(vector, list)
+                and len(vector) == DIMENSIONS
+                and all(isinstance(x, int | float) and not isinstance(x, bool) for x in vector)
+            ):
+                return [float(x) for x in vector]
+        return None
+
     SETTLE_PAGE = 50
     # Documents one chunked settle reads: a node has one or two, so a chunk of 100 nodes fits.
     SETTLE_MANY_PAGE = 1000
@@ -243,9 +276,14 @@ class OpenSearchIndex:
 
     @staticmethod
     def _filters(filters: dict[str, Any] | None) -> list[dict[str, Any]]:
-        """The ``HybridSearch.build_filters`` shape (``{"type": {"$in": [...]}, "insight_kind": {"$eq": k}}``)."""
+        """The ``HybridSearch.build_filters`` shape (``{"type": {"$in": [...]}, "insight_kind": {"$eq": k}}``), and
+        ``{"updated_at": {"$gt": iso}}``."""
         out: list[dict[str, Any]] = []
         for field, cond in (filters or {}).items():
+            if field == "updated_at" and isinstance(cond, dict) and set(cond) == {"$gt"}:
+                # Topic watches: only records changed after the digest's last cut (``updated_at`` is a date).
+                out.append({"range": {"updated_at": {"gt": cond["$gt"]}}})
+                continue
             if field not in ("type", "insight_kind"):
                 raise ValueError(f"cannot filter on {field}")
             if isinstance(cond, dict) and "$in" in cond:
@@ -275,6 +313,12 @@ class OpenSearchIndex:
             best[key] = (stamp, first, VectorHit(key, float(h.get("_score") or 0.0), meta))
         ordered = sorted(best.values(), key=lambda b: (-b[2].distance, b[1]))
         return [hit for _, _, hit in ordered][:top_k]
+
+    @staticmethod
+    def cosine(score: float) -> float:
+        """A hit's score as the cosine similarity: for ``cosinesimil`` approximate k-NN, OpenSearch scores
+        ``(2 - d) / 2`` with ``d = 1 - cosine``, so ``(1 + cosine) / 2``."""
+        return 2.0 * score - 1.0
 
     def query(self, vector: Sequence[float], top_k: int, filters: dict[str, Any] | None) -> list[VectorHit]:
         """Nearest nodes by embedding. ``distance`` holds the similarity score (higher is nearer); only

@@ -1651,8 +1651,8 @@ def test_c17_a_test_send_stopped_mid_build_is_still_audited(
     monkeypatch.setattr(ctx.audit, "record", record)
     real = DeliveryRunner.prepare  # ctx.delivery_runner is built per call, so the class is patched
 
-    def complain_while_building(self: DeliveryRunner, dd: Any) -> Any:
-        p = real(self, dd)
+    def complain_while_building(self: DeliveryRunner, dd: Any, remaining_ms: Any = None) -> Any:
+        p = real(self, dd, remaining_ms)
         ctx.deliveries.switch_off("u-viewer", d["id"], suppress=True, reason="the digest was reported as spam")
         return p
 
@@ -1706,7 +1706,7 @@ def test_c18_a_test_send_that_fails_any_other_way_is_still_audited(
     def record(p: Any, action: str, target: str, details: Any = None) -> None:
         rows.append((action, details))
 
-    def broken(self: DeliveryRunner, dd: Any) -> Any:
+    def broken(self: DeliveryRunner, dd: Any, remaining_ms: Any = None) -> Any:
         raise RuntimeError("the graph is down")
 
     monkeypatch.setattr(ctx.audit, "record", record)

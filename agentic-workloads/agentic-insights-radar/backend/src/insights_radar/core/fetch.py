@@ -44,6 +44,10 @@ MAX_REDIRECTS = 5
 FETCH_DEADLINE_SECONDS = 45.0
 TIMEOUT = {"connect": 5.0, "read": 20.0, "write": 10.0, "pool": 5.0}
 _REFRESH = re.compile(r"url\s*=\s*(\S+)", re.IGNORECASE)
+# The separators Python's IDNA codec splits labels on: the full stop and its ideographic, fullwidth and halfwidth
+# forms. A DNS label holds at most 63 characters.
+_IDNA_DOTS = re.compile("[.\u3002\uff0e\uff61]")
+_DNS_LABEL_MAX = 63
 TEXT_TYPES = (
     "text/",
     "application/json",
@@ -410,35 +414,52 @@ def as_uri(url: str) -> str:
     escapes are kept, and an address that is already ASCII is returned unchanged."""
     if url.isascii():
         return url
+    # A redirect's Location or a meta refresh reaches here before reason() and its length cap, and the IDNA
+    # encoder's cost grows with the square of a label's length (6,000 CJK characters took 11 s, past the fetch
+    # deadline, which is only checked between steps). So the cap is applied first, and a host label too long to be
+    # a DNS label is refused before it is encoded (security review portleo6 MEDIUM-1).
+    # Every refusal echoes the address escaped, so the message itself can be stored and sent as UTF-8 even with a
+    # lone surrogate in it (code review portleo8 L-1, portleo9 LOW-1).
+    shown = url[:200].encode("utf-8", "backslashreplace").decode("utf-8")
+    if len(url) > UrlGuard.MAX_LENGTH:
+        raise FetchError(f"{shown} is not a valid address: URL is too long")
     safe = "/%:@!$&'()*+,;=~-._?"
     try:
         parts = urlsplit(url)
         host = parts.hostname or ""
         netloc = parts.netloc
+        if any(len(label) > _DNS_LABEL_MAX for label in _IDNA_DOTS.split(host)):
+            raise FetchError(f"{shown} is not a valid address: URL host has an empty or over-long label")
         if not netloc.isascii():
             # Rebuilt, not str.replace'd: hostname is lower-cased, so "https://\u00c9X.example/" kept its
             # host as typed and reached the HTTP client non-ASCII (code review r13).
             userinfo, at, _ = netloc.rpartition("@")
             port = f":{parts.port}" if parts.port is not None else ""
             netloc = f"{quote(userinfo, safe=safe)}{at}{host.encode('idna').decode('ascii')}{port}"
-    except (ValueError, UnicodeError) as err:
-        raise FetchError(f"{url[:200]} is not a valid address: {err}") from err
-    return urlunsplit(
-        (
-            parts.scheme,
-            netloc,
-            quote(parts.path, safe=safe),
-            quote(parts.query, safe=safe),
-            quote(parts.fragment, safe=safe),
+        # Inside the try: quote() encodes to UTF-8, and a lone surrogate (JSON's \ud800, say in an http_fetch url)
+        # raised UnicodeEncodeError past this handler (security review portleo7 LOW-1).
+        return urlunsplit(
+            (
+                parts.scheme,
+                netloc,
+                quote(parts.path, safe=safe),
+                quote(parts.query, safe=safe),
+                quote(parts.fragment, safe=safe),
+            )
         )
-    )
+    except (ValueError, UnicodeError) as err:
+        # The cause is escaped too: urllib's netloc check quotes the raw netloc, surrogate and all (portleo10 LOW-1).
+        why = str(err)[:200].encode("utf-8", "backslashreplace").decode("utf-8")
+        raise FetchError(f"{shown} is not a valid address: {why}") from err
 
 
 # Any text encoding Python knows, except the few whose decoders are slow or are not really charsets: punycode
 # and idna decode in quadratic time (a page naming one could pin a run for minutes), and the *_escape codecs
-# interpret backslash sequences. Non-text codecs (zlib, base64, ...) are refused too. Anything else falls back to
-# UTF-8. A test decodes a large body with every remaining codec.
-_REFUSED_CHARSETS = frozenset({"punycode", "idna", "unicode-escape", "raw-unicode-escape", "undefined"})
+# interpret backslash sequences. UTF-7 is refused as browsers refuse it (the HTML standard bars it): its decoder
+# yields lone surrogates and lets a page smuggle markup past a filter (security review portleo7 LOW-1). Non-text
+# codecs (zlib, base64, ...) are refused too. Anything else falls back to UTF-8. A test decodes a large body with
+# every remaining codec.
+_REFUSED_CHARSETS = frozenset({"punycode", "idna", "unicode-escape", "raw-unicode-escape", "undefined", "utf-7"})
 
 
 def _charset(content_type: str) -> str | None:

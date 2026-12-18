@@ -253,6 +253,8 @@ def test_deleting_a_module_removes_its_whole_watch_partition(repo: ModuleReposit
     ops_table.put_item(Item={"pk": f"MODULE#{m.slug}", "sk": "RUN#r1", "status": "ok"})
     repo.record_prompt(m, "user:admin")
     repo.begin_progress_slot(m.slug)
+    repo.set_auto_approve(m.slug, True)  # the proposal switch and counters go too
+    repo.propose_source(m.slug, "u-1", "Feed", SourceType.RSS, "https://feed.example.com/rss")
     assert repo.prompt_history(m.slug)
     assert "Item" in ops_table.get_item(Key={"pk": f"MODULE#{m.slug}", "sk": "PROGRESS"})
     repo.delete(m.slug)

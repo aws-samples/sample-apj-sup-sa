@@ -15,10 +15,11 @@ import time
 import uuid
 from typing import Any
 
+import boto3
 import httpx
 import pytest
 
-from session import Api
+from session import Api, Deployment
 
 RUN = uuid.uuid4().hex[:8]
 
@@ -195,6 +196,78 @@ def test_custom_module_with_a_source(api: dict[str, Api]) -> None:
 E2E_FEED = "https://aws.amazon.com/about-aws/whats-new/recent/feed/"
 
 
+def test_a_reader_proposes_a_source_and_an_administrator_decides(api: dict[str, Api]) -> None:
+    """CTR /sources parity: a viewer proposes, it waits switched off and unseen by others, an admin decides."""
+    admin, viewer, editor = api["admin"], api["viewer"], api["editor"]
+    base = "/api/modules/scout/sources"
+    first, second = f"{E2E_FEED}?e2e-p1={RUN}", f"{E2E_FEED}?e2e-p2={RUN}"
+    made: list[str] = []
+    try:
+        # A proposal carries no instruction (security review 517f84b0 #1) and is refused with one.
+        refused = viewer.call("POST", f"{base}/proposals",
+                              {"type": "rss", "name": "e2e p0", "address": first, "instruction": "x"})
+        assert refused[0] == 400, refused
+        p = ok(viewer.call("POST", f"{base}/proposals", {"type": "rss", "name": f"e2e p1 {RUN}", "address": first}), 201)
+        made.append(p["id"])
+        assert p["pending"] is True and p["enabled"] is False
+        mine = [s for s in ok(viewer.call("GET", base))["items"] if s["id"] == p["id"]]
+        assert mine and mine[0]["address"] == first and mine[0]["pending"] is True
+        assert all(s["id"] != p["id"] for s in ok(editor.call("GET", base))["items"])
+        row = next(s for s in ok(admin.call("GET", base))["items"] if s["id"] == p["id"])
+        assert row["proposed_by"] and row["pending"] is True
+        # Only a manager decides; an edit cannot switch a waiting proposal on.
+        assert editor.call("POST", f"{base}/{p['id']}/decision", {"approve": True})[0] == 403
+        # A manager's rename keeps it waiting and off, and "reviewed" is never shown in a reply or a listing.
+        renamed = ok(admin.call("PATCH", f"{base}/{p['id']}", {"name": f"e2e renamed while waiting {RUN}"}))
+        assert renamed["pending"] is True and renamed["enabled"] is False and "reviewed" not in renamed
+        listed = [s for s in ok(admin.call("GET", base))["items"] if s["id"] == p["id"]]
+        assert listed and "reviewed" not in listed[0]
+        mine = [s for s in ok(viewer.call("GET", base))["items"] if s["id"] == p["id"]]
+        assert mine and "reviewed" not in mine[0]
+        assert admin.call("PATCH", f"{base}/{p['id']}", {"enabled": True})[0] == 409
+        approved = ok(admin.call("POST", f"{base}/{p['id']}/decision", {"approve": True}))
+        assert approved["enabled"] is True and approved["pending"] is False
+        # Switched on by approval: leave it off so no scout run crawls it, then delete it below.
+        ok(admin.call("PATCH", f"{base}/{p['id']}", {"enabled": False}))
+        assert admin.call("POST", f"{base}/{p['id']}/decision", {"approve": False})[0] == 409
+        q = ok(viewer.call("POST", f"{base}/proposals", {"type": "rss", "name": f"e2e p2 {RUN}", "address": second}), 201)
+        assert ok(admin.call("POST", f"{base}/{q['id']}/decision", {"approve": False})) == {"rejected": True}
+        assert all(s["id"] != q["id"] for s in ok(admin.call("GET", base))["items"])
+        assert viewer.call("POST", f"{base}/proposals", {"type": "rss", "name": "dup", "address": first})[0] == 409
+        # The switch: kept apart from the module, so its version does not move (code review ce635929 #1), and
+        # with it on a proposal goes live at once and is shown to readers as such.
+        version = ok(admin.call("GET", "/api/modules/scout"))["version"]
+        assert editor.call("PUT", f"{base}/auto-approve", {"on": True})[0] == 403
+        assert ok(admin.call("PUT", f"{base}/auto-approve", {"on": True})) == {"auto_approve": True, "paused": False}
+        assert ok(admin.call("GET", "/api/modules/scout"))["version"] == version
+        assert ok(viewer.call("GET", "/api/modules/scout"))["proposals"] == {"auto_approve": True, "paused": False}
+        third = f"{E2E_FEED}?e2e-p3={RUN}"
+        live = ok(viewer.call("POST", f"{base}/proposals", {"type": "rss", "name": f"e2e p3 {RUN}", "address": third}), 201)
+        made.append(live["id"])
+        assert live["pending"] is False and live["enabled"] is True
+        ok(admin.call("PATCH", f"{base}/{live['id']}", {"enabled": False}))  # no scout run crawls it
+        admin.call("PUT", f"{base}/auto-approve", {"on": False})
+        # Reject all from one person (security review 6615dcd7 #1): only a manager, only that person's waiting ones.
+        junk = [
+            ok(viewer.call("POST", f"{base}/proposals",
+                           {"type": "rss", "name": f"e2e j{n} {RUN}", "address": f"{E2E_FEED}?e2e-j{n}={RUN}"}), 201)
+            for n in range(2)
+        ]
+        made.extend(j["id"] for j in junk)
+        who = next(s for s in ok(admin.call("GET", base))["items"] if s["id"] == junk[0]["id"])["proposed_by"]
+        assert viewer.call("POST", f"{base}/proposals/reject", {"proposed_by": who})[0] == 403
+        assert editor.call("POST", f"{base}/proposals/reject", {"proposed_by": who})[0] == 403
+        assert ok(admin.call("POST", f"{base}/proposals/reject", {"proposed_by": who})) == {"rejected": 2}
+        left = {s["id"] for s in ok(admin.call("GET", base))["items"]}
+        assert not left & {j["id"] for j in junk} and live["id"] in left  # the live one is not a waiting one
+        assert admin.call("POST", f"{base}/proposals/reject", {"proposed_by": ""})[0] == 400
+        assert admin.call("POST", "/api/modules/signal/sources/proposals/reject", {"proposed_by": who})[0] == 400
+    finally:
+        admin.call("PUT", f"{base}/auto-approve", {"on": False})
+        for sid in made:
+            admin.call("DELETE", f"{base}/{sid}")
+
+
 def test_source_validation_on_the_scout(api: dict[str, Api]) -> None:
     admin = api["admin"]
     # A source an earlier, interrupted run left on the Scout: disabled, named by this test, at its address.
@@ -332,6 +405,44 @@ def test_audit_log_records_admin_actions(api: dict[str, Api], ai_on: None) -> No
     day = time.strftime("%Y-%m-%d", time.gmtime())
     log = ok(api["admin"].call("GET", "/api/audit", date=day))
     assert any(e["action"] == "andon.set" and str(e.get("at", "")) >= before for e in log["items"])
+
+
+def test_the_sweep_reports_the_kill_switch_to_its_alarm(deployment: Deployment, ai_on: None) -> None:
+    """The GenAiDisabled alarm is deployed, notifies when raised and when cleared, and the sweep (every
+    5 minutes) has published the switch's state recently, 0 while AI is on."""
+    name = deployment.stack_resource("AWS::CloudWatch::Alarm", "MonitoringGenAiDisabled")
+    cw = boto3.client("cloudwatch", region_name=deployment.region)
+    found = cw.describe_alarms(AlarmNames=[name], AlarmTypes=["MetricAlarm"])["MetricAlarms"]
+    assert found, f"CloudWatch has no metric alarm named {name}"
+    alarm = found[0]
+    assert alarm["MetricName"] == "GenAiDisabled"
+    # One sweep that sees the switch off raises it.
+    assert (alarm["Statistic"], alarm["Threshold"], alarm["EvaluationPeriods"]) == ("Maximum", 1, 1)
+    assert alarm["ComparisonOperator"] == "GreaterThanOrEqualToThreshold"
+    assert alarm["TreatMissingData"] == "ignore"
+    assert alarm["AlarmActions"] and alarm["OKActions"] == alarm["AlarmActions"]
+    query = {
+        "Id": "andon",
+        "MetricStat": {
+            "Metric": {"Namespace": alarm["Namespace"], "MetricName": "GenAiDisabled", "Dimensions": []},
+            "Period": 60,
+            "Stat": "Maximum",
+        },
+    }
+    # Right after a deploy the first sweep can be 5 minutes away and its metric needs 1 to 2 more to
+    # land, so wait up to 8 minutes for one; on a stack that has been up a while the first read finds it.
+    deadline = time.time() + 8 * 60
+    while True:
+        end = time.time()
+        data = cw.get_metric_data(MetricDataQueries=[query], StartTime=end - 20 * 60, EndTime=end)
+        values = data["MetricDataResults"][0]["Values"]
+        if 0 in values or end > deadline:
+            break
+        time.sleep(30)
+    assert values, f"no GenAiDisabled datapoint in {alarm['Namespace']} in the last 20 minutes"
+    # At least one sweep saw AI on. Not "every": the kill switch test turns AI off for a few seconds,
+    # and a sweep in that window rightly reports 1.
+    assert 0 in values, values
 
 
 def test_health_and_budgets(api: dict[str, Api]) -> None:

@@ -11,6 +11,7 @@ Key layout (ops table):
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields, replace
@@ -36,6 +37,7 @@ from insights_radar.core.dynamo import (
 )
 from insights_radar.core.errors import ConcurrentWriteError, ConflictError, NotFoundError, ValidationError
 from insights_radar.core.ids import IdGenerator
+from insights_radar.core.ratelimit import DailyQuota
 from insights_radar.core.tokens import BudgetSnapshot, TokenUsage, TokenWeights
 from insights_radar.graph.registry import NodeType
 from insights_radar.modules.attributes import AttributeSchema, parse_schema
@@ -60,6 +62,16 @@ from insights_radar.modules.templates import (
 )
 
 MAX_SOURCES = 500
+# A reader's source proposals, as the internal radar caps them: waiting per person, and per person a UTC day.
+MAX_PENDING_PROPOSALS = 20
+MAX_PROPOSALS_PER_DAY = 20
+# Waiting in one module, all readers together; and switched on by auto-approval, per person and module.
+MAX_PENDING_PER_MODULE = 100
+MAX_LIVE_PROPOSALS_PER_PERSON = 20
+# Live sources that came from proposals, all readers together: past it, auto-approval stops and proposals wait.
+MAX_LIVE_PROPOSALS_PER_MODULE = 50
+# How long a proposal counter must go without a new slot before a refusal may correct it to the real count.
+HEAL_AFTER_SECONDS = 300
 
 
 def _run_floor(started_after: str) -> str:
@@ -218,6 +230,7 @@ class ModuleRepository:
         self._clock = clock or SystemClock()
         self._ids = ids or IdGenerator(self._clock)
         self._andon_cache: tuple[float, AndonState] | None = None
+        self._quota = DailyQuota(table, self._clock)
 
     # ---- definitions ---------------------------------------------------------------
 
@@ -620,6 +633,195 @@ class ModuleRepository:
             changed.append(m.slug)
         return changed
 
+    # ---- source proposals: the switch and the counters ------------------------------
+    #
+    # Kept out of the module's DEF item (code review ce635929 #1): every whole-item writer of DEF (an
+    # administrator's save, the seed's repairs) would otherwise either write back an older value of the switch
+    # or, with the version moved on, see the administrator's own toggle as someone else's change. The module's
+    # item ``MODULE#<slug>/PROPOSALS`` holds ``on`` and two counters, ``live`` (proposals that auto-approval
+    # switched on and that still exist) and ``waiting`` (pending proposals); ``PROPOSALS#<subject>`` holds the
+    # same two counters for one person. A slot is taken by one conditional ADD before the source is written and
+    # given back if the write fails, so parallel requests cannot pass a cap (security review ce635929 #1, code
+    # review #2). A crash between the two can only leave a counter too high, which errs on the safe side.
+
+    def proposals_state(self, slug: str) -> dict[str, Any]:
+        """``on`` (the switch), ``paused`` (on, but the module's share for proposals is used up)."""
+        item = self._t.get_item(Key={"pk": f"MODULE#{slug}", "sk": "PROPOSALS"}, ConsistentRead=True).get("Item")
+        on = bool(item and item.get("on"))
+        live = int(item.get("live", 0)) if item else 0
+        paused = on and live >= MAX_LIVE_PROPOSALS_PER_MODULE
+        if paused and self._heal_slot(slug, "", "live", while_on=True):
+            # A share left too high would show Paused until a reader's proposal is refused (code review 71cddecc
+            # #6); the heal runs at most once per quiet period, so a page load costs one module read at most.
+            healed = self._t.get_item(Key={"pk": f"MODULE#{slug}", "sk": "PROPOSALS"}, ConsistentRead=True).get("Item")
+            paused = int((healed or {}).get("live", 0)) >= MAX_LIVE_PROPOSALS_PER_MODULE
+        return {"auto_approve": on, "paused": paused}
+
+    def set_auto_approve(self, slug: str, on: bool) -> dict[str, Any]:
+        """Whether readers' source proposals go live at once. The module's version does not move, so a manager
+        with the module editor open saves without a conflict."""
+        m = self.get(slug)  # 404 for a module that does not exist
+        if ToolGrant.SOURCES not in m.grants:
+            raise ValidationError(f"module {slug} does not use sources", {"code": "no_sources"})
+        self._t.update_item(
+            Key={"pk": f"MODULE#{slug}", "sk": "PROPOSALS"},
+            UpdateExpression="SET #on = :on, kind = :k",
+            ExpressionAttributeNames={"#on": "on"},
+            ExpressionAttributeValues={":on": on, ":k": "proposals"},
+        )
+        return self.proposals_state(slug)
+
+    def _proposal_key(self, slug: str, subject: str) -> dict[str, str]:
+        return {"pk": f"MODULE#{slug}", "sk": f"PROPOSALS#{subject}" if subject else "PROPOSALS"}
+
+    def _take_slot(self, slug: str, subject: str, counter: str, limit: int, *, while_on: bool = False) -> bool:
+        """One slot of ``counter`` for the module (``subject`` "") or one person, if fewer than ``limit`` are
+        taken (and, ``while_on``, only while auto-approval is on). False when there is none, after one attempt to
+        heal a counter left too high (``_heal_slot``)."""
+        if self._add_slot(slug, subject, counter, limit, while_on):
+            return True
+        return self._heal_slot(slug, subject, counter, while_on) and self._add_slot(
+            slug, subject, counter, limit, while_on
+        )
+
+    def _add_slot(self, slug: str, subject: str, counter: str, limit: int, while_on: bool) -> bool:
+        cond = "(attribute_not_exists(#n) OR #n < :max)"
+        names = {"#n": counter, "#at": f"{counter}_at"}
+        values: dict[str, Any] = {
+            ":one": 1,
+            ":max": limit,
+            ":k": "proposals",
+            ":now": int(self._clock.now().timestamp()),
+        }
+        if while_on:
+            cond = "#on = :t AND " + cond
+            names["#on"] = "on"
+            values[":t"] = True
+        try:
+            self._t.update_item(
+                Key=self._proposal_key(slug, subject),
+                UpdateExpression="ADD #n :one SET kind = :k, #at = :now",
+                ConditionExpression=cond,
+                ExpressionAttributeNames=names,
+                ExpressionAttributeValues=values,
+            )
+        except ClientError as err:
+            if err.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+            return False
+        return True
+
+    def _heal_slot(self, slug: str, subject: str, counter: str, while_on: bool = False) -> bool:
+        """A refused take: if the counter is higher than the rows it stands for (a request stopped between taking
+        a slot and writing its source, or a give-back that failed), set it to the real count (code review 6615dcd7
+        #4). Only once no slot was taken for HEAL_AFTER_SECONDS, far beyond the API's 29-second timeout, so no
+        request still in flight holds a slot that has no row yet, and a burst at the cap is never let through.
+        True when it lowered the counter.
+
+        A decision or a delete stamps ``{counter}_at`` before it changes the row (``_hold_heal``), so no heal counts
+        a row already changed whose slot is not given back yet, which would take that slot twice (code review
+        71cddecc #1). A count that found nothing to fix is not repeated for HEAL_AFTER_SECONDS either
+        (``{counter}_checked``), so refusals at a correct cap do not each read the whole module (code review
+        71cddecc #2, security review 71cddecc L1)."""
+        key = self._proposal_key(slug, subject)
+        item = self._t.get_item(Key=key, ConsistentRead=True).get("Item") or {}
+        seen = int(item.get(counter, 0))
+        now = int(self._clock.now().timestamp())
+        if (
+            not seen
+            or (while_on and not item.get("on"))
+            or now - int(item.get(f"{counter}_at", 0)) < HEAL_AFTER_SECONDS
+            or now - int(item.get(f"{counter}_checked", 0)) < HEAL_AFTER_SECONDS
+        ):
+            return False  # nothing to heal, auto-approval off, changed too recently, or counted too recently
+        real = sum(
+            1
+            for s in self.list_sources(slug, consistent=True)
+            if (not subject or s.proposed_by == subject)
+            and s.proposed_by
+            and (s.pending if counter == "waiting" else s.auto_approved)
+        )
+        if real >= seen:
+            try:
+                self._t.update_item(
+                    Key=key,
+                    UpdateExpression="SET #c = :now",
+                    ConditionExpression="attribute_exists(kind)",
+                    ExpressionAttributeNames={"#c": f"{counter}_checked"},
+                    ExpressionAttributeValues={":now": now},
+                )
+            except ClientError as err:
+                if err.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                    log.warning(json.dumps({"event": "proposals.check_not_saved", "counter": counter}))
+            return False
+        try:
+            self._t.update_item(
+                Key=key,
+                UpdateExpression="SET #n = :real, #c = :now",
+                # Unchanged since it was read: a slot taken or given back meanwhile leaves it to the next refusal.
+                ConditionExpression="#n = :seen AND (attribute_not_exists(#at) OR #at < :cutoff)",
+                ExpressionAttributeNames={"#n": counter, "#at": f"{counter}_at", "#c": f"{counter}_checked"},
+                ExpressionAttributeValues={
+                    ":real": real,
+                    ":seen": seen,
+                    ":cutoff": now - HEAL_AFTER_SECONDS,
+                    ":now": now,
+                },
+            )
+        except ClientError as err:
+            if err.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+            return False
+        log.warning(json.dumps({"event": "proposals.healed", "counter": counter, "was": seen, "now": real}))
+        return True
+
+    def _free_slot(self, slug: str, subject: str, counter: str) -> None:
+        """Give back one slot of ``counter``; never below zero, and never at the cost of the caller's own error."""
+        try:
+            self._t.update_item(
+                Key=self._proposal_key(slug, subject),
+                UpdateExpression="ADD #n :minus",
+                ConditionExpression="#n > :zero",
+                ExpressionAttributeNames={"#n": counter},
+                ExpressionAttributeValues={":minus": -1, ":zero": 0},
+            )
+        except ClientError as err:
+            if err.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                log.exception(json.dumps({"event": "proposals.free_failed", "counter": counter}))
+        except Exception:
+            log.exception(json.dumps({"event": "proposals.free_failed", "counter": counter}))
+
+    def _hold_heal(self, slug: str, src: Source) -> None:
+        """Before a decision or a delete changes a proposal's row: stamp the counters its slots are in, so no heal
+        runs between that change and the give-back after it (code review 71cddecc #1). Only existing counters."""
+        if not src.proposed_by:
+            return
+        now = int(self._clock.now().timestamp())
+        for counter, held in (("waiting", src.pending), ("live", src.auto_approved)):
+            if not held:
+                continue
+            for subject in ("", src.proposed_by):
+                try:
+                    self._t.update_item(
+                        Key=self._proposal_key(slug, subject),
+                        UpdateExpression="SET #at = :now",
+                        ConditionExpression="attribute_exists(kind)",
+                        ExpressionAttributeNames={"#at": f"{counter}_at"},
+                        ExpressionAttributeValues={":now": now},
+                    )
+                except ClientError as err:
+                    if err.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                        raise
+
+    def _free_slots(self, slug: str, src: Source) -> None:
+        """The slots a stored source held: ``waiting`` while pending, ``live`` if auto-approval switched it on."""
+        if not src.proposed_by:
+            return
+        for counter, held in (("waiting", src.pending), ("live", src.auto_approved)):
+            if held:
+                self._free_slot(slug, "", counter)
+                self._free_slot(slug, src.proposed_by, counter)
+
     def update(self, slug: str, changes: dict[str, Any], expected_version: int) -> ModuleDefinition:
         bad = set(changes) & self.IMMUTABLE
         if bad:
@@ -688,6 +890,17 @@ class ModuleRepository:
             self._t.delete_item(Key={"pk": f"MODULE#{slug}", "sk": v["sk"]})
         self._t.delete_item(Key={"pk": f"MODULE#{slug}", "sk": "PROGRESS"})
         self._t.delete_item(Key={"pk": f"MODULE#{slug}", "sk": "DEF"})
+        # The proposal switch and counters, after the definition: a proposal or a switch that starts from now on finds
+        # no module and writes none (code review 6615dcd7, nit 4). One already past its module read can still write
+        # a counter item after this, a known limit (code review 71cddecc #5): it stands for no source, and a module
+        # later made with the same slug only meets it as a counter too high, which the heal sets right.
+        for c in Query.all_items(
+            self._t,
+            KeyConditionExpression=Key("pk").eq(f"MODULE#{slug}") & Key("sk").begins_with("PROPOSALS"),
+            ConsistentRead=True,
+            ProjectionExpression="pk, sk",
+        ):
+            self._t.delete_item(Key={"pk": c["pk"], "sk": c["sk"]})
 
     # ---- sources -------------------------------------------------------------------
 
@@ -719,6 +932,11 @@ class ModuleRepository:
             updated_at=i.get("updated_at", ""),
             read_at=i.get("read_at", ""),
             tried_at=i.get("tried_at", ""),
+            proposed_by=i.get("proposed_by", ""),
+            pending=bool(i.get("pending", False)),
+            proposer_email=i.get("proposer_email", ""),
+            auto_approved=bool(i.get("auto_approved", False)),
+            reviewed=bool(i.get("reviewed", False)),
         )
 
     def add_source(
@@ -730,21 +948,206 @@ class ModuleRepository:
         instruction: str = "",
         cursor: str = "",
         enabled: bool = True,
+        *,
+        proposed_by: str = "",
+        pending: bool = False,
+        email: str = "",
+        auto_approved: bool = False,
     ) -> Source:
         module = self.get(slug)
         if ToolGrant.SOURCES not in module.grants:
-            raise ValidationError(f"module {slug} does not use sources")
-        existing = self.list_sources(slug, consistent=True)
-        if len(existing) >= MAX_SOURCES:
-            raise ValidationError(f"a module can have at most {MAX_SOURCES} sources")
-        if any(address_key(s.address) == address_key(address) for s in existing):
-            raise ConflictError("this module already has a source with that address", {"code": "duplicate_source"})
+            raise ValidationError(f"module {slug} does not use sources", {"code": "no_sources"})
         now = iso(self._clock.now())
         src = Source.validate(
-            Source(self._ids.short(10), slug, name, type_, address, instruction, cursor, enabled, now, now)
+            Source(
+                self._ids.short(10),
+                slug,
+                name,
+                type_,
+                address,
+                instruction,
+                cursor,
+                enabled and not pending,  # a pending proposal is never read by a run
+                now,
+                now,
+                proposed_by=proposed_by,
+                pending=pending,
+                proposer_email=email,
+                auto_approved=auto_approved and not pending,
+            )
         )
+        # Validated before the cap and the duplicate checks, so a source that could never be stored is refused as
+        # what it is: the seed then never rejects a reader's proposal at its address for it (code review 980617f9 #1).
+        existing = self.list_sources(slug, consistent=True)
+        # Waiting proposals have their own cap (MAX_PENDING_PER_MODULE) and do not take the module's slots. A
+        # count, then a write: parallel writes can pass it by at most the proposals' atomic share (50) plus what
+        # managers add at the same moment.
+        if not pending and sum(1 for s in existing if not s.pending) >= MAX_SOURCES:
+            raise ConflictError(f"a module can have at most {MAX_SOURCES} sources", {"code": "too_many_sources"})
+        if any(address_key(s.address) == address_key(address) for s in existing):
+            raise ConflictError("this module already has a source with that address", {"code": "duplicate_source"})
         self._t.put_item(Item={"pk": f"MODULE#{slug}", "sk": f"SRC#{src.id}", "kind": "source", **src.to_public()})
         return src
+
+    def propose_source(
+        self, slug: str, subject: str, name: str, type_: SourceType, address: str, email: str = ""
+    ) -> Source:
+        """A reader's proposal (the internal radar's source proposals): live at once when the module auto-approves
+        proposals, otherwise stored switched off until a manager decides.
+
+        A proposal carries no instruction: a source's instruction reaches the Scout as the administrator's note,
+        so only a manager writes one (security review 517f84b0 #1). Caps, each an atomic slot taken before the
+        write (see the counters above):
+
+        - auto-approval goes live only within MAX_LIVE_PROPOSALS_PER_MODULE for the module and
+          MAX_LIVE_PROPOSALS_PER_PERSON for the proposer; past either, the proposal waits for a manager as if
+          auto-approval were off (security review 31a99ad4 #1, code review ce635929 #6);
+        - waiting: MAX_PENDING_PROPOSALS per person and MAX_PENDING_PER_MODULE in the module, each a 409
+          ``too_many_pending`` (waiting proposals do not use the module's MAX_SOURCES, so readers cannot fill it);
+        - MAX_PROPOSALS_PER_DAY a person per UTC day, a 429.
+
+        The day's slot is kept for a duplicate address and for any input the rules refuse (an address, a blank
+        name), so neither a probe for a hidden address nor a refused one (both audited) is free (security review
+        ce635929 #2). It is given back for anything else that stops the write.
+        """
+        module = self.get(slug)
+        if ToolGrant.SOURCES not in module.grants:
+            raise ValidationError(f"module {slug} does not use sources", {"code": "no_sources"})
+        held: list[tuple[str, str]] = []  # the (subject, counter) slots this request holds
+
+        def free_held() -> None:
+            for who, counter in held:
+                self._free_slot(slug, who, counter)
+            held.clear()
+
+        try:  # from the first slot on, so a failed take never leaves one held (code review 6615dcd7 #3)
+            auto = self._take_slot(slug, "", "live", MAX_LIVE_PROPOSALS_PER_MODULE, while_on=True)
+            if auto:
+                held.append(("", "live"))
+                if self._take_slot(slug, subject, "live", MAX_LIVE_PROPOSALS_PER_PERSON):
+                    held.append((subject, "live"))
+                else:
+                    free_held()
+                    auto = False
+            if not auto:
+                if not self._take_slot(slug, subject, "waiting", MAX_PENDING_PROPOSALS):
+                    raise ConflictError(
+                        f"You already have {MAX_PENDING_PROPOSALS} sources waiting for approval, the most for one "
+                        "person. Ask an administrator to review them first.",
+                        {"code": "too_many_pending"},
+                    )
+                held.append((subject, "waiting"))
+                if not self._take_slot(slug, "", "waiting", MAX_PENDING_PER_MODULE):
+                    raise ConflictError(
+                        f"This module already has {MAX_PENDING_PER_MODULE} proposals waiting. Try again once an "
+                        "administrator has reviewed them.",
+                        {"code": "too_many_pending"},
+                    )
+                held.append(("", "waiting"))
+            day = self._quota.take(
+                subject,
+                "source_proposal",
+                MAX_PROPOSALS_PER_DAY,
+                f"You have proposed {MAX_PROPOSALS_PER_DAY} sources today (UTC), the most a day. Try again tomorrow.",
+            )
+        except BaseException:
+            free_held()
+            raise
+        try:
+            return self.add_source(
+                slug, name, type_, address, proposed_by=subject, pending=not auto, email=email, auto_approved=auto
+            )
+        except ConflictError as err:
+            free_held()
+            if err.details.get("code") != "duplicate_source":
+                self._give_back(subject, day)
+            raise
+        except ValidationError:
+            free_held()  # the input was refused (and audited): the day's slot is kept
+            raise
+        except BaseException:
+            free_held()
+            self._give_back(subject, day)
+            raise
+
+    def _give_back(self, subject: str, day: str) -> None:
+        try:
+            self._quota.give_back(subject, "source_proposal", day)
+        except Exception:  # the proposal's own error is the one to report
+            log.exception(json.dumps({"event": "quota.give_back_failed", "bucket": "source_proposal"}))
+
+    def decide_proposal(self, slug: str, source_id: str, approve: bool) -> Source | None:
+        """A manager's decision on a pending proposal: approved, it is switched on; rejected, it is deleted.
+        Both are conditioned on it still waiting, so a reject racing an approve cannot delete the live source."""
+        src = self.get_source(slug, source_id)
+        if not src.pending:
+            raise ConflictError("this source is not waiting for approval", {"code": "not_pending"})
+        if not approve:
+            self._hold_heal(slug, src)
+            try:
+                self._t.delete_item(
+                    Key={"pk": f"MODULE#{slug}", "sk": f"SRC#{source_id}"},
+                    ConditionExpression="pending = :t",
+                    ExpressionAttributeValues={":t": True},
+                )
+            except ClientError as err:
+                if err.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+                raise ConflictError("this source is not waiting for approval", {"code": "not_pending"}) from err
+            self._free_slots(slug, src)
+            self._drop_watch(slug, source_id)
+            return None
+        if sum(1 for s in self.list_sources(slug, consistent=True) if not s.pending) >= MAX_SOURCES:
+            raise ConflictError(f"a module can have at most {MAX_SOURCES} sources", {"code": "too_many_sources"})
+        now = iso(self._clock.now())
+        self._hold_heal(slug, src)
+        try:
+            self._t.update_item(
+                Key={"pk": f"MODULE#{slug}", "sk": f"SRC#{source_id}"},
+                # Approved with no instruction: whatever a proposal carried (one stored before proposals lost
+                # the field) would reach the Scout as the administrator's note (security review 31a99ad4 #2).
+                UpdateExpression="SET pending = :f, enabled = :t, updated_at = :now, instruction = :none",
+                ConditionExpression="pending = :t",
+                ExpressionAttributeValues={":f": False, ":t": True, ":now": now, ":none": ""},
+            )
+        except ClientError as err:
+            if err.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+            raise ConflictError("this source is not waiting for approval", {"code": "not_pending"}) from err
+        # It no longer waits. A manager's approval takes none of the auto-approval share (code review ce635929 #5).
+        self._free_slots(slug, src)
+        return replace(src, pending=False, enabled=True, updated_at=now, instruction="")
+
+    def reject_proposals_from(
+        self,
+        slug: str,
+        subject: str,
+        into: list[Source] | None = None,
+        on_reject: Callable[[Source], None] = lambda _source: None,
+    ) -> list[Source]:
+        """Reject every proposal still waiting from one person: the way out when a few readers fill the module's
+        waiting places with junk (security review 6615dcd7 #1, carried over from 31a99ad4). At most
+        MAX_PENDING_PROPOSALS rows; one decided meanwhile is skipped. The rejected proposals, for the audit: each
+        is appended to ``into`` as it goes, so a caller still audits those rejected before an error stopped the
+        rest (code review 71cddecc #4). ``on_reject`` runs as soon as each one is rejected, so a function
+        killed part-way loses at most the row of the proposal it was deciding (code review portleo L2)."""
+        if not subject:
+            raise ValidationError("proposed_by is required")
+        m = self.get(slug)  # 404 for a module that does not exist
+        waiting = [s for s in self.list_sources(slug, consistent=True) if s.pending and s.proposed_by == subject]
+        # Refused only where nothing can wait: a module that lost its sources grant still holds the proposals made
+        # before, and clearing them is what this is for (code review 980617f9 #6).
+        if ToolGrant.SOURCES not in m.grants and not waiting:
+            raise ValidationError(f"module {slug} does not use sources", {"code": "no_sources"})
+        rejected: list[Source] = [] if into is None else into
+        for s in waiting:
+            try:
+                self.decide_proposal(slug, s.id, approve=False)
+            except (ConflictError, NotFoundError):
+                continue  # another manager decided or deleted it first
+            rejected.append(s)
+            on_reject(s)
+        return rejected
 
     def update_source(
         self, slug: str, source_id: str, changes: dict[str, Any], if_instruction: str | None = None
@@ -760,6 +1163,9 @@ class ModuleRepository:
             if not isinstance(value, bool if key == "enabled" else str):
                 raise ValidationError(f"{key} must be {'true or false' if key == 'enabled' else 'a string'}")
         current = self.get_source(slug, source_id)
+        if current.pending and changes.get("enabled") is True:
+            # Switching a proposal on here would leave it marked as waiting while runs read it.
+            raise ConflictError("approve the proposal to switch it on", {"code": "pending_source"})
         if "address" in changes and any(
             s.id != source_id and address_key(s.address) == address_key(changes["address"])
             for s in self.list_sources(slug, consistent=True)
@@ -785,6 +1191,11 @@ class ModuleRepository:
         # read before the update, so a rename racing the scout's cursor move rolled the cursor back
         # and the scout re-processed everything since (CR2-09).
         body = {k: public[k] for k in (*changes, "updated_at")}
+        if current.auto_approved or current.pending:
+            # A manager has now looked at a reader's source, live or waiting: from here it is theirs, and a seed
+            # bundle at its address no longer takes it over (code review 97e84332 M-1, security review 936dfb51
+            # LOW-2).
+            body["reviewed"] = True
         names = {f"#f{i}": k for i, k in enumerate(body)}
         values: dict[str, Any] = {f":v{i}": v for i, v in enumerate(body.values())}
         condition = "attribute_exists(pk)"
@@ -856,10 +1267,58 @@ class ModuleRepository:
         return self._source_from_item(res["Item"])
 
     def delete_source(self, slug: str, source_id: str) -> None:
-        self.get_source(slug, source_id)
-        self._t.delete_item(Key={"pk": f"MODULE#{slug}", "sk": f"SRC#{source_id}"})
+        self._hold_heal(slug, self.get_source(slug, source_id))
+        old = self._t.delete_item(Key={"pk": f"MODULE#{slug}", "sk": f"SRC#{source_id}"}, ReturnValues="ALL_OLD").get(
+            "Attributes"
+        )
+        if old:  # only the delete that removed it gives its proposal slots back, never two racing ones
+            self._free_slots(slug, self._source_from_item(old))
         # Its watch checkpoint and inbox go with it (modules/watch.py keys).
-        self._t.delete_item(Key={"pk": f"WATCH#{slug}", "sk": f"SRC#{source_id}"})
+        self._drop_watch(slug, source_id)
+
+    def delete_unreviewed(self, slug: str, source_id: str) -> Source:
+        """Delete a reader's source no manager has touched: a proposal still waiting, or one auto-approval let in
+        that is still on, with no instruction; either with no edit (``reviewed``, set by ``update_source``). The
+        seed takes such a source over when a bundle lists its address, and audits the row returned. Checked in
+        the delete itself, so a manager's save, decision or approval between the seed's read and this call
+        keeps the source (code review 97e84332 M-2, security review 936dfb51 LOW-2). ConflictError
+        ``source_reviewed`` when it no longer qualifies; NotFoundError when it is gone, so a delete that
+        raced this one is not counted as the seed's (code review 97e84332 L-1)."""
+        src = self.get_source(slug, source_id)
+        self._hold_heal(slug, src)
+        try:
+            old = self._t.delete_item(
+                Key={"pk": f"MODULE#{slug}", "sk": f"SRC#{source_id}"},
+                ConditionExpression=(
+                    # A stored false counts as not reviewed (code review 936dfb51 LOW-2); an administrator's source,
+                    # with no proposer, never qualifies (ported from Leo a48e2c10 N2).
+                    "attribute_exists(proposed_by) AND proposed_by <> :e"
+                    " AND (attribute_not_exists(reviewed) OR reviewed = :f) AND (pending = :t OR (auto_approved = :t"
+                    " AND (attribute_not_exists(enabled) OR enabled = :t)"
+                    " AND (attribute_not_exists(pending) OR pending = :f)"
+                    " AND (attribute_not_exists(instruction) OR instruction = :e)))"
+                ),
+                ExpressionAttributeValues={":t": True, ":f": False, ":e": ""},
+                ReturnValues="ALL_OLD",
+            )["Attributes"]
+        except ClientError as err:
+            if err.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+            self.get_source(slug, source_id)  # NotFoundError when it was deleted meanwhile
+            raise ConflictError("a manager has reviewed this source", {"code": "source_reviewed"}) from err
+        gone = self._source_from_item(old)
+        self._free_slots(slug, gone)
+        self._drop_watch(slug, source_id)
+        return gone
+
+    def _drop_watch(self, slug: str, source_id: str) -> None:
+        """The watch checkpoint of a source already deleted. Best effort: once the row is gone the caller has done
+        what it was asked, so a throttle here must not turn it into an error that loses the caller's audit row
+        (code review 980617f9 #2). A checkpoint left behind belongs to no source and is never read again."""
+        try:
+            self._t.delete_item(Key={"pk": f"WATCH#{slug}", "sk": f"SRC#{source_id}"})
+        except Exception:
+            log.exception(json.dumps({"event": "sources.watch_not_dropped", "source": source_id}))
 
     def update_cursor(self, slug: str, source_id: str, cursor: str) -> Source:
         if len(cursor) > 2000:
