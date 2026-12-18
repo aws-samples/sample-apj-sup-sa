@@ -314,6 +314,9 @@ def test_the_kill_switch_can_be_thrown_when_its_state_cannot_be_read(
         raise RuntimeError("timeout")
 
     monkeypatch.setattr(ctx.modules, "andon", unreadable)
+    # A malformed body is refused before the read, so it logs no read failure (code review 955417b0 N-1).
+    assert api.call("PUT", "/api/andon", {"genai_enabled": "yes"})[0] == 400
+    assert "andon.before_unreadable" not in caplog.text
     s, st, _ = api.call("PUT", "/api/andon", {"genai_enabled": False, "reason": "incident 43"})
     assert s == 200 and st["genai_enabled"] is False
     assert "andon.before_unreadable" in caplog.text

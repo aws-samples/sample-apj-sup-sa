@@ -1523,6 +1523,8 @@ def build_router(ctx: Any) -> Router:
         b = Body(req.json())
         b.only("genai_enabled", "reason")
         reason = b.opt_text("reason", 500)
+        # Validate the whole body before reading, so a malformed request costs no read (code review 955417b0 N-1).
+        enabled = b.flag("genai_enabled")
         # An admin can always throw the switch: a state that cannot be read is audited as unknown, not a
         # 500 that leaves AI on during an incident (code review 599d5734 N-2).
         try:
@@ -1530,7 +1532,7 @@ def build_router(ctx: Any) -> Router:
         except Exception:
             log.exception(json.dumps({"event": "andon.before_unreadable"}))
             before = None
-        state = ctx.modules.set_andon(b.flag("genai_enabled"), reason, p.actor)
+        state = ctx.modules.set_andon(enabled, reason, p.actor)
         audit(
             p,
             "andon.set",
