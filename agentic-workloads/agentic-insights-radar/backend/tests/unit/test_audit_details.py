@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """The audit row's details stay readable when JSON escapes a reader's non-ASCII text six-fold."""
 
 import json

@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """Each vector index turns its own hit score back into the cosine similarity (code review c7ab7a93 M2)."""
 
 from __future__ import annotations

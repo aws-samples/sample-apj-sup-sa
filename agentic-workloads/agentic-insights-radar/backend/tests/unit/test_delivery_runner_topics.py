@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """The sender hands its time before the send reserve to the topic judge (code review b0a3d890 #1, #3)."""
 
 from __future__ import annotations

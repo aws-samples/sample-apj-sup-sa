@@ -38,7 +38,7 @@ are relative to the repository root. The threat model is in [threat-model.md](th
 | AWS Budgets (optional) | The account's monthly cost | n/a | HTTPS | Notifies the alarm topic at 80% actual and 100% forecast | n/a | No | none |
 | AWS Backup (optional) | Daily recovery points of both tables and the assets bucket, 120 days | Vault encrypted with the data key | HTTPS | AWS Backup's service role with its own managed backup and restore policies | CloudTrail | No | cdk-nag IAM4 (AWS Backup service-role policies) |
 | AWS X-Ray | Traces of Lambda and Step Functions | AWS managed | HTTPS | Write-only tracing permissions added by CDK | X-Ray | No | cdk-nag IAM5 (`Resource::*`) |
-| AWS IAM | Roles for 9 functions, 2 runtimes, the knowledge base, the gateway and CDK helpers | n/a | n/a | One role per component; no policy grants every action (tested in `infra/tests/test_stack.py`) | CloudTrail | n/a | cfn_nag W12, W76; cdk-nag IAM4, IAM5 (IAM4 only for CDK `BucketDeployment` and `AwsCustomResource`, and `AWSLambdaVPCAccessExecutionRole` on the functions in the VPC) |
+| AWS IAM | Roles for 10 functions, 2 runtimes, the knowledge base, the gateway and CDK helpers | n/a | n/a | One role per component; no policy grants every action (tested in `infra/tests/test_stack.py`) | CloudTrail | n/a | cfn_nag W12, W76; cdk-nag IAM4, IAM5 (IAM4 only for CDK `BucketDeployment` and `AwsCustomResource`, and `AWSLambdaVPCAccessExecutionRole` on the functions in the VPC) |
 
 ## Scanner suppressions
 

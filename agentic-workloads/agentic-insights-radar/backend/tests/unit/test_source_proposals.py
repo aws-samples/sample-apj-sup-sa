@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """A reader's source proposals (the internal radar's /sources): stored switched off until a manager decides, capped
 per person, live at once when the module auto-approves."""
 

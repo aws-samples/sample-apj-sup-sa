@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """The digest's topic window runs TOPIC_INDEX_LAG behind the lists' window (code review 4ff7d95d #3)."""
 
 from insights_radar.insights.digest import TOPIC_INDEX_LAG, _lagged

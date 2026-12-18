@@ -194,7 +194,9 @@ def sweep(event: dict[str, Any], context: Any, ctx: Any = None) -> dict[str, Any
         "abandoned_uploads": abandoned or 0,
         "nodes_deleted": deleted or 0,
         "dedupes_expired": expired or 0,
-        "genai_disabled": disabled,
+        # A failed andon step (the metric could not be published) returns None: report it as off, like a
+        # state that cannot be read, so the result stays a bool (code review d6305c02 N2).
+        "genai_disabled": disabled is not False,
     }
     log.info(
         json.dumps(

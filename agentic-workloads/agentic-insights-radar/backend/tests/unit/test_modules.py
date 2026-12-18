@@ -394,6 +394,18 @@ def test_andon_fails_closed_on_read_error(repo: ModuleRepository, monkeypatch: p
     assert not repo.andon().genai_enabled
 
 
+@pytest.mark.parametrize("stored", ["false", "true", 1, 0, None])
+def test_andon_counts_only_a_stored_true_as_on(repo: ModuleRepository, ops_table: Any, stored: Any) -> None:
+    """The API writes a boolean; anything else in the item (a hand edit, the string "false") reads as off."""
+    item: dict[str, Any] = {"pk": "ANDON", "sk": "STATE"}
+    if stored is not None:
+        item["genai_enabled"] = stored
+    ops_table.put_item(Item=item)
+    assert repo.andon().genai_enabled is False
+    repo.set_andon(True, None, "u")
+    assert repo.andon().genai_enabled is True
+
+
 # ---- service ----------------------------------------------------------------------------
 
 

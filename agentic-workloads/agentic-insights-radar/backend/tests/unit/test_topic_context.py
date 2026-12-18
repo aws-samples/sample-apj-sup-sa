@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """The service context's topic-watch services: the matcher, the judge's switches, and a context without topics."""
 
 from __future__ import annotations

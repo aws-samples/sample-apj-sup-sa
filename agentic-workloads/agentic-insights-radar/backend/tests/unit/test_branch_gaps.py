@@ -141,7 +141,10 @@ def test_sweep_without_knowledge_base_or_finished_ingestion(ctx: TestContext) ->
 
 
 def test_every_sweep_reports_the_kill_switch_while_it_is_off(
-    ctx: TestContext, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ctx: TestContext,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def published() -> list[Any]:
         lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x.startswith('{"_aws"')]
@@ -184,6 +187,16 @@ def test_every_sweep_reports_the_kill_switch_while_it_is_off(
     with pytest.raises(Killed):
         workers.sweep({}, None, ctx)
     assert published() == [("AgenticInsightsRadar/air", 1)]
+
+    # A metric that cannot be published fails the andon step, and the sweep still reports a bool: off,
+    # even while the switch itself reads on (port Leo 6f762c27, code review d6305c02 N2).
+    def emit_fails(*args: Any) -> None:
+        raise OSError("stdout closed")
+
+    del ctx.modules.andon  # the real reader again: AI on
+    ctx.module_service.sweep = lambda: []  # type: ignore[method-assign]
+    monkeypatch.setattr(workers, "_emit_metric", emit_fails)
+    assert workers.sweep({}, None, ctx)["genai_disabled"] is True
 
 
 def test_tool_branches_without_optional_inputs(ctx: TestContext) -> None:

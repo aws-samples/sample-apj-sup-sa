@@ -1756,8 +1756,10 @@ class ModuleRepository:
         item = res.get("Item")
         if not item:
             return AndonState(True, None, None, None)
+        # Only a stored boolean true is on: a hand-edited item holding the string "false" (truthy) or a
+        # number must not switch AI back on (security review 5c5b42ac).
         return AndonState(
-            bool(item.get("genai_enabled", False)), item.get("reason"), item.get("updated_by"), item.get("updated_at")
+            item.get("genai_enabled") is True, item.get("reason"), item.get("updated_by"), item.get("updated_at")
         )
 
     def set_andon(self, enabled: bool, reason: str | None, actor: str) -> AndonState:
