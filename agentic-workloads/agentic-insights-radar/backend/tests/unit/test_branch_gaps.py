@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from typing import Any
 
 import boto3
 import pytest
+from botocore.exceptions import ReadTimeoutError
 
 from insights_radar.api import workers
 from insights_radar.api.app import Application
@@ -135,6 +138,85 @@ def test_sweep_without_knowledge_base_or_finished_ingestion(ctx: TestContext) ->
     assert workers.sweep({}, None, ctx)["documents_marked"] == 0
     ctx.knowledge = None  # type: ignore[assignment]
     assert workers.sweep({}, None, ctx)["documents_marked"] == 0
+
+
+def test_every_sweep_reports_the_kill_switch_while_it_is_off(
+    ctx: TestContext,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    emit = workers._emit_metric
+
+    def published() -> list[Any]:
+        lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x.startswith('{"_aws"')]
+        return [
+            (x["_aws"]["CloudWatchMetrics"][0]["Namespace"], x["GenAiDisabled"]) for x in lines if "GenAiDisabled" in x
+        ]
+
+    assert workers.sweep({}, None, ctx)["genai_disabled"] is False
+    assert published() == []  # no namespace, no metric
+    ctx.settings = replace(ctx.settings, metrics_namespace="AgenticInsightsRadar/air")
+    assert workers.sweep({}, None, ctx)["genai_disabled"] is False
+    assert published() == [("AgenticInsightsRadar/air", 0)]
+    ctx.modules.set_andon(False, "incident", "user:a")
+    assert workers.sweep({}, None, ctx)["genai_disabled"] is True
+    assert workers.sweep({}, None, ctx)["genai_disabled"] is True  # a state, raised for as long as it is off
+    assert published() == [("AgenticInsightsRadar/air", 1)] * 2
+    ctx.modules.set_andon(True, None, "user:a")
+    assert workers.sweep({}, None, ctx)["genai_disabled"] is False
+    assert published() == [("AgenticInsightsRadar/air", 0)]
+
+    # A read that fails in any way (a botocore timeout is not a ClientError) counts as off and is logged
+    # (code review cb7381a7 M2).
+    def unreadable(cached: bool = False) -> Any:
+        raise ReadTimeoutError(endpoint_url="https://dynamodb.us-east-1.amazonaws.com")
+
+    ctx.modules.andon = unreadable  # type: ignore[method-assign]
+    assert workers.sweep({}, None, ctx)["genai_disabled"] is True
+    assert published() == [("AgenticInsightsRadar/air", 1)]
+    assert "sweep.andon_unreadable" in caplog.text
+
+    # It is reported first: a later step that ends the sweep outright (a Lambda timeout) still finds it
+    # published (code review c45f4d4f M-b).
+    class Killed(BaseException):
+        pass
+
+    def dispatch_killed() -> Any:
+        raise Killed()
+
+    ctx.module_service.sweep = dispatch_killed  # type: ignore[method-assign]
+    with pytest.raises(Killed):
+        workers.sweep({}, None, ctx)
+    assert published() == [("AgenticInsightsRadar/air", 1)]
+
+    # A metric that cannot be published is logged, and the sweep reports the state it read in its
+    # result (port Leo 6f762c27; code review f9f0706a L1, L2; 6be327b4 NIT).
+    def emit_fails(*args: Any) -> None:
+        raise OSError("stdout closed")
+
+    del ctx.modules.andon  # the real reader again
+    assert ctx.modules.andon().genai_enabled is True
+    ctx.module_service.sweep = lambda: []  # type: ignore[method-assign]
+    monkeypatch.setattr(workers, "_emit_metric", emit_fails)
+    caplog.clear()
+    assert workers.sweep({}, None, ctx)["genai_disabled"] is False
+    assert "sweep.andon_unpublished" in caplog.text
+    ctx.modules.set_andon(False, "incident", "user:a")
+    assert workers.sweep({}, None, ctx)["genai_disabled"] is True
+
+    # A step that fails outright still reports a bool: off (code review d6305c02 N2). The real emitter is
+    # back, so a GenAiDisabled metric from any other step would show (port Leo e7cc6fd8; code review
+    # 8e9ded41 L1).
+    def andon_step_fails(c: Any) -> bool:
+        raise RuntimeError("a step that fails")
+
+    ctx.modules.set_andon(True, None, "user:a")
+    monkeypatch.setattr(workers, "_emit_metric", emit)
+    capsys.readouterr()
+    monkeypatch.setattr(workers, "_report_andon", andon_step_fails)
+    assert workers.sweep({}, None, ctx)["genai_disabled"] is True
+    assert published() == []
 
 
 def test_tool_branches_without_optional_inputs(ctx: TestContext) -> None:

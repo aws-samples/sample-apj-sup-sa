@@ -19,6 +19,7 @@ import itertools
 import json
 import re
 import threading
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -3013,11 +3014,23 @@ def test_l5_two_racing_creates_keep_one(w: World) -> None:
         w.later(seconds=1)
     service, subject, viewer = w.ctx.deliveries, w.subject("viewer"), w.people["viewer"]
     real = service.for_user
-    counted, recounted = threading.Barrier(2, timeout=20), threading.Barrier(2, timeout=20)
+    # The timeout only stops a hang. Under the full suite with coverage one thread can reach a barrier about
+    # 20 seconds after the other; a 20-second barrier then timed out in the waiting thread and broke, and the
+    # creates recorded BrokenBarrierError instead of their outcomes.
+    counted, recounted = threading.Barrier(2, timeout=120), threading.Barrier(2, timeout=120)
+    calls: list[bool] = []  # each create must count and recount through for_user, or the race is not forced
 
     def in_step(subj: str, *, consistent: bool = False) -> list[Any]:
-        (recounted if consistent else counted).wait()
-        return real(subj, consistent=consistent)
+        calls.append(consistent)
+        if consistent:
+            recounted.wait()
+            return real(subj, consistent=True)
+        # The first count reads before it waits, so both creates see the same 4 rows. Waiting first only lined
+        # up the starts of the reads: one create could then read, write and recount before the other read, so
+        # the other saw 5, was refused without a recount, and left the first alone at the recount barrier.
+        rows = real(subj)
+        counted.wait()
+        return rows
 
     outcomes: list[str] = []
 
@@ -3035,14 +3048,36 @@ def test_l5_two_racing_creates_keep_one(w: World) -> None:
             outcomes.append("refused")
         except Exception as err:  # recorded, so a failure names its cause rather than a missing outcome
             outcomes.append(f"error: {type(err).__name__}: {err}")
+            # Frees the other create at once instead of after its 120-second barrier timeout; it then records
+            # BrokenBarrierError beside this create's real error.
+            counted.abort()
+            recounted.abort()
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(service, "for_user", in_step)
-        threads = [threading.Thread(target=one) for _ in range(2)]
+        threads = [threading.Thread(target=one, daemon=True) for _ in range(2)]
         for t in threads:
             t.start()
+        # One shared wait, so a hang costs 300 s rather than 300 s per thread. Two 120-second barriers end a
+        # barrier hang within 240 s on their own; the rest is slack for a late second barrier.
+        deadline = time.monotonic() + 300
         for t in threads:
-            t.join(30)
+            t.join(max(0.0, deadline - time.monotonic()))
+        hung = any(t.is_alive() for t in threads)
+        # Frees a thread still waiting at a barrier. A thread hung inside the real count or the write is not
+        # freed: the failure message counts it, as it may run on into later tests.
+        counted.abort()
+        recounted.abort()
+        for t in threads:
+            t.join(10)
+        stuck = sum(t.is_alive() for t in threads)
+        assert not hung, f"a racing create hung past the 300-second deadline ({stuck} still running after the abort)"
+    errors = [o for o in outcomes if o.startswith("error:")]
+    assert not errors, f"a racing create failed: {errors} (calls={calls})"
+    assert sorted(calls) == [False, False, True, True], (
+        f"create no longer counts and recounts through for_user once each, so the race is not forced"
+        f" (calls={calls}, outcomes={outcomes})"
+    )
     assert sorted(outcomes) == ["created", "refused"]
     assert len(service.for_user(subject)) == 5
 
@@ -3275,6 +3310,30 @@ def test_c14_a_bounce_during_a_send_is_shown_from_suppressed(w: World, monkeypat
     assert stored.suppressed is True and stored.to_public()["suppressed"] is True
 
 
+def test_a_scheduled_send_hands_its_run_time_to_the_topic_section(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Code review 661a9922 L2: deliver -> prepare -> _topic_section carries the sender's remaining time, so the
+    judge's deadline is not switched off by a dropped argument."""
+    from insights_radar.insights.delivery_runner import DeliveryRunner
+
+    did = ready(w, "email")
+    subject = w.subject("viewer")
+    seen: list[Any] = []
+    real = DeliveryRunner._topic_section
+
+    def record(self: DeliveryRunner, *a: Any, **kw: Any) -> Any:
+        # By keyword or by position (the fifth), so a change to how it is passed fails on the value, not a TypeError.
+        seen.append(kw["remaining_ms"] if "remaining_ms" in kw else a[-1] if len(a) == 5 else None)
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(DeliveryRunner, "_topic_section", record)
+
+    def left() -> int:
+        return 200_000
+
+    w.ctx.delivery_runner.deliver(subject, did, remaining_ms=left)
+    assert seen == [left]
+
+
 def test_c14_a_complaint_while_the_digest_is_built_stops_the_send(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """Scan cycle 14: the row is read again just before sending, so no mail goes to an address that just
     complained."""
@@ -3283,8 +3342,8 @@ def test_c14_a_complaint_while_the_digest_is_built_stops_the_send(w: World, monk
     runner = w.ctx.delivery_runner
     real = runner.prepare
 
-    def complain_while_building(d: Any) -> Any:
-        p = real(d)
+    def complain_while_building(d: Any, remaining_ms: Any = None) -> Any:
+        p = real(d, remaining_ms)
         w.ctx.deliveries.switch_off(subject, did, suppress=True, reason="the digest was reported as spam")
         return p
 
@@ -3373,8 +3432,8 @@ def test_c15_send_test_now_does_not_mail_an_address_that_just_complained(
     runner = w.ctx.delivery_runner
     real = runner.prepare
 
-    def complain_while_building(d: Any) -> Any:
-        p = real(d)
+    def complain_while_building(d: Any, remaining_ms: Any = None) -> Any:
+        p = real(d, remaining_ms)
         w.ctx.deliveries.switch_off(subject, did, suppress=True, reason="the digest was reported as spam")
         return p
 
@@ -3430,8 +3489,8 @@ def test_c16_a_test_send_on_a_delivery_deleted_meanwhile_says_so(w: World, monke
     runner = w.ctx.delivery_runner
     real = runner.prepare
 
-    def delete_while_building(d: Any) -> Any:
-        p = real(d)
+    def delete_while_building(d: Any, remaining_ms: Any = None) -> Any:
+        p = real(d, remaining_ms)
         w.ctx.deliveries.delete(subject, did)
         return p
 

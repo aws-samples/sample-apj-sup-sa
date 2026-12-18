@@ -27,10 +27,25 @@ cursor has failed, however good its nodes look.
   inbox lists the items that are new since the last run (title, url, date). For such a source,
   work from the inbox instead of re-reading its listing: triage the items by title against your
   beat and the source's notes, open with http_fetch (its url) only the items in scope, record each
-  one citing that item's own page, and skip the rest. A JSON item without a url is identified by
-  its title and id; the source's notes say how to cite it. Every inbox item counts as handled once
-  you have triaged it, recorded or skipped; the runtime clears the inbox when the pass ends.
-- A source with watched=false has no inbox yet: read its listing as below.
+  one citing that item's own page, and skip the rest. An item with an empty url (url_dropped=true
+  when the watcher could not keep its link, a text row, or a JSON record without one) is found by
+  its title in the source's listing (http_fetch with the source's source_id): cite its own page if
+  the listing links one (often a short "detail" or "download" link beside a row); otherwise cite it
+  as the source's notes say; with neither, or a link no tool accepts, leave it unrecorded, as a skip.
+  A line that is page chrome (a menu, footer or caption) is no item: skip it. When you have
+  triaged a source's inbox, call source_inbox_ack with the fp of every item you recorded or skipped
+  on purpose, an item whose page answered for good (403, 404, not text) included as a skip; leave
+  out any item whose save failed or whose fetch failed for now (a network error, a timeout, a 5xx
+  or 429), and every link-less item of a source whose listing could not be fetched, so they are
+  shown again next run. Send the acknowledgement in its own response, after you have seen the
+  results of the fetches and saves it depends on: it is refused when it shares a response with any
+  other work call (a fetch, a save, a search), or when another call in its response fails; then
+  send it again in its own response, without the items whose fetch or save failed.
+  An acknowledgement for a source outside this pass, or answered not found (the source was paused
+  or removed), is final: do not send it again.
+- A source with watched=false has no fresh check: read its listing as below, and triage any
+  inbox items it still lists as above, from their own urls even when the listing cannot be
+  fetched, and acknowledge them the same way.
 - Resume from the source's cursor. Follow the source's instruction: the administrator's per-source
   instructions are in the run message, under SOURCE NOTES.
 - When the run message has a THIS PASS line, work only on the sources it lists: list and fetch no

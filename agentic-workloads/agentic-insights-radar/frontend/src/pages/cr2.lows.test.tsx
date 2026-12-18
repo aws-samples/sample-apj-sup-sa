@@ -178,7 +178,7 @@ describe('CR2-F18: product polling restarts with new work', () => {
     const after = reads();
     await vi.advanceTimersByTimeAsync(3 * PRODUCT_POLL_MS);
     expect(reads()).toBeGreaterThan(after + 1); // watching the new crawl
-  });
+  }, 60_000); // fake-timer polling over many renders: seconds alone, past 20 s on a loaded box under coverage
 });
 
 describe('SR2-F01: a bare URL with a query string is not a live link', () => {

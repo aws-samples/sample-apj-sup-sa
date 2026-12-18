@@ -61,6 +61,10 @@ ROUTES: list[tuple[str, str, Any, str | None]] = [
     ("POST", f"/api/modules/{MODULE}/sources", {}, "module"),
     ("PATCH", f"/api/modules/{MODULE}/sources/{SID}", {"enabled": False}, "module"),
     ("DELETE", f"/api/modules/{MODULE}/sources/{SID}", None, "module"),
+    ("POST", f"/api/modules/{MODULE}/sources/{SID}/decision", {"approve": "maybe"}, "module"),
+    ("PUT", f"/api/modules/{MODULE}/sources/auto-approve", {"on": "maybe"}, "module"),
+    ("POST", f"/api/modules/{MODULE}/sources/proposals", {"type": "ftp"}, "read"),
+    ("POST", f"/api/modules/{MODULE}/sources/proposals/reject", {"proposed_by": ""}, "module"),
     ("GET", "/api/andon", None, None),  # whether AI is on is public to users; who switched it is not
     ("PUT", "/api/andon", {"genai_enabled": "maybe"}, "andon"),
     ("GET", "/api/graph/schema", None, "read"),

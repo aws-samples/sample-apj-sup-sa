@@ -173,3 +173,14 @@ def test_sources_are_ascii_only() -> None:
     files = [*(base / "src").rglob("*.py"), *(base / "tests").rglob("*.py")]
     offenders = [str(p) for p in files if any(ord(c) > 127 for c in p.read_text("utf-8"))]
     assert offenders == []
+
+
+def test_parse_iso_answers_a_time_with_no_utc_value_as_a_bad_timestamp() -> None:
+    """Code review leo-relevance r94 #1: every caller catches ValueError, so OverflowError never escapes."""
+    import pytest
+
+    from insights_radar.core.clock import parse_iso
+
+    with pytest.raises(ValueError, match="no UTC time"):
+        parse_iso("0001-01-01T00:00:00+01:00")
+    assert parse_iso("2026-10-26T10:00:00z").hour == 10

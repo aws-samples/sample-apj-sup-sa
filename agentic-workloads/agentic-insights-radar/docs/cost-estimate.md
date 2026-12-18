@@ -50,14 +50,14 @@ the use; Amazon Bedrock model tokens are the rest, capped by the per-module and 
 | AWS WAF | 1 web ACL | $5.00 per web ACL per month | 5.00 |
 | AWS WAF | 4 rules: the rate-based rule and 3 AWS managed rule groups (each counts as one rule) | $1.00 per rule per month | 4.00 |
 | AWS KMS | 2 customer managed keys (data key, run-token HMAC key) | $1.00 per key per month | 2.00 |
-| Amazon CloudWatch | 45 standard-resolution alarms (2 for each of 9 functions, 9 for runs, queues, the indexer's backlog and failures, the API and the workspace rate ceiling, 4 for the two agent tool gates' function URLs, 10 for the two runtimes, 1 for the account's AgentCore sessions, 1 for the web-search gateway, 2 for the edge in a `us-east-1` deployment) reading 49 metrics: the four rate alarms (the HTTP API's and the two tool gates' 4xx rates, CloudFront's 5xx rate) each read two; and 1 dashboard | $0.10 per alarm metric per month; the first 3 dashboards in an account are free | 4.90 |
+| Amazon CloudWatch | 56 standard-resolution alarms (2 for each of 10 functions, 10 for runs, queues, the indexer's backlog and failures, the API, the workspace rate ceiling and the kill switch, 4 for the two agent tool gates' function URLs, 10 for the two runtimes, 1 for the account's AgentCore sessions, 1 for the web-search gateway, 2 for the edge in a `us-east-1` deployment, 8 for the CloudTrail detections) reading 60 metrics: the four rate alarms (the HTTP API's and the two tool gates' 4xx rates, CloudFront's 5xx rate) each read two; and 1 dashboard | $0.10 per alarm metric per month; the first 3 dashboards in an account are free | 6.00 |
 | AWS Lambda | `Sweep` every 5 minutes: 8,640 invocations at 1 GB for about 2 s; `Indexer` every minute: 43,200 invocations at 1 GB for about 1 s | $0.0000133334 per GB-second (arm64), $0.20 per million requests | 0.84 |
 | Amazon DynamoDB, CloudWatch Logs | The sweep's reads and log lines | see below | 0.05 |
 | Amazon Neptune Serverless | The knowledge graph's floor: 1 NCU (about 2 GiB) x 720 hours. The cluster scales up to 16 NCU for module runs and back | $0.1608 per NCU-hour | 115.78 |
 | Amazon OpenSearch Serverless | The search collection's floor with standby replicas off: 0.5 OCU indexing and 0.5 OCU search x 720 hours | $0.24 per OCU-hour | 172.80 |
 | Amazon VPC | 1 NAT gateway (the VPC functions' egress to AWS APIs) x 720 hours | $0.045 per hour | 32.40 |
 | Amazon VPC | The OpenSearch Serverless VPC endpoint, in 2 Availability Zones x 720 hours | $0.01 per endpoint-hour per Availability Zone | 14.40 |
-| **Fixed total** | | | **about 352** |
+| **Fixed total** | | | **about 353** |
 
 Amazon Cognito, AgentCore, Step Functions and API Gateway have no charge while idle.
 Outside `us-east-1` the edge stack adds one more KMS key for its WAF log ($1.00 a month).
@@ -165,7 +165,7 @@ Rounded by group, the typical month is:
 | AgentCore web search | 5 (3 per run) | 17 | 34 (20 per run) |
 | AgentCore Runtime, Memory, Gateway, tools | 9 | 14 | 30 |
 | Guardrails (content and sensitive information filters) | 4 | 8 | 20 |
-| Fixed costs (Neptune, OpenSearch Serverless and VPC floors included) | 352 | 352 | 352 |
+| Fixed costs (Neptune, OpenSearch Serverless and VPC floors included) | 353 | 353 | 353 |
 | Neptune and OpenSearch Serverless above their floors | 15 (0.1 NCU, 10 OCU-hours) | 35 | 69 (0.5 NCU, 40 OCU-hours) |
 | Other usage | 5 | 7 | 16 |
 | **Total (rounded)** | **about 480** | **about 670** | **about 1,500** |

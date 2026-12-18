@@ -19,6 +19,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import timedelta
 from typing import Any, cast
 from urllib.parse import parse_qs, urlencode
 
@@ -27,14 +28,16 @@ from botocore.exceptions import ClientError
 from insights_radar.api.agent_tools import AgentTools, run_module
 from insights_radar.api.body import Body
 from insights_radar.api.http import Request, Response, Router, ok
-from insights_radar.core.clock import parse_iso
+from insights_radar.core.clock import iso, parse_iso
 from insights_radar.core.defang import Defang
 from insights_radar.core.errors import (
     AccountDisabledError,
     ConflictError,
+    DomainError,
     ForbiddenError,
     NoAccountError,
     NotFoundError,
+    RateLimitedError,
     UnauthorizedError,
     UnsubscribeRetryError,
     UnsubscribeUnavailableError,
@@ -66,8 +69,9 @@ from insights_radar.insights.delivery import (
 )
 from insights_radar.insights.delivery_runner import UNSUBSCRIBE_PATH, digest_total, nothing_sent
 from insights_radar.insights.delivery_transport import ALIAS_RE, TransientDeliveryError, UnsubscribeTokens
-from insights_radar.insights.digest import custom_lists, reader_view
+from insights_radar.insights.digest import FIRST_DIGEST_DAYS, custom_lists, reader_view
 from insights_radar.insights.service import UPCOMING_DAYS, AttrQuery, InsightKind, Sort
+from insights_radar.insights.topics import MAX_TOPICS, PER_TOPIC, parse_simulate, topic_watches
 from insights_radar.modules.attributes import AttributeSchema, parse_schema
 from insights_radar.modules.catalog import ModelCatalog
 from insights_radar.modules.model import (
@@ -247,6 +251,19 @@ def _node_id(params: dict[str, str]) -> str:
     return node_id
 
 
+_TOPIC_ID = re.compile(r"[0-9a-f]{16}")
+
+
+def _topic_id(raw: str) -> str:
+    if not _TOPIC_ID.fullmatch(raw):
+        raise NotFoundError("no such topic watch")
+    return raw
+
+
+def _topic_row(n: Any) -> dict[str, Any]:
+    return {"id": n.id, "type": n.type.value, "title": n.title, "summary": n.summary[:300], "updated_at": n.updated_at}
+
+
 def _entries(raw: list[Any]) -> list[RadarEntry]:
     out = []
     for i, e in enumerate(raw, 1):
@@ -306,6 +323,27 @@ def _module_delta(before: ModuleDefinition, after: ModuleDefinition) -> dict[str
 
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+# Refusals that record no attempt at an address, so they are not audited: a cap, and a module that takes no
+# sources (security review 31a99ad4 #3, ce635929 #2). A module that does not exist is a NotFoundError.
+_UNAUDITED_CODES = frozenset({"too_many_pending", "too_many_sources", "no_sources"})
+
+
+def _proposal_audit(name: str, stype: Any, address: str) -> dict[str, Any]:
+    """What a proposal named, as ``source.delete`` records it: the address only in its audit form, plus its
+    scheme and port (``UrlGuard.audit_fields``, which the seed's rows share)."""
+    return {"name": name[:200], "type": getattr(stype, "value", stype), **UrlGuard.audit_fields(address)}
+
+
+def _decided_proposal_audit(s: Any, **extra: Any) -> dict[str, Any]:
+    """The row of a proposal already approved or deleted: an odd legacy row whose details cannot be built still
+    gets one, with who and which, since the change is made either way (security review portleo2 LOW-2; portleo3
+    L2 for the single decision)."""
+    try:
+        return {**_proposal_audit(s.name, s.type, s.address), "proposed_by": s.proposed_by, **extra}
+    except Exception:
+        return {"id": s.id, "proposed_by": s.proposed_by, **extra, "error": "details"}
 
 
 def _source_delta(before: Any, after: Any) -> dict[str, Any]:
@@ -1075,9 +1113,14 @@ def build_router(ctx: Any) -> Router:
         m = ctx.modules.get(req.path_params["slug"])
         progress = ctx.modules.progress(m.slug)
         snap = ctx.modules.budget(m.slug, m.daily_token_budget)
+        # Whether a proposal goes live at once: the Propose form says so, and a manager's switch shows when the
+        # module's share for proposals is used up (code review ce635929 #5). Here only, not on the module list,
+        # which would pay a read per module for it (code review 6615dcd7 #5).
+        proposals = {"proposals": ctx.modules.proposals_state(m.slug)} if ToolGrant.SOURCES in m.grants else {}
         return ok(
             {
                 **module_view(m, p),
+                **proposals,
                 "budget": {"consumed": snap.consumed, "limit": snap.limit, "state": snap.state.value},
                 "progress": {
                     "last_processed_at": progress.last_processed_at,
@@ -1250,7 +1293,7 @@ def build_router(ctx: Any) -> Router:
         if raw is not None:
             try:
                 value = parse_iso(raw)
-            except (ValueError, OverflowError) as err:  # OverflowError: year 1 with an offset
+            except ValueError as err:  # parse_iso answers a time with no UTC value so too (code review r95 #4)
                 raise ValidationError("last_processed_at must be an RFC 3339 timestamp or null") from err
         before = ctx.modules.progress(req.path_params["slug"]).last_processed_at
         progress = ctx.module_service.reset_progress(req.path_params["slug"], value)
@@ -1280,11 +1323,19 @@ def build_router(ctx: Any) -> Router:
         Policy.require(p, Action.READ)
         manager = Policy.allows(p, Action.MODULE_MANAGE)
         ctx.modules.get(req.path_params["slug"])  # a typo is a 404, not an empty list
-        items = [s.to_public() for s in ctx.modules.list_sources(req.path_params["slug"])]
+        # Consistent: the admin page lists again right after a save (code review leo-relevance r55 #4).
+        items = [s.to_public() for s in ctx.modules.list_sources(req.path_params["slug"], consistent=True)]
         if not manager:  # an address can carry an API key; instructions and cursors are configuration
-            items = [{k: s[k] for k in SOURCE_SUMMARY} for s in items]
+            # Someone else's proposal is theirs and the managers' business; your own shows with its address,
+            # which you typed, so you can see what waits (CTR /sources).
+            mine = [
+                {**{k: s[k] for k in SOURCE_SUMMARY}, "address": s["address"], "pending": True}
+                for s in items
+                if s["pending"] and s["proposed_by"] == p.subject
+            ]
+            items = [{k: s[k] for k in SOURCE_SUMMARY} for s in items if not s["pending"]] + mine
         else:  # what the source watcher last saw: when, the outcome, and how many new items wait
-            watch = ctx.watch.many(req.path_params["slug"], [s["id"] for s in items])
+            watch = ctx.watch.many(req.path_params["slug"], [s["id"] for s in items], consistent=True)
             items = [{**s, "watch": watch[s["id"]].to_public() if s["id"] in watch else None} for s in items]
         return ok({"items": items})
 
@@ -1322,6 +1373,110 @@ def build_router(ctx: Any) -> Router:
         )
         audit(p, "source.add", f"{s.module}/{s.id}")
         return ok(s.to_public(), 201)
+
+    @r.route("POST", "/api/modules/{slug}/sources/proposals")
+    def sources_propose(req: Request) -> Response:
+        """Anyone signed in may suggest a source for a module (CTR /sources). It waits, switched off, until a
+        manager approves it, unless the module approves proposals on its own."""
+        p = principal_of(req)
+        Policy.require(p, Action.READ)  # a person only: Policy refuses a module run, which adds nothing to its list
+        limiter.hit(p.subject, "proposal", admin=p.is_admin, role=p.role.value)
+        b = Body(req.json())
+        # No instruction: a source's instruction reaches the Scout as the administrator's note, so a reader's
+        # text would steer runs unreviewed (security review 517f84b0 #1). A manager adds one with Edit.
+        b.only("type", "name", "address")
+        try:
+            stype = SourceType(b.text("type"))
+        except ValueError as err:
+            raise ValidationError("type must be web_page, dynamic_web_page, rss or public_api") from err
+        name, address = b.text("name", max_len=SOURCE_NAME_MAX), b.text("address", max_len=2048)
+        try:
+            s = ctx.modules.propose_source(req.path_params["slug"], p.subject, name, stype, address, p.email or "")
+        except DomainError as err:
+            # What was tried stays on record: a refused address or a duplicate (security review 517f84b0 #4),
+            # each of which costs the day's slot, so at most MAX_PROPOSALS_PER_DAY rows a person a day. A cap,
+            # the day's allowance, a module that takes no sources or does not exist is not audited, or a reader
+            # past it could write a row a second for 400 days (security review 31a99ad4 #3, ce635929 #2).
+            code = err.details.get("code", err.code)
+            if not isinstance(err, (RateLimitedError, NotFoundError)) and code not in _UNAUDITED_CODES:
+                audit(
+                    p,
+                    "source.propose_refused",
+                    req.path_params["slug"],
+                    {**_proposal_audit(name, stype, address), "code": code},
+                )
+            raise
+        audit(
+            p, "source.propose", f"{s.module}/{s.id}", {**_proposal_audit(name, stype, address), "pending": s.pending}
+        )
+        pub = s.to_public()
+        return ok({**{k: pub[k] for k in SOURCE_SUMMARY}, "address": pub["address"], "pending": pub["pending"]}, 201)
+
+    @r.route("POST", "/api/modules/{slug}/sources/{sid}/decision")
+    def sources_decide(req: Request) -> Response:
+        p = principal_of(req)
+        Policy.require(p, Action.MODULE_MANAGE)
+        b = Body(req.json())
+        b.only("approve")
+        approve = b.flag("approve")
+        before = ctx.modules.get_source(req.path_params["slug"], req.path_params["sid"])
+        s = ctx.modules.decide_proposal(req.path_params["slug"], req.path_params["sid"], approve)
+        audit(
+            p,
+            "source.approve" if approve else "source.reject",
+            f"{req.path_params['slug']}/{req.path_params['sid']}",
+            _decided_proposal_audit(before),
+        )
+        return ok(s.to_public() if s else {"rejected": True})
+
+    @r.route("POST", "/api/modules/{slug}/sources/proposals/reject")
+    def sources_reject_from(req: Request) -> Response:
+        """Reject every waiting proposal from one person (``{"proposed_by": "<subject>"}``)."""
+        p = principal_of(req)
+        Policy.require(p, Action.MODULE_MANAGE)
+        b = Body(req.json())
+        b.only("proposed_by")
+        subject = b.text("proposed_by", max_len=200)
+        slug = req.path_params["slug"]
+        rejected: list[Any] = []
+        failed: str | None = None
+
+        def one_rejected(s: Any) -> None:
+            # One source.reject row per proposal, as the single reject writes, so a reader's long names cannot push
+            # who and which out of the record (code review 4612197d M1); written as each is deleted, so a function
+            # killed part-way still leaves a row for every proposal it removed (code review portleo L2).
+            audit(p, "source.reject", f"{slug}/{s.id}", _decided_proposal_audit(s, bulk=True))
+
+        try:
+            ctx.modules.reject_proposals_from(slug, subject, into=rejected, on_reject=one_rejected)
+        except BaseException as err:  # a cancellation too, so its summary row is not a clean success (Leo 5d03c7c6 N1)
+            failed = (err.details.get("code") or err.code) if isinstance(err, DomainError) else type(err).__name__
+            raise
+        finally:
+            # Those rejected before an error stopped the rest are deleted all the same: the summary row holds only
+            # short fields, adds the error (code review 71cddecc #4) and never reaches the details cap. A refusal
+            # before any (400, 404) writes no row.
+            if rejected or failed is None:  # pragma: no branch - when false, an error is being raised
+                extra: dict[str, Any] = {
+                    "proposed_by": subject,
+                    "count": len(rejected),
+                    "ids": [s.id for s in rejected],
+                }
+                if failed is not None:
+                    extra["error"] = failed
+                audit(p, "source.reject_all", slug, extra)
+        return ok({"rejected": len(rejected)})
+
+    @r.route("PUT", "/api/modules/{slug}/sources/auto-approve")
+    def sources_auto_approve(req: Request) -> Response:
+        p = principal_of(req)
+        Policy.require(p, Action.MODULE_MANAGE)
+        b = Body(req.json())
+        b.only("on")
+        on = b.flag("on")
+        state = ctx.modules.set_auto_approve(req.path_params["slug"], on)
+        audit(p, "sources.auto_approve", req.path_params["slug"], {"on": on})
+        return ok(state)
 
     @r.route("PATCH", "/api/modules/{slug}/sources/{sid}")
     def sources_update(req: Request) -> Response:
@@ -1367,9 +1522,17 @@ def build_router(ctx: Any) -> Router:
         Policy.require(p, Action.ANDON_MANAGE)
         b = Body(req.json())
         b.only("genai_enabled", "reason")
-        before = ctx.modules.andon().genai_enabled
         reason = b.opt_text("reason", 500)
-        state = ctx.modules.set_andon(b.flag("genai_enabled"), reason, p.actor)
+        # Validate the whole body before reading, so a malformed request costs no read (code review 955417b0 N-1).
+        enabled = b.flag("genai_enabled")
+        # An admin can always throw the switch: a state that cannot be read is audited as unknown, not a
+        # 500 that leaves AI on during an incident (code review 599d5734 N-2).
+        try:
+            before: bool | None = ctx.modules.andon().genai_enabled
+        except Exception:
+            log.exception(json.dumps({"event": "andon.before_unreadable"}))
+            before = None
+        state = ctx.modules.set_andon(enabled, reason, p.actor)
         audit(
             p,
             "andon.set",
@@ -1984,6 +2147,62 @@ def build_router(ctx: Any) -> Router:
         ctx.digests.set_watch(p.subject, node_id, False)
         return ok({"id": node_id, "watching": False})
 
+    # ---- topic watches (the internal radar's topic subscriptions) ------------------------------
+    @r.route("GET", "/api/me/watches/topics")
+    def topic_list(req: Request) -> Response:
+        p = principal_of(req)
+        Policy.require(p, Action.READ)
+        return ok({"items": [w.to_json() for w in ctx.topics.list(p.subject)], "max": MAX_TOPICS})
+
+    @r.route("POST", "/api/me/watches/topics")
+    def topic_create(req: Request) -> Response:
+        p = principal_of(req)
+        Policy.require(p, Action.READ)
+        limiter.hit(p.subject, "graph", admin=p.is_admin, role=p.role.value)
+        return ok(ctx.topics.create(p.subject, req.json()).to_json(), 201)
+
+    @r.route("PATCH", "/api/me/watches/topics/{tid}")
+    def topic_update(req: Request) -> Response:
+        p = principal_of(req)
+        Policy.require(p, Action.READ)
+        limiter.hit(p.subject, "graph", admin=p.is_admin, role=p.role.value)
+        return ok(ctx.topics.update(p.subject, _topic_id(req.path_params["tid"]), req.json()).to_json())
+
+    @r.route("DELETE", "/api/me/watches/topics/{tid}")
+    def topic_delete(req: Request) -> Response:
+        p = principal_of(req)
+        Policy.require(p, Action.READ)
+        ctx.topics.delete(p.subject, _topic_id(req.path_params["tid"]))
+        return ok({"id": req.path_params["tid"], "watching": False})
+
+    @r.route("POST", "/api/me/watches/topics/simulate")
+    def topic_simulate(req: Request) -> Response:
+        """What a topic would have found: layer 1 only (the records near it), as the internal radar's simulate.
+        The relevance judge runs only when a delivery is built, so this says it was not applied."""
+        p = principal_of(req)
+        Policy.require(p, Action.READ)
+        limiter.hit(p.subject, "bedrock", admin=p.is_admin, role=p.role.value)  # one embedding and one kNN search
+        now = ctx.clock.now()
+        topic, threshold, types, after = parse_simulate(
+            req.json(), iso(now), iso(now - timedelta(days=FIRST_DIGEST_DAYS))
+        )
+        view = reader_view(p, ctx.modules.private_writer_slugs)
+        found = ctx.topic_matcher.matches(
+            topic, threshold, types, after=after, until=iso(now), hidden=view.hidden, unseen=view.unseen
+        )
+        return ok(
+            {
+                "topic": topic,
+                "threshold": threshold,
+                "types": [t.value for t in types],
+                "since": after,
+                "count": len(found),
+                "items": [{**_topic_row(m.node), "similarity": round(m.similarity, 3)} for m in found[: PER_TOPIC * 5]],
+                "judged": False,
+                "note": "The relevance judge runs only when a delivery is built; these are the similarity matches.",
+            }
+        )
+
     @r.route("GET", "/api/me/digest")
     def my_digest(req: Request) -> Response:
         """What is new since ``since`` or the caller's last read: new conclusions, and new records about
@@ -1994,7 +2213,25 @@ def build_router(ctx: Any) -> Router:
         since = req.query.get("since", "").strip()[:40] or None
         view = reader_view(p, ctx.modules.private_writer_slugs)
         custom = custom_lists(ctx.modules.list_all())
-        return ok(ctx.digests.digest(p.subject, since=since, hidden=view.hidden, custom=custom, unseen=view.unseen))
+        # The caller's topic watches as similarity matches: the judge runs only when a digest is delivered.
+        watches = topic_watches(ctx, judged=False)
+        # Topics cost a Titan embedding (cached) and a kNN search each, so a reader with topics is charged the
+        # bedrock limit (code review 4ff7d95d #5); when it refuses, only the topics show an error (a98dfa5b N2).
+        topics = (
+            watches(
+                p.subject,
+                hidden=view.hidden,
+                unseen=view.unseen,
+                charge=lambda: limiter.hit(p.subject, "bedrock", admin=p.is_admin, role=p.role.value),
+            )
+            if watches
+            else None
+        )
+        return ok(
+            ctx.digests.digest(
+                p.subject, since=since, hidden=view.hidden, custom=custom, unseen=view.unseen, topics=topics
+            )
+        )
 
     @r.route("POST", "/api/me/digest/read")
     def digest_read(req: Request) -> Response:

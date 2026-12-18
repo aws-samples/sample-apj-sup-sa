@@ -46,12 +46,16 @@ async function tools(writes: boolean): Promise<Tool[]> {
   return (await client.listTools()).tools;
 }
 
+// graph_schema: the internal radar's kg_about, ported after the Python server was retired.
+const ADDED_SINCE = new Set(['graph_schema', 'my_topics', 'simulate_topic', 'watch_topic']);
+
 describe('parity with the Python server', () => {
   it.each([
     ['default', false],
     ['writes', true],
   ] as const)('tools/list matches (%s)', async (key, writes) => {
-    const ts = await tools(writes);
+    // Tools added after the Python server was retired, each checked in server.test.ts instead.
+    const ts = (await tools(writes)).filter((t) => !ADDED_SINCE.has(t.name));
     const py = PYTHON[key];
     expect(ts.map((t) => t.name)).toEqual(py.map((t) => t.name));
     for (const [i, t] of ts.entries()) {

@@ -58,6 +58,7 @@ from insights_radar.modules.model import PRIVATE_OUTPUT_TYPES, ModuleDefinition,
 from insights_radar.modules.prompts import clean_admin_text
 from insights_radar.modules.repository import RunStatus
 from insights_radar.modules.skills import MAX_SKILL_BYTES
+from insights_radar.modules.watch import watching
 from insights_radar.profile.model import list_key
 
 log = logging.getLogger(__name__)
@@ -128,6 +129,8 @@ AUDITED_TOOLS = frozenset(
         "radar_suggest",
         "draft_save",
         "source_update_cursor",
+        # The Scout clears inbox items itself, which injected page text could steer: a row per call (r86 #4).
+        "source_inbox_ack",
         # Not a write, but it hands a stored credential to the runtime: a read worth a row (and an
         # alarm on calls from a run that never fetches anything).
         "source_address",
@@ -389,6 +392,8 @@ class AgentTools:
         links = body.get("links")
         if isinstance(links, list):
             details["links"] = len(links)
+        if isinstance(body.get("acked"), int):
+            details["acked"] = body["acked"]
         try:
             self._ctx.audit.record_actor(f"module:{claims.module}", "", f"agent.{tool}", target or "-", details)
         except Exception:
@@ -1138,14 +1143,19 @@ class AgentTools:
         watch = self._ctx.watch.many(module.slug, [s.id for s in enabled])
         for s in enabled:
             body = s.to_public()
+            # Who proposed a source is a person's account id: the model has no use for it.
+            body.pop("proposed_by", None)
+            body.pop("pending", None)
+            body.pop("proposer_email", None)
+            body.pop("auto_approved", None)
             origin = UrlGuard.origin(s.address)
             body["address"] = origin
             if s.address.rstrip("/") != origin:
                 body["address_redacted"] = True
             state = watch.get(s.id)
-            # Watched only when the last check could list it: a page the watcher cannot read or list (an error, a
-            # JavaScript-only page) is read by the Scout as before, with its own tools.
-            body["watched"] = bool(state and state.checked_at and state.status == "ok")
+            # Watched only when the last check could list it, recently: a page the watcher cannot read or list (an
+            # error, a JavaScript-only page), or a stalled watcher, leaves the source to the Scout's own tools.
+            body["watched"] = watching(state, self._ctx.clock.now())
             # Every value below came from the source's pages or a fetch of its stored address: a link resolved
             # against a path that holds a token, or an error quoting the address, would carry the credential the
             # address redaction above keeps out of the model's context. Scrubbed the way http_fetch scrubs.
@@ -1156,20 +1166,34 @@ class AgentTools:
             body["watch"] = watched
             body["inbox"] = [
                 # The fingerprint is the backend's own hash, sent back to acknowledge the item: never rewritten.
-                {"fp": str(p.get("fp", "")), **{k: clean(str(p.get(k, ""))) for k in ("title", "url", "date")}}
-                for p in (state.pending if state else [])
-            ][:INBOX_SHOWN]
+                {
+                    "fp": str(p.get("fp", "")),
+                    **{k: clean(str(p.get(k, ""))) for k in ("title", "url", "date")},
+                    # The item had a link the watcher could not keep (too long, or not storable): find it on the
+                    # source's listing (code review leo-relevance r76 #5).
+                    **({"url_dropped": True} if p.get("url_dropped") else {}),
+                }
+                # The newest (in listing order for an undated listing, r90 #3): an item left for later (a fetch
+                # that failed for now) never hides fresh ones (r87 #4).
+                for p in (state.pending if state else [])[-INBOX_SHOWN:]
+            ]
             out.append(body)
         return {"sources": out, "note": "fetch a source with http_fetch and its source_id, not by typing its address"}
 
     def source_inbox_ack(self, claims: RunClaims, module: ModuleDefinition, b: Body) -> Any:
-        """Runtime-only (no tool spec gives it to the model): the runtime clears the inbox items of a pass it
-        finished, so a run cut short by the budget leaves them for the next one."""
+        """The Scout marks the inbox items it handled, recorded or skipped on purpose: only the model knows which
+        those are, so the runtime no longer guesses from a pass's fetches (code review leo-relevance r85). Bounded,
+        and only for a source of this module; an item left out is shown again next run."""
         source_id = b.text("source_id", max_len=40)
         fps = b.raw.get("fps")
         if not isinstance(fps, list) or not all(isinstance(f, str) and len(f) <= 40 for f in fps) or len(fps) > 500:
             raise ValidationError("fps must be a list of at most 500 item fingerprints")
-        self._ctx.modules.get_source(module.slug, source_id)  # a typo is a 404, not a silent no-op
+        # A typo is a 404, not a silent no-op; a source an administrator paused keeps its inbox for their review,
+        # as source_address and source_update_cursor treat it (code review leo-relevance r91 #5). A pause that lands
+        # between this read and the ack's write still lets that one ack through (accepted, r92 #3): the ack only
+        # clears items the Scout says it handled, and the administrator sees the audit row.
+        if not self._ctx.modules.get_source(module.slug, source_id).enabled:
+            raise NotFoundError(f"source {source_id} not found")
         return {"id": source_id, "acked": self._ctx.watch.ack(module.slug, source_id, fps)}
 
     def source_address(self, claims: RunClaims, module: ModuleDefinition, b: Body) -> Any:

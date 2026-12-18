@@ -322,14 +322,21 @@ def unpublished_alarm_metrics(s: Synth) -> list[str]:
         for f in s.props("AWS::Logs::MetricFilter")
         for t in f["MetricTransformations"]
     }
-    # The indexer publishes its backlog itself, as an embedded metric, to the namespace in its environment
-    # (backend insights_radar.api.workers._emit_backlog).
-    filters |= {
-        (env["AIR_METRICS_NAMESPACE"], "OutboxAgeSeconds")
+    # The indexer publishes its backlog and the sweep the kill switch's state themselves, as embedded
+    # metrics, to the namespace in their environment (backend insights_radar.api.workers._emit_metric).
+    embedded = {
+        "insights_radar.api.workers.index": "OutboxAgeSeconds",
+        "insights_radar.api.workers.sweep": "GenAiDisabled",
+    }
+    publishing = [
+        (env["AIR_METRICS_NAMESPACE"], f["Handler"])
         for f in s.props("AWS::Lambda::Function")
         if "AIR_METRICS_NAMESPACE"
         in (env := (f.get("Environment") or {}).get("Variables", {}))
-    }
+    ]
+    unknown = [h for _, h in publishing if h not in embedded]
+    assert not unknown, f"name the embedded metric these handlers publish: {unknown}"
+    filters |= {(ns, embedded[h]) for ns, h in publishing}
     bad: list[str] = []
     for alarm in _alarms(s).values():
         for ns, name, dims, exact in _alarm_metrics(alarm):
@@ -392,6 +399,23 @@ def test_the_platform_alarms_cover_index_lag_api_errors_runtimes_and_sessions(
     )
     assert (lag["MetricName"], lag["Threshold"]) == ("OutboxAgeSeconds", 900)
     assert lag["Namespace"] == "AgenticInsightsRadar/air"
+    # The kill switch: a state alarm, raised for as long as the sweep reports it off.
+    andon = next(a for d, a in alarms.items() if d.startswith("The kill switch is off"))
+    assert (
+        andon["MetricName"],
+        andon["Threshold"],
+        andon["Statistic"],
+        andon["Period"],
+    ) == (
+        "GenAiDisabled",
+        1,
+        "Maximum",
+        900,
+    )
+    assert andon["Namespace"] == "AgenticInsightsRadar/air"
+    # Missing data keeps the state (failed sweeps raise their own alarms), and the topic hears it clear.
+    assert andon["TreatMissingData"] == "ignore"
+    assert andon["OKActions"] == andon["AlarmActions"]
     failures = next(
         a
         for d, a in alarms.items()
@@ -421,9 +445,10 @@ def test_the_platform_alarms_cover_index_lag_api_errors_runtimes_and_sessions(
         len(runtime) == 10
     )  # errors, throttles, user errors, auth failures, sessions per runtime
     assert (
-        len(alarms) == 47
-    )  # 9 functions x 2, 8 workflow, queue and rate ceiling, 2 API, 4 function URL, 10 runtime,
-    # 1 account sessions, 1 web-search gateway, 2 edge
+        len(alarms) == 56
+    )  # 10 functions x 2; 8 workflow (runs failed and timed out, rate ceiling, indexer DLQ, backlog and failures,
+    # failed events, kill switch); 2 API; 4 function URL; 10 runtime; 1 account sessions; 1 web-search gateway;
+    # 2 edge; 8 CloudTrail detections
     assert len(default.resources("AWS::CloudWatch::Dashboard")) == 1
     for a in alarms.values():
         assert a["AlarmActions"], a["AlarmDescription"]
@@ -843,9 +868,11 @@ def test_the_stack_records_its_options_for_updates(disposable: Synth) -> None:
             "slackSecretGeneration": "0",
             "unsubscribeKeyGeneration": "0",
             "workspaceRatePerMinute": "600",
+            "topicJudgeBudget": "200000",
             "monthlyBudgetUsd": "0",
             "reservedConcurrency": "false",
             "backupPlan": "false",
+            "securityDetections": "true",
             "legacyGraphTable": "false",  # set by deploy.sh from the stack's resources (a 1.0 upgrade)
             "suppressInvitation": "false",
             # P2-017: recorded, never kept. deploy.sh asks for it on every deploy and reads this value
@@ -1845,7 +1872,13 @@ def test_p3_031_the_web_search_gateway_has_an_error_alarm(default: Synth) -> Non
     assert alarm["Threshold"] == monitoring.GATEWAY_ERRORS
     without = synth(webSearch="false")
     assert not [d for d in _alarms(without) if "web-search gateway" in d]
-    assert len(without.props("AWS::CloudWatch::Alarm")) == 46
+    assert len(without.props("AWS::CloudWatch::Alarm")) == 55
+
+
+def test_the_documented_alarm_count_outside_us_east_1(other_region: Synth) -> None:
+    # README, the implementation guide, the security matrix and the CHANGELOG say 54 (code review cb7381a7 L4):
+    # the 2 edge alarms (WAF, CloudFront) live only in a us-east-1 stack.
+    assert len(other_region.props("AWS::CloudWatch::Alarm")) == 54
 
 
 def test_p3_030_the_cloudfront_5xx_rate_needs_a_request_floor(default: Synth) -> None:

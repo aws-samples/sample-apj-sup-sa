@@ -65,6 +65,14 @@ def nodes(ctx: TestContext) -> dict[str, Node]:
         ("scout", "kg_upsert_entity", {"type": "fact", "name": "x"}, 400),
         ("scout", "kg_upsert_entity", {"type": "planet", "name": "x"}, 400),
         ("scout", "kg_add_evidence", {"type": "fact", "title": "x", "evidence_url": URL, "published_at": "soon"}, 400),
+        # A time with no UTC value is a bad timestamp, not a 500 (code review leo-relevance r94 #1).
+        (
+            "scout",
+            "kg_add_evidence",
+            {"type": "fact", "title": "x", "evidence_url": URL, "published_at": "0001-01-01T00:00:00+01:00"},
+            400,
+        ),
+        ("scout", "progress_update", {"last_processed_at": "0001-01-01T00:00:00+01:00"}, 400),
         ("scout", "kg_add_evidence", {"type": "fact", "title": "x", "evidence_url": URL, "about": ["fact/1"]}, 400),
         ("scout", "kg_add_evidence", {"type": "fact", "title": "x", "evidence_url": URL, "about": ["bogus"]}, 400),
         ("draft", "draft_get_idea", {"id": "signal/1"}, 400),

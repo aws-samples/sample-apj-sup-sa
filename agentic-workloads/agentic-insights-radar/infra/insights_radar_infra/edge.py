@@ -21,6 +21,7 @@ from aws_cdk import aws_wafv2 as waf
 from constructs import Construct
 
 from insights_radar_infra.config import DESCRIPTION, RETENTION_DAYS, DeployConfig
+from insights_radar_infra.detections import GlobalEventForwarder
 
 RATE_LIMITED = "rate_limited"
 RATE_WINDOW_SECONDS = 300
@@ -208,6 +209,10 @@ class EdgeStack(Stack):
         )
         key.add_to_resource_policy(logs_key_statement())
         self.acl = WebAcl(self, "Waf", config, region, key)
+        if config.security_detections and region:
+            GlobalEventForwarder(
+                self, "DetectionForwarder", prefix=config.prefix, region=region
+            )
         CfnOutput(
             self,
             "WebAclArn",

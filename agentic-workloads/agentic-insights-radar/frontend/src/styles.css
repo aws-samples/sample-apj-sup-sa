@@ -1,3 +1,6 @@
+/* Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+   SPDX-License-Identifier: MIT-0 */
+
 .air-signin { max-width: 520px; margin: 12vh auto; padding: 0 16px; }
 /* No max-height and no column-fill: auto. In a multi-column box with a height limit, content that
    does not fit makes extra columns sideways, so a long legend grew to the right behind a horizontal

@@ -132,6 +132,9 @@ def test_marking_read_stops_at_the_digest_on_screen(api: Client, ctx: TestContex
     s, b, _ = api.call("POST", "/api/me/digest/read", {"upto": "2999-01-01T00:00:00Z"}, role="viewer")
     assert b["read_at"] < "2999"
     assert api.call("POST", "/api/me/digest/read", {"upto": "soon"}, role="viewer")[0] == 400
+    assert (
+        api.call("POST", "/api/me/digest/read", {"upto": "0001-01-01T00:00:00+01:00"}, role="viewer")[0] == 400
+    )  # r94 #1
     assert api.call("POST", "/api/me/digest/read", {"x": 1}, role="viewer")[0] == 400
 
 

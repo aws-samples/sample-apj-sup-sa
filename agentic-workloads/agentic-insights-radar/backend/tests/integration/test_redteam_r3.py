@@ -1304,13 +1304,13 @@ def test_b3_035_source_uniqueness_compares_path_and_query_exactly(api: Client, c
 
 
 def test_b3_035_an_unparseable_address_is_compared_as_written() -> None:
-    from insights_radar.modules.repository import _address_key
+    from insights_radar.modules.repository import address_key
 
-    assert _address_key(" https://[::1/a ") == "https://[::1/a"
+    assert address_key(" https://[::1/a ") == "https://[::1/a"
     # CR3-20: the default port of the address's own scheme folds, the other scheme's does not.
-    assert _address_key("http://h:80/x") == _address_key("http://h/x") == "http://h/x"
-    assert _address_key("https://h:443/x") == "https://h/x"
-    assert _address_key("http://h:443/x") == "http://h:443/x"
+    assert address_key("http://h:80/x") == address_key("http://h/x") == "http://h/x"
+    assert address_key("https://h:443/x") == "https://h/x"
+    assert address_key("http://h:443/x") == "http://h:443/x"
 
 
 def test_b3_036_a_source_patch_with_a_list_type_is_a_400(api: Client, ctx: TestContext) -> None:

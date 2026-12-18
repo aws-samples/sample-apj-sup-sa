@@ -270,3 +270,127 @@ def test_a_kept_key_whose_node_is_deleted_during_the_key_merge_goes() -> None:
     rec.run = run  # type: ignore[method-assign]
     imp.nodes(ImportReport())
     assert [r["node"] for r in _rows(rec, "DELETE k")] == [ORG]
+
+
+_WRITE = re.compile(r"\b(MERGE|CREATE|DELETE|SET|REMOVE)\b", re.I)
+# The ``WHERE x IS NULL`` filter on an OPTIONAL MATCH is the shape Neptune ran as a no-op. The
+# ``count(..) AS held WHERE held = 0`` gates are not: the live end-to-end cleanup deletes through one.
+# Any ``IS NULL`` in the WHERE that follows the WITH counts, in any case, on a variable or a property.
+_GATED = re.compile(
+    r"OPTIONAL\s+MATCH\b.*?\bWITH\b(?:(?!\bWHERE\b).)*\bWHERE\b"
+    r"(?:(?!\b(?:WITH|MATCH|RETURN|SET|MERGE|CREATE|DELETE|REMOVE)\b).)*?\bIS\s+NULL\b",
+    re.I | re.S,
+)
+# The two queries Neptune ran as no-ops (10 Dec node pass; the orphaned-draft flag before a1896bf0).
+_KNOWN_BAD = (
+    "UNWIND $rows AS r OPTIONAL MATCH (g:V:Gone {`~id`: r.gid}) WITH r, g WHERE g IS NULL "
+    "MERGE (n:V:Node {`~id`: r.id}) RETURN count(n) AS c",
+    "UNWIND $rows AS r MATCH (:V:Gone {`~id`: 'GONE#' + r.s}) OPTIONAL MATCH (a:V:Node {`~id`: r.s}) "
+    "WITH r, a WHERE a IS NULL MATCH (b:V:Node {`~id`: r.t}) WHERE b.merge_into IS NULL "
+    "SET b.deleting = true RETURN collect(r.t) AS ids",
+)
+
+
+def _gated(query: str) -> bool:
+    return bool((m := _GATED.search(query)) and _WRITE.search(query[m.end() :]))
+
+
+def _text(node: Any, names: dict[str, str]) -> str:
+    """A query argument as one string: f-string pieces and ``+`` joins put back together, module-level string
+    constants (``_DEG``) filled in, and any other expression left as a placeholder."""
+    import ast
+
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(_text(v, names) for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _text(node.left, names) + _text(node.right, names)
+    if isinstance(node, ast.Name) and node.id in names:
+        return names[node.id]
+    return " x "
+
+
+def _queries(module: Any) -> list[str]:
+    """Every query the module sends: the first argument of each ``run`` / ``_run`` call."""
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(module))
+    names = {
+        t.id: n.value.value
+        for n in tree.body
+        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)
+        for t in n.targets
+        if isinstance(t, ast.Name)
+    }
+    return [
+        _text(n.args[0], names)
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr in {"run", "_run", "_batched"}
+        and n.args
+    ]
+
+
+def test_the_shape_check_catches_the_known_no_ops_and_their_variants() -> None:
+    assert all(_gated(q) for q in _KNOWN_BAD)
+    for q in (
+        "OPTIONAL MATCH (a {`~id`: $i}) WITH r, a WHERE r.k = 1 AND a IS NULL SET r.x = 1",
+        "OPTIONAL MATCH (a) WITH a WHERE (a IS NULL) MERGE (b)",
+        "optional  match (a) with a where a.id is null create (b)",
+    ):
+        assert _gated(q), q
+    assert not _gated("OPTIONAL MATCH (d) WITH n, count(d) AS held WHERE held = 0 SET n.deleting = true")
+    assert not _gated("OPTIONAL MATCH (a) WITH a WHERE a IS NULL RETURN count(*) AS c")
+
+
+def test_no_write_in_the_graph_code_sits_behind_a_gated_optional_match() -> None:
+    """The shape Neptune ran as a no-op: a write after ``OPTIONAL MATCH ... WITH ... WHERE x IS NULL`` in one query."""
+    import importlib
+    import pkgutil
+
+    import insights_radar.graph as graph
+
+    mods = [importlib.import_module(f"{graph.__name__}.{m.name}") for m in pkgutil.iter_modules(graph.__path__)]
+    queries = [q for mod in mods for q in _queries(mod)]
+    assert len(queries) > 60  # the scan sees the graph code's queries (77 on 11 Dec), not none
+    assert [q for q in queries if _gated(q)] == []
+
+
+class _Marks:
+    """``clear_gone``'s reads and batches: ``pending_after`` batches in, an import becomes pending."""
+
+    def __init__(self, marks: int, pending_after: int | None = None) -> None:
+        self.marks = marks
+        self.batches = 0
+        self.pending_after = pending_after
+        self.queries: list[str] = []
+
+    def run(self, query: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        self.queries.append(query)
+        if "ImportMark" in query:
+            pending = self.pending_after is not None and self.batches >= self.pending_after
+            return [{"ok": 1}] if pending else []
+        self.batches += 1
+        c = min(self.marks, 1000)
+        self.marks -= c
+        return [{"c": c}]
+
+
+def test_clear_gone_loops_until_no_mark_is_left() -> None:
+    from insights_radar.graph.legacy import clear_gone
+
+    marks = _Marks(2500)
+    clear_gone(marks)
+    assert (marks.marks, marks.batches) == (0, 4)  # 1000, 1000, 500, then 0
+    assert all("OPTIONAL MATCH" not in q for q in marks.queries)
+
+
+def test_clear_gone_stops_once_an_import_is_pending() -> None:
+    from insights_radar.graph.legacy import clear_gone
+
+    marks = _Marks(2500, pending_after=1)
+    clear_gone(marks)
+    assert (marks.marks, marks.batches) == (1500, 1)

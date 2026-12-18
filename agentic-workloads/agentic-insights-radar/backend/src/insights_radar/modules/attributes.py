@@ -67,6 +67,9 @@ class FieldType(StrEnum):
 
 FILTERABLE = frozenset({FieldType.ENUM, FieldType.STRING_LIST})
 SORTABLE = frozenset({FieldType.ENUM, FieldType.DATE, FieldType.NUMBER})
+# Fields a digest (Slack, email) may show under each record, and how many: one short line, so few and short.
+DIGESTIBLE = frozenset({FieldType.ENUM, FieldType.STRING_LIST, FieldType.TEXT})
+DIGEST_MAX_FIELDS = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +90,7 @@ class AttributeField:
     required: bool = False
     filter: bool = False
     sort: bool = False
+    digest: bool = False
     help: str = ""
     values: tuple[Choice, ...] = ()
     max_items: int = LIST_MAX
@@ -102,6 +106,10 @@ class AttributeField:
             "sort": self.sort,
             "help": self.help,
         }
+        # Written only when set. The repository stores it beside the schema (digest_fields), never in it: a build
+        # without the flag rejects a field that carries it and reads the whole schema as having no fields.
+        if self.digest:
+            out["digest"] = True
         if self.values:
             out["values"] = [c.to_public() for c in self.values]
         if self.type is FieldType.STRING_LIST:
@@ -141,6 +149,10 @@ class AttributeSchema:
 
     def sortable(self) -> tuple[AttributeField, ...]:
         return tuple(f for f in self.fields if f.sort)
+
+    def digested(self) -> tuple[AttributeField, ...]:
+        """The fields a digest shows under each record, in schema order."""
+        return tuple(f for f in self.fields if f.digest)
 
     def check(self, attrs: dict[str, Any]) -> dict[str, Any]:
         """Validate an output's attributes; returns them with schema values normalized (trimmed text,
@@ -288,7 +300,7 @@ def parse_schema(raw: Any) -> AttributeSchema:
         errors.append(f"attribute_schema may hold at most {MAX_FIELDS} fields")
     fields: list[AttributeField] = []
     keys: set[str] = set()
-    allowed = {"key", "label", "type", "required", "filter", "sort", "help", "values", "max_items", "max_len"}
+    allowed = {"key", "label", "type", "required", "filter", "sort", "digest", "help", "values", "max_items", "max_len"}
     for i, f in enumerate(raw[:MAX_FIELDS]):
         where = f"attribute_schema[{i}]"
         if not isinstance(f, dict):
@@ -316,7 +328,7 @@ def parse_schema(raw: Any) -> AttributeSchema:
             errors.append(f"{where}.help must be text of at most {HELP_MAX} characters")
             help_ = ""
         flags = {}
-        for name in ("required", "filter", "sort"):
+        for name in ("required", "filter", "sort", "digest"):
             v = f.get(name, False)
             if not isinstance(v, bool):
                 errors.append(f"{where}.{name} must be true or false")
@@ -326,6 +338,8 @@ def parse_schema(raw: Any) -> AttributeSchema:
             errors.append(f"{where}: only enum and string_list fields can be filters")
         if flags["sort"] and ftype not in SORTABLE:
             errors.append(f"{where}: only enum, date and number fields can be sorted on")
+        if flags["digest"] and ftype not in DIGESTIBLE:
+            errors.append(f"{where}: only enum, string_list and text fields can be shown in a digest")
         values: tuple[Choice, ...] = ()
         if "values" in f:
             if ftype not in FILTERABLE:
@@ -350,12 +364,15 @@ def parse_schema(raw: Any) -> AttributeSchema:
                 required=flags["required"],
                 filter=flags["filter"],
                 sort=flags["sort"],
+                digest=flags["digest"],
                 help=help_.strip(),
                 values=values,
                 max_items=max_items,
                 max_len=max_len,
             )
         )
+    if sum(1 for f in fields if f.digest) > DIGEST_MAX_FIELDS:
+        errors.append(f"attribute_schema may show at most {DIGEST_MAX_FIELDS} fields in a digest")
     if errors:
         raise ValidationError("attribute_schema is not valid", {"errors": errors})
     return AttributeSchema(tuple(fields))

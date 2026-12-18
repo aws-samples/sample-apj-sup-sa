@@ -133,7 +133,69 @@ export function registerRadarTools(define: Define, call: Call, { writes }: { wri
     () => call('my_watches', 'GET', '/api/me/watches'),
   );
 
+  // The internal radar's topic subscriptions: a topic in words, matched by meaning against new records.
+  define(
+    'my_topics',
+    {
+      description:
+        'The topics the user watches: each a few words or a sentence, matched by meaning against new ' +
+        'records, with its similarity threshold (0 to 1) and the record types it covers.',
+      annotations: READ,
+      inputSchema: {},
+    },
+    () => call('my_topics', 'GET', '/api/me/watches/topics'),
+  );
+
+  define(
+    'simulate_topic',
+    {
+      description:
+        'Preview a topic watch: the records since ``since`` (ISO 8601, default the last week) whose meaning ' +
+        'is close to ``topic``, newest first, each with its similarity. ``threshold`` (0 to 1) and ``types`` ' +
+        'narrow it as a watch would. Changes nothing; the delivered digest also has an AI judge drop weak ' +
+        'matches, which this preview does not.',
+      annotations: READ,
+      inputSchema: {
+        topic: z.string(),
+        threshold: z.number().min(0).max(1).optional(),
+        types: strings(null),
+        since: z.string().default(''),
+      },
+    },
+    ({ topic, threshold, types, since }) =>
+      call('simulate_topic', 'POST', '/api/me/watches/topics/simulate', {
+        topic,
+        ...(threshold === undefined ? {} : { threshold }),
+        ...(types?.length ? { types } : {}), // an empty list means every type, as left out
+        ...(since ? { since } : {}),
+      }),
+  );
+
   if (!writes) return;
+
+  define(
+    'watch_topic',
+    {
+      description:
+        'Start watching a topic for the user (try simulate_topic first to tune it). New records close to ' +
+        'it in meaning reach their digest. Pass confirm=true only after the user agrees.',
+      annotations: WRITE,
+      inputSchema: {
+        topic: z.string(),
+        threshold: z.number().min(0).max(1).optional(),
+        types: strings(null),
+        confirm: bool(false),
+      },
+    },
+    async ({ topic, threshold, types, confirm }) => {
+      if (!confirm) throw failure('watch_topic', CONFIRM);
+      return call('watch_topic', 'POST', '/api/me/watches/topics', {
+        topic,
+        ...(threshold === undefined ? {} : { threshold }),
+        ...(types?.length ? { types } : {}), // an empty list means every type, as left out
+      });
+    },
+  );
 
   define(
     'import_radar_entries',

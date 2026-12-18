@@ -35,6 +35,7 @@ from insights_radar.insights.delivery_transport import (
 )
 from insights_radar.insights.digest import DigestService
 from insights_radar.insights.service import InsightService
+from insights_radar.insights.topics import TopicMatcher, TopicStore
 from insights_radar.modules.repository import ModuleRepository, ModuleRun
 from insights_radar.modules.service import ModuleService
 from insights_radar.modules.skills import SkillRepository
@@ -267,6 +268,8 @@ class TestContext:
         self.insights = InsightService(self.graph, self.search, ops_table, clock)
         self.radars = RadarService(ops_table, MemoryBlobStore(), clock)
         self.digests = DigestService(ops_table, self.graph, clock)
+        self.topics = TopicStore(ops_table, clock)
+        self.topic_matcher = TopicMatcher(self.graph, self.index, HashEmbedder())
         self.audit = AuditLog(ops_table, clock)
         # After the graph, the insights and the audit log, which finalize's orphan cleanup uses.
         self.module_service = ModuleService(
@@ -309,6 +312,10 @@ ROLES: dict[str, dict[str, Any] | None] = {
     "editor": {"sub": "u-editor", "email": "editor@example.com", "cognito:groups": "[editor]"},
     "admin": {"sub": "u-admin", "email": "admin@example.com", "cognito:groups": "[admin]"},
 }
+
+
+# True while Client.tool runs (tests/integration/conftest.py checks the keys it touches).
+TOOL_CALL = {"active": False}
 
 
 class Client:
@@ -360,14 +367,18 @@ class Client:
     def tool(
         self, tool: str, token: str | None, args: dict[str, Any] | None = None, iam_arn: str | None = CALLER_ARN
     ) -> tuple[int, Any]:
-        status, body, _ = self.call(
-            "POST",
-            f"/agent/tools/{tool}",
-            args or {},
-            role="anon",
-            headers={"x-mr-run-token": token} if token else {},
-            iam_arn=iam_arn,
-        )
+        TOOL_CALL["active"] = True  # the ops-table keys this call touches are checked against the tool gate grant
+        try:
+            status, body, _ = self.call(
+                "POST",
+                f"/agent/tools/{tool}",
+                args or {},
+                role="anon",
+                headers={"x-mr-run-token": token} if token else {},
+                iam_arn=iam_arn,
+            )
+        finally:
+            TOOL_CALL["active"] = False
         return status, body
 
 

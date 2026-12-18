@@ -146,6 +146,8 @@ def test_rejects_before_any_call(headers: dict[str, str], prompt: str, code: str
     ("status", "code"),
     [
         ({"genai_enabled": False, "allowed": True}, "genai_disabled"),
+        ({"genai_enabled": "false", "allowed": True}, "genai_disabled"),  # only a boolean true is on
+        ({"allowed": True}, "genai_disabled"),
         ({"genai_enabled": True, "allowed": False}, "budget_exhausted"),
     ],
 )

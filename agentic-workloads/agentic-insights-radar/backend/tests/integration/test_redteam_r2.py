@@ -1052,7 +1052,7 @@ def test_b2_013_long_audit_details_stay_valid_json(api: Client, ctx: TestContext
 
 
 def test_b2_013_a_row_that_is_not_json_does_not_fail_the_page(ctx: TestContext) -> None:
-    from insights_radar.audit.log import _details_json, _shrink
+    from insights_radar.audit.log import _details_json, _key_name, _shrink
 
     ctx.audit.record(_admin(), "test.row", "t", {"a": 1})
     day = ctx.clock.now().strftime("%Y-%m-%d")
@@ -1065,10 +1065,12 @@ def test_b2_013_a_row_that_is_not_json_does_not_fail_the_page(ctx: TestContext) 
     assert _shrink({"a": {"b": {"c": {"d": {"e": {"f": 1}}}}}})["a"]["b"]["c"]["d"] == "... 1 keys"
     assert _shrink("y" * 500) == "y" * 200
     assert _shrink(list(range(30)))[-1] == "... 20 more"
-    assert json.loads(_details_json({f"k{i}": "v" * 300 for i in range(60)})) == {
-        "truncated": True,
-        "keys": sorted(f"k{i}" for i in range(60))[:20],
-    }
+    # Keys so long that the row's structure alone passes the cap: no clip of the values can fit it (43e7fee6 N3).
+    many = {f"k{i:02d}" + "x" * 60: "v" * 300 for i in range(60)}
+    # A cut key name ends with a short hash of the whole key, so cut names stay apart (portleo2 L1).
+    marker = json.loads(_details_json(many))
+    assert marker == {"truncated": True, "keys": [_key_name(k) for k in sorted(many)[:20]]}
+    assert all(len(k) <= 40 and "~" in k for k in marker["keys"]) and len(set(marker["keys"])) == 20
 
 
 # ---- B2-015: a refused agent tool call leaves a trail ----------------------------------------

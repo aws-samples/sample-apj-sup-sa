@@ -305,6 +305,32 @@ def test_andon_blocks_runs_and_hides_reason(api: Client, world: dict[str, Any]) 
     assert api.call("PUT", "/api/andon", {"genai_enabled": "yes"})[0] == 400
 
 
+def test_the_kill_switch_can_be_thrown_when_its_state_cannot_be_read(
+    api: Client, ctx: TestContext, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A read that raises (not a ClientError) must not stop an admin switching AI off (code review 599d5734 N-2)."""
+
+    def unreadable(cached: bool = False) -> Any:
+        raise RuntimeError("timeout")
+
+    monkeypatch.setattr(ctx.modules, "andon", unreadable)
+    # A malformed body is refused before the read, so it logs no read failure (code review 955417b0 N-1).
+    s, err, _ = api.call("PUT", "/api/andon", {"genai_enabled": "yes"})
+    assert s == 400 and "genai_enabled must be true or false" in err["message"]
+    # Authorization still comes first: a non-admin gets 403, not a validation message.
+    s, err, _ = api.call("PUT", "/api/andon", {"genai_enabled": "yes"}, role="viewer")
+    assert s == 403 and err["code"] == "forbidden"
+    assert "andon.before_unreadable" not in caplog.text
+    s, st, _ = api.call("PUT", "/api/andon", {"genai_enabled": False, "reason": "incident 43"})
+    assert s == 200 and st["genai_enabled"] is False
+    assert "andon.before_unreadable" in caplog.text
+    monkeypatch.undo()
+    assert ctx.modules.andon().genai_enabled is False
+    log = api.call("GET", "/api/audit")[1]
+    entry = next(e for e in log["items"] if e["action"] == "andon.set")
+    assert entry["details"]["before"] is None
+
+
 def test_graph_and_insight_journey(api: Client, world: dict[str, Any]) -> None:
     sig = world["signal"].id
     s, hits, _ = api.call("POST", "/api/graph/search", {"query": "desk motors", "types": ["signal"]}, role="viewer")

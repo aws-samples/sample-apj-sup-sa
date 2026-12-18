@@ -18,6 +18,10 @@ so cancelling it during the rollout leaves its entities in place, as in 1.0.
 
 ### Changed permissions
 
+- Viewers (the `read` action) can now propose sources in any module that reads sources: rows that
+  wait switched off for a `module.manage` holder, or go live at once (SSRF-guarded and capped, so
+  the watcher and runs fetch an address a viewer chose) only where such a holder switches the
+  module's auto-approval on. No IAM change.
 - The agent tool gate (`AgentTools`) no longer has read/write on every ops-table row. It reads and
   writes only module, budget, per-run meter, probe, link and audit-counter, watch-inbox and radar
   rows. It reads, adds and updates (never deletes) the graph delete queue. It reads the kill switch,
@@ -143,6 +147,28 @@ so cancelling it during the rollout leaves its entities in place, as in 1.0.
 
 ### Added
 
+- The `GenAiDisabled` alarm (the internal radar's andon-currently-pulled alarm): every sweep publishes
+  whether the kill switch is off, so the alarm stays raised for as long as it is, however it was
+  turned off, including a write straight to the operations table, which no route audits. 56 alarms
+  in a us-east-1 deployment, 54 elsewhere. It keeps its state while sweeps fail (those raise their own
+  alarms) and notifies again when the switch is back on, and once when a new deployment's first sweep
+  reports it on. Unlike the internal radar, which publishes
+  nothing when it cannot read the switch, a state that cannot be read counts as off, as every reader
+  of it does.
+- Any signed-in reader proposes sources for a module from its page (the Tech Radar `/sources`
+  suggestion flow): a proposal waits switched off until a `module.manage` holder approves or rejects
+  it, or goes live at once when that holder has switched the module's auto-approval on (off by
+  default), within per-person and per-module caps. Every stored proposal, refused or duplicate
+  address, decision and Reject all is audited; caps, the day's allowance and a module that does not
+  exist or takes no sources are not
+  ([Source watcher](docs/implementation-guide.md#source-watcher)). A seed bundle that adds an
+  address a reader proposed first takes the proposal over while no manager has saved it (any save
+  marks it `reviewed`): it deletes the reader's row, waiting or live, with its read position, adds
+  the bundle's source in its place and audits a `source.reject` row by `system:seed`. One a manager
+  saved while it waits leaves the bundle not applied, retried each deploy, until they decide, and in
+  a full module the proposal stays and the bundle is retried. No IAM or role change: proposing uses
+  the existing `read` action (see Changed permissions).
+
 - MCP sign-in without a browser for federated deployments (deploy options `mcpIssuer`, `mcpAudience`,
   `mcpProviderArn`; MCP settings `AIR_MCP_WEB_IDENTITY_COMMAND`, `AIR_MCP_ROLE_ARN`): the MCP server
   exchanges an id token from the web app's identity provider for short-lived AWS credentials and
@@ -241,6 +267,21 @@ so cancelling it during the rollout leaves its entities in place, as in 1.0.
 
 ### Changed
 
+- The Scout acknowledges the inbox items it handled with `source_inbox_ack`, now a model tool: the
+  items it recorded and the ones it skipped on purpose (a page that answered for good, such as a 403).
+  An item whose save or fetch failed for now stays for the next run. Each ack is audited.
+- The source watcher keeps a source's inbox in the order items were found, adds a check's new items
+  oldest first by their dates, and counts a source as watched only while its last good check is
+  under 7 hours old (three sweeps and a margin). `source_list` shows the newest 40 inbox titles.
+- An attribute in a module's schema can be marked `digest` (at most 2 per module, stored as
+  `digest_fields`): Slack and email digests show those values on a line under each record.
+- Deleting a module also deletes its sources' watch checkpoints and inboxes.
+- Audit rows are written only if new: a key collision now fails instead of overwriting a row.
+- A source edit on the Modules page sends only the fields that changed. `source_list` inbox items
+  carry `url_dropped` when an over-long address was left out.
+- Feed dates are read by a strict RFC 2822 and ISO 8601 grammar; a date it cannot place (an
+  edge-of-calendar time, a zone it cannot read) leaves the item undated instead of misdated.
+
 - **The MCP server is now TypeScript on Node.js 20 or later** (`mcp/`, package `insights-radar-mcp`
   2.0.0), replacing the Python package. Install it with npm (`cd mcp && npm ci --ignore-scripts &&
   npm run build && npm install --global .`) or run it with npx or `node mcp/dist/index.js`; uninstall
@@ -289,17 +330,66 @@ so cancelling it during the rollout leaves its entities in place, as in 1.0.
 
 ### Fixed
 
+- The watch sweep: a throttled module or source listing is that module's error and the others are
+  still checked; a permanent table refusal (also in the cleanup of a source deleted meanwhile) or a
+  source row that no longer parses fails the sweep after the other modules, so its alarm fires; a 5xx
+  reply is passing whatever its code, while an endpoint that cannot be reached is lasting; the
+  first-checkpoint cleanup after a source is deleted or moved takes out only the version
+  that check wrote.
+- `parse_iso` answers a time with no UTC value as a bad timestamp (a 400, not a 500), and accepts a
+  lowercase `z`.
+- The deploy's `seed.applied` audit row records sources added, skipped and retired and whether the
+  bundle is retried.
+
 - A throttled, 5xx or dropped read of the seed state no longer fails the deploy; the bundle is
-  skipped and tried again when the Seed next runs, and the migrations and the 1.0 graph import still
-  run. A seed-state save that is throttled, conflicts with a transaction or loses its reply is
-  settled by reading the stored digest back. When the bundle must be tried again (the read was
-  skipped, or the save could not be confirmed), the Seed's output says `seed_bundle_retry: true`.
-  Any other seed-state error, such as AccessDenied or a state item past 400 KB, still fails the
-  deploy; when a bundle step failed first, the Seed's log has that step's error and traceback.
+  skipped and tried again when the Seed next runs. When a bundle applied in full meets a seed-state
+  save that is throttled, gets a 5xx, conflicts with a transaction or loses its reply, the Seed reads
+  the stored digest back to settle it; a partly applied bundle is simply tried again. Whenever any
+  bundle step is left to apply again, the Seed's output says `seed_bundle_retry: true` and the cause
+  is in the Seed log's `bundle.errors`. Expired credentials, request timeouts and limit errors count
+  as passing causes too.
+  A seed-state read or save the table refuses for good, such as AccessDenied or a state item past
+  400 KB, fails the deploy with `seed_bundle_failed`, which is not retryable, instead of being
+  reported as a retry that would fail the same way on every deploy. The migrations and the 1.0 graph
+  import still run first. The error message names the refused call, the bundle step that failed
+  before it, a migration that failed after it, and the built-in modules not seeded; the Seed's log
+  has each traceback, the `seed.failed` audit row records what the bundle had already written, and
+  an interrupt stays an interrupt. The deploy is told to retry only when every cause passes: the
+  bundle error, a failed migration or import, and the error behind each built-in module that could
+  not be seeded. Passing causes are AWS throttles (S3's names included) and 5xx replies, network
+  failures and timeouts, credential fetch failures and a module an administrator saved at the same
+  moment; a slug a deleted module used is a lasting conflict. A network error while creating a
+  built-in module is recorded with the other built-in failures rather than ending the Seed, and a
+  default-skills failure is judged with them after the bundle has run. Every failure message names
+  the modules not seeded; each one's error is in the Seed log's `seed.builtins_failed` line. A Seed
+  that fails for a lasting reason with no bundle error now fails with `seed_failed`, not a retryable
+  error. Any other seed-state save error, a bug while building the state item included, is lasting,
+  and the step error or interrupt before it is kept. A bundle file that does not parse (deep nesting
+  included), with every built-in seeded and the default skills, the migrations and the import done,
+  still fails with its own validation error, whose message names the bad entries.
 - The 1.0 graph import on Neptune checks each node it creates with a per-creation token, keeps a node
   the app linked or deleted during the import as the app left it, and runs one Seed at a time
   through a lease in the ops table.
 - A failed watch sweep goes to the dead-letter queue at once instead of being retried twice.
+- A throttled, refused or unreadable listing of custom modules during the Seed no longer stops it before the seed bundle,
+  the default skills, the migrations and the 1.0 import. The Seed's output lists it under `warnings` as
+  "custom modules", and the next deploy checks those modules again.
+- Clearing the 1.0 delete marks after an import now checks for a pending import in its own query, then
+  deletes, so the delete no longer sits behind an `OPTIONAL MATCH ... WITH ... WHERE` gate on Neptune.
+- During the 1.0 import, a draft whose idea was deleted in 2.0 is flagged for deletion again on Neptune. The query
+  that flagged it filtered with `OPTIONAL MATCH ... WHERE a IS NULL` before its write, the shape Neptune ran as a
+  no-op, so such drafts stayed. It now reads the delete marks and the ideas first, then flags the drafts. A unit
+  test fails on any graph write behind that shape.
+- A stack that ran the 1.0 import with the earlier Neptune query, which created no nodes and raised no error,
+  imports again on the next Seed run. Its done marks said 0 nodes and carry no version, so they are no longer
+  trusted, and neither is a nodes pass that was still unfinished under that query. New marks carry `v: 2`.
+  If the 1.0 table really was empty, the only cost is one more scan of it. Otherwise merges are refused until
+  the import has finished both passes; if it needs more than one Seed run, run the Seed again. While the import was missing, a
+  name the 1.0 graph had could go to a new entity; the 1.0 node then arrives under its own id, and the Seed
+  log's `graph_imported` lists it in `skipped` as "<key> names <entity>, not 1.0 node <id>: merge them". Merge those pairs in
+  the knowledge graph after the upgrade. An import that took more than one Seed run on 9 or 10 December
+  may have missed nodes and is not imported again, since users may have deleted some of what it brought:
+  compare the `nodes` of its done mark in the ops table with the 1.0 table.
 - A cancelled module run no longer leaves the entities it created and had not linked yet. Cancel stops the
   run's execution, so the finalize step that removes them after any other early ending never ran. The
   runtime now reports them itself at the end of the run, with its own ending, through the new `run_cleanup`

@@ -77,6 +77,9 @@ GRAPH_MAPPING = {
             "indexed_at": {"type": "long"},
             "embedding": _KNN,
             "embedding_model": {"type": "keyword"},
+            # The digest of the model and text the vector came from: an unchanged one reuses the stored vector
+            # (the internal radar's re-embed gate). Added to a live index by the mapping update below.
+            "embedding_input": {"type": "keyword"},
         }
     },
 }
@@ -275,11 +278,7 @@ class Search(Construct):
                 actions=["bedrock:InvokeModel"], resources=[self.embed_model_arn]
             )
         )
-        kb_role.add_to_policy(
-            iam.PolicyStatement(
-                actions=["aoss:APIAccessAll"], resources=[self.collection_arn]
-            )
-        )
+        kb_role.add_to_policy(self._data_plane())
         kb_role.add_to_policy(
             iam.PolicyStatement(
                 actions=["s3:ListBucket"],
@@ -329,11 +328,7 @@ class Search(Construct):
             description="Creates the search indexes before the knowledge base",
             log_group=index_logs,
         )
-        index_fn.add_to_role_policy(
-            iam.PolicyStatement(
-                actions=["aoss:APIAccessAll"], resources=[self.collection_arn]
-            )
-        )
+        index_fn.add_to_role_policy(self._data_plane())
         self._admins = [index_fn.role.role_arn] if index_fn.role else []
         # The function is the custom resource's handler itself (cfnresponse), so no provider framework
         # with its own broad role is needed.
@@ -528,24 +523,28 @@ class Search(Construct):
             )
         return json.dumps(rules)
 
+    def _data_plane(self) -> iam.PolicyStatement:
+        """The IAM half of a collection grant: aoss:APIAccessAll on this collection only.
+
+        OpenSearch Serverless has no finer IAM action for its data plane. IAM only lets a principal
+        reach the collection's endpoint; what it may do there (ReadDocument, WriteDocument,
+        CreateIndex) is set per principal by the data access policy above (_readers, _writers,
+        _kb_writers, _admins). See "Data access policies versus IAM policies" in the OpenSearch Serverless guide.
+        """
+        return iam.PolicyStatement(
+            actions=["aoss:APIAccessAll"], resources=[self.collection_arn]
+        )
+
     def grant_read(self, fn: lambda_.Function) -> None:
         """Query the indexes (the API, the agent tools)."""
         if fn.role is None:
             raise ValueError("function has no role")
-        fn.add_to_role_policy(
-            iam.PolicyStatement(
-                actions=["aoss:APIAccessAll"], resources=[self.collection_arn]
-            )
-        )
+        fn.add_to_role_policy(self._data_plane())
         self._readers.append(fn.role.role_arn)
 
     def grant_write(self, fn: lambda_.Function) -> None:
         """Index and delete documents (the sync Lambda, the reindex)."""
         if fn.role is None:
             raise ValueError("function has no role")
-        fn.add_to_role_policy(
-            iam.PolicyStatement(
-                actions=["aoss:APIAccessAll"], resources=[self.collection_arn]
-            )
-        )
+        fn.add_to_role_policy(self._data_plane())
         self._writers.append(fn.role.role_arn)

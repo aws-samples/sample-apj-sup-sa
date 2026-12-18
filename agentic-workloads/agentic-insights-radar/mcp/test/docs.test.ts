@@ -37,6 +37,18 @@ describe('the READMEs', () => {
     expect(README).toContain('client\napproval is the real safeguard');
   });
 
+  it('the implementation guide names every tool the server offers, and no tool it does not', async () => {
+    const { toolNames } = await import('../src/server.js');
+    const guide = read('../docs/implementation-guide.md');
+    const section = guide.slice(guide.indexOf('\n## MCP server\n'), guide.indexOf('\n## Monitoring and alarms\n'));
+    const named = new Set([...section.matchAll(/`([a-z]+(?:_[a-z]+)+|search|neighbors)`/g)].map((m) => m[1]));
+    const offered = new Set(toolNames());
+    expect([...offered].filter((t) => !named.has(t)), 'missing from the guide').toEqual([]);
+    // Only tool-shaped names that are not tools: options and file names the section also mentions.
+    const others = [...named].filter((t) => !offered.has(t) && !/^(mcp|air|aud|sub)_|_(id|url|arn|command)$/.test(t));
+    expect(others, 'named in the guide but not offered').toEqual([]);
+  });
+
   it('show a deployment.json the server accepts', async () => {
     const { parseDeployment } = await import('../src/deployment.js');
     const { toolNames } = await import('../src/server.js');

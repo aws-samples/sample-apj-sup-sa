@@ -157,7 +157,7 @@ describe("CR2-F02: a save conflict re-applies the user's changes on the newer ve
     // The saved version is the page now: no draft, no note left over.
     await waitFor(() => expect(screen.queryByText(/re-applied on version/)).toBeNull());
     expect(screen.getByText('Edit any cell or add an entry', { exact: false })).toBeInTheDocument();
-  });
+  }, 60_000); // a long, many-step edit: under a loaded machine it ran past the 20 s default
 
   it("lists the entries both sides changed, in the radar's words, until dismissed", async () => {
     let current = view(2, BASE);
@@ -216,7 +216,7 @@ describe("CR2-F02: a save conflict re-applies the user's changes on the newer ve
     fireEvent.click(screen.getByRole('button', { name: 'Save version' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Load the newer version' }));
     expect(await screen.findByText(/Umbrella: you added it, and the radar already has an entry with this title/)).toBeInTheDocument();
-  });
+  }, 60_000); // a long, many-step edit: under a loaded machine it ran past the 20 s default
 
   it("downloads only the user's own rows and says what Merge does with them", async () => {
     const files: { name: string; body: string }[] = [];

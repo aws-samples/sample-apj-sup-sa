@@ -147,10 +147,13 @@ def test_graph_iterate_follows_pages(cypher: Any, clock: FixedClock, monkeypatch
 # ---- modules ----------------------------------------------------------------------------------
 
 
-def test_modules_reraise_unexpected_errors(ops_table: Any, clock: FixedClock) -> None:
+def test_modules_record_create_errors_and_reraise_the_rest(ops_table: Any, clock: FixedClock) -> None:
     bad = ModuleRepository(Chaos(ops_table, {"put_item": THROTTLE, "update_item": THROTTLE}), clock)
-    with pytest.raises(ClientError):
-        bad.seed_builtins()
+    # A refused create no longer stops the Seed: each built-in is recorded with its error, so the migrations and
+    # the import still run and the deploy judges every cause.
+    report = bad.seed_builtins()
+    assert report.failed and set(report.failed) == set(report.causes) and not report.created
+    assert all(isinstance(e, ClientError) for e in report.causes.values())
     good = ModuleRepository(ops_table, clock)
     good.seed_builtins()
     custom = _custom()
@@ -160,6 +163,33 @@ def test_modules_reraise_unexpected_errors(ops_table: Any, clock: FixedClock) ->
         bad.update("signal", {"enabled": True}, 1)
     with pytest.raises(ClientError):
         bad.claim_dispatch("signal", "2026-10-02T08:00:00.000Z", "2026-10-02T07:00:00.000Z")
+
+
+def test_a_built_in_create_that_times_out_is_recorded(ops_table: Any, clock: FixedClock) -> None:
+    """A network error on the create is recorded like a refusal, not raised."""
+    from botocore.exceptions import ReadTimeoutError
+
+    class TimesOut:
+        def __init__(self, table: Any) -> None:
+            self._t = table
+
+        def put_item(self, **kw: Any) -> Any:
+            raise ReadTimeoutError(endpoint_url="https://dynamodb.us-east-1.amazonaws.com")
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._t, name)
+
+    report = ModuleRepository(TimesOut(ops_table), clock).seed_builtins()  # type: ignore[arg-type]
+    assert report.failed and not report.created
+    assert all(isinstance(e, ReadTimeoutError) for e in report.causes.values())
+
+
+def test_a_throttled_custom_module_listing_is_a_warning(ops_table: Any, clock: FixedClock) -> None:
+    """Code review seed-r10 #1: the Seed goes on to the bundle, the migrations and the import."""
+    repo = ModuleRepository(Chaos(ops_table, {"query": THROTTLE}), clock)
+    report = repo.seed_builtins()
+    assert set(report.created) == {m.slug for m in builtin_modules()} and not report.failed
+    assert THROTTLE in report.warnings["custom modules"]
 
 
 def test_modules_conflicts(ops_table: Any, clock: FixedClock) -> None:
@@ -211,7 +241,7 @@ def test_delete_custom_module_removes_its_sources(ops_table: Any, clock: FixedCl
 
 
 def test_source_cap(ops_table: Any, clock: FixedClock, monkeypatch: pytest.MonkeyPatch) -> None:
-    from insights_radar.core.errors import ValidationError
+    from insights_radar.core.errors import ConflictError
     from insights_radar.modules import repository as mod_repo
     from insights_radar.modules.model import SourceType
 
@@ -219,8 +249,9 @@ def test_source_cap(ops_table: Any, clock: FixedClock, monkeypatch: pytest.Monke
     repo = ModuleRepository(ops_table, clock)
     repo.seed_builtins()
     repo.add_source("scout", "A", SourceType.RSS, "https://a.example.com/rss")
-    with pytest.raises(ValidationError, match="at most 1"):
+    with pytest.raises(ConflictError, match="at most 1") as e:
         repo.add_source("scout", "B", SourceType.RSS, "https://b.example.com/rss")
+    assert e.value.details == {"code": "too_many_sources"}
 
 
 def test_stale_runs_do_not_hold_a_slot(ops_table: Any, clock: FixedClock) -> None:
@@ -287,6 +318,52 @@ def test_runs_budgets_and_audit_expire(ops_table: Any, clock: FixedClock) -> Non
     ttls = {i["pk"].split("#")[0]: int(i["ttl"]) - now for i in items if "ttl" in i}
     assert ttls == {"MODULE": 180 * 86400, "BUDGET": 90 * 86400, "AUDIT": 400 * 86400}
     assert not any("expires_at" in i for i in items)
+
+
+def test_an_audit_row_is_never_written_over_an_existing_one(ops_table: Any, clock: FixedClock) -> None:
+    """Code review leo-relevance r14 #4: with a PutItem-only grant, the put itself must not replace a row."""
+    from botocore.exceptions import ClientError
+
+    from insights_radar.audit.log import AuditLog
+
+    class SameIds:
+        def uuid7(self) -> str:
+            return "0190-fixed"
+
+    log = AuditLog(ops_table, clock)
+    log._ids = SameIds()  # type: ignore[assignment]
+    log.record_actor("module:signal", "", "agent.kg_save_output", "n1")
+    # Another event's row at the key: not replaced, and the lost row is not silent (code review r54 #4).
+    with pytest.raises(ClientError):
+        log.record_actor("module:signal", "", "agent.kg_save_output", "n2")
+    (row,) = [i for i in ops_table.scan()["Items"] if i["pk"].startswith("AUDIT#")]
+    assert row["target"] == "n1"
+
+
+def test_an_audit_put_retried_after_a_lost_reply_is_not_an_error(ops_table: Any, clock: FixedClock) -> None:
+    """Code review leo-relevance r53 #1: the retry's condition fails on the row the first attempt wrote."""
+    from botocore.exceptions import ClientError
+
+    from insights_radar.audit.log import AuditLog
+
+    class Retried:
+        def __init__(self, table: Any) -> None:
+            self._t = table
+
+        def put_item(self, **kwargs: Any) -> None:
+            self._t.put_item(**kwargs)
+            self._t.put_item(**kwargs)  # the SDK's retry: its condition fails on the row just written
+
+    AuditLog(Retried(ops_table), clock).record_actor("system:test", "", "x.done", "t")
+    rows = ops_table.scan()["Items"]
+    assert [r["action"] for r in rows if r.get("kind") == "audit"] == ["x.done"]
+
+    class Throttled(Retried):
+        def put_item(self, **kwargs: Any) -> None:
+            raise ClientError({"Error": {"Code": "ThrottlingException"}}, "PutItem")
+
+    with pytest.raises(ClientError):
+        AuditLog(Throttled(ops_table), clock).record_actor("system:test", "", "x.done", "t")
 
 
 def test_graph_unlink_of_a_vanished_end_and_a_busy_graph(cypher: Any, clock: FixedClock) -> None:

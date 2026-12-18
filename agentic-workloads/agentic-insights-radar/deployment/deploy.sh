@@ -20,6 +20,7 @@
 #   AIR_CHAT_MEMORY_KEY (data-key or aws-owned; a new install uses data-key, an existing deployment keeps its own)
 #   AIR_WAF_RATE_LIMIT (default 2000 requests per 5 minutes per IP)
 #   AIR_WORKSPACE_RATE_PER_MINUTE (default 600 model-backed API calls a minute across non-admin users)
+#   AIR_TOPIC_JUDGE_BUDGET (default 200000 tokens a day for the digest's topic judge; 0 = off)
 # Every option above that is a switch takes only true or false; 0, 1, no and yes are refused.
 #   AIR_CHAT_MODEL (default sonnet-5-5)             AIR_PRICE_CLASS (default 100)
 #   AIR_MONTHLY_BUDGET_USD (default 0: no AWS Budget)
@@ -129,9 +130,12 @@ OPTIONS=(
   "slackSecretGeneration|AIR_SLACK_SECRET_GENERATION|0"
   "unsubscribeKeyGeneration|AIR_UNSUBSCRIBE_KEY_GENERATION|0"
   "workspaceRatePerMinute|AIR_WORKSPACE_RATE_PER_MINUTE|600"
+  "topicJudgeBudget|AIR_TOPIC_JUDGE_BUDGET|200000"
   "monthlyBudgetUsd|AIR_MONTHLY_BUDGET_USD|0"
   "reservedConcurrency|AIR_RESERVED_CONCURRENCY|false"
   "backupPlan|AIR_BACKUP|false"
+  "securityDetections|AIR_SECURITY_DETECTIONS|true"
+  "securityDetectionsAllow|AIR_SECURITY_DETECTIONS_ALLOW|"
   "suppressInvitation|AIR_SUPPRESS_INVITATION|false"
   "seed|AIR_SEED|"
   "domainName|AIR_DOMAIN_NAME|"
@@ -227,7 +231,7 @@ for spec in "${OPTIONS[@]}"; do
   # Switches take only true or false, in any case: 0, no and yes used to mean different things for
   # different options, so AIR_WEB_SEARCH=0 left web search on while AIR_BACKUP=0 turned it off (P2-050).
   case "$key" in
-    retainData|webSearch|reservedConcurrency|backupPlan|suppressInvitation|oidcTrustEmail|mcpIssuerSharesUsers)
+    retainData|webSearch|reservedConcurrency|backupPlan|securityDetections|suppressInvitation|oidcTrustEmail|mcpIssuerSharesUsers)
       value="$(lower "$value")"
       [[ "$value" == true || "$value" == false ]] \
         || air_die "$key must be true or false, not '${!var:-$value}' (set $var=true or $var=false)" ;;

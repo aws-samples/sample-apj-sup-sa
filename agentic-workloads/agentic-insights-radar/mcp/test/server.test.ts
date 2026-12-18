@@ -49,11 +49,13 @@ describe('tools', () => {
       list_modules: {},
       give_feedback: { node_id: 'gap/1', vote: 'up' },
       run_module: { slug: 'scout', confirm: true },
+      graph_schema: {}, // last, so the call indexes above stay put
     };
     const results = [];
     for (const [name, args] of Object.entries(calls)) results.push(await outcome(client, name, args));
     expect(hits).toHaveLength(Object.keys(calls).length);
     expect(hits).toContain('GET /api/insights/insight:pricing_move');
+    expect(hits).toContain('GET /api/graph/schema');
     expect(hits).toContain('POST /api/modules/scout/run');
     expect(rec.calls.some((c) => c.url.search.includes('include_closed=true'))).toBe(true);
     expect(JSON.parse(rec.calls[0].body)).toEqual({ query: 'acme', types: [], limit: 50 });
@@ -417,6 +419,49 @@ describe('instructions and sections', () => {
     expect(JSON.parse(rec.calls[12].body)).toEqual({ question: 'q', types: ['gap'] });
   });
 
+  it('topic watches: list and preview read, watching needs writes and confirm', async () => {
+    const rec = recorder({}, ok);
+    const reader = await connect(buildServer(api(rec.fetch)));
+    expect((await reader.listTools()).tools.map((t) => t.name)).not.toContain('watch_topic');
+    await outcome(reader, 'my_topics', {});
+    await outcome(reader, 'simulate_topic', { topic: 'port congestion' });
+    await outcome(reader, 'simulate_topic', {
+      topic: 'tariffs',
+      threshold: 0.5,
+      types: '["signal"]',
+      since: '2026-12-01T00:00:00Z',
+    });
+    const range = await outcome(reader, 'simulate_topic', { topic: 'x', threshold: 2 });
+    expect(range.isError).toBe(true);
+    const writer = await connect(buildServer(api(rec.fetch), { radarWrites: true }));
+    const unconfirmed = await outcome(writer, 'watch_topic', { topic: 'tariffs' });
+    expect(unconfirmed.isError).toBe(true);
+    expect(unconfirmed.text).toContain('ask the user to confirm');
+    await outcome(writer, 'watch_topic', { topic: 'tariffs', threshold: 0.4, types: ['trend'], confirm: true });
+    await outcome(writer, 'watch_topic', { topic: 'ports', confirm: true });
+    expect(rec.calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual([
+      'GET /api/me/watches/topics',
+      'POST /api/me/watches/topics/simulate',
+      'POST /api/me/watches/topics/simulate',
+      'POST /api/me/watches/topics',
+      'POST /api/me/watches/topics',
+    ]);
+    expect(JSON.parse(rec.calls[4].body)).toEqual({ topic: 'ports' }); // the server's defaults apply
+    expect(JSON.parse(rec.calls[1].body)).toEqual({ topic: 'port congestion' });
+    expect(JSON.parse(rec.calls[2].body)).toEqual({
+      topic: 'tariffs',
+      threshold: 0.5,
+      types: ['signal'],
+      since: '2026-12-01T00:00:00Z',
+    });
+    expect(JSON.parse(rec.calls[3].body)).toEqual({ topic: 'tariffs', threshold: 0.4, types: ['trend'] });
+    // An empty list means every type, as when left out: it is not sent, since the API refuses an empty one.
+    await outcome(reader, 'simulate_topic', { topic: 'ports', types: [] });
+    await outcome(writer, 'watch_topic', { topic: 'docks', types: [], confirm: true });
+    expect(JSON.parse(rec.calls[5].body)).toEqual({ topic: 'ports' });
+    expect(JSON.parse(rec.calls[6].body)).toEqual({ topic: 'docks' });
+  });
+
   it('radar writes dry run first and confirm', async () => {
     const rec = recorder({}, ok);
     const client = await connect(buildServer(api(rec.fetch), { radarWrites: true }));
@@ -493,7 +538,7 @@ describe('the deployment', () => {
   it('names the server and lists only its tools', async () => {
     const client = api(recorder().fetch);
     const all = toolNames();
-    expect(all).toHaveLength(28);
+    expect(all).toHaveLength(32);
     expect(all.slice(-3)).toEqual(['import_radar_entries', 'tag_radar_version', 'restore_radar_version']);
     expect([...(await names(buildServer(client, { radarWrites: true })))]).toEqual(all);
     const listed = buildServer(client, { name: 'acme-mcp', tools: ['whats_new', 'search', 'tag_radar_version'] });
@@ -502,6 +547,6 @@ describe('the deployment', () => {
     expect((await connected.listTools()).tools.map((t) => t.name)).toEqual(['search', 'whats_new']); // in tool order
     const off = buildServer(client, { tools: ['search', 'list_radars'], profile: { sections: { radars: false } } });
     expect([...(await names(off))]).toEqual(['search']); // a section turned off stays off
-    expect((await names(buildServer(client, { tools: null }))).size).toBe(25);
+    expect((await names(buildServer(client, { tools: null }))).size).toBe(28); // every read tool
   });
 });

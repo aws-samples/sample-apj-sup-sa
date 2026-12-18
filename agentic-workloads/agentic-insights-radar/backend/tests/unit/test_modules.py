@@ -8,6 +8,7 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
+from boto3.dynamodb.conditions import Key
 
 from insights_radar.core.clock import FixedClock
 from insights_radar.core.errors import (
@@ -113,6 +114,28 @@ def test_builtins_seeded_disabled_and_valid(repo: ModuleRepository) -> None:
     assert mods["draft"].interval_minutes == 0
 
 
+def test_the_digest_choice_is_stored_beside_the_schema(repo: ModuleRepository, ops_table: Any) -> None:
+    """A build without the digest flag rejects a field that carries it and reads the whole schema as empty, so a
+    rollback would turn off the module's attribute checks; the item keeps the schema in the form such a build
+    reads and the choice in digest_fields, which it ignores (code review leo-relevance r36 #1)."""
+    from insights_radar.modules.attributes import parse_schema
+
+    schema = parse_schema(
+        [
+            {"key": "why", "label": "Why", "type": "text", "digest": True},
+            {"key": "urgency", "type": "enum", "values": [{"value": "now", "label": "Now"}]},
+        ]
+    )
+    repo.update("signal", {"attribute_schema": schema}, repo.get("signal").version)
+    item = ops_table.get_item(Key={"pk": "MODULE#signal", "sk": "DEF"})["Item"]
+    assert all("digest" not in f for f in item["attribute_schema"])
+    assert item["digest_fields"] == ["why"]
+    assert [f.key for f in repo.get("signal").attribute_schema.digested()] == ["why"]
+    repo.update("signal", {"attribute_schema": parse_schema(schema.to_public()[1:])}, repo.get("signal").version)
+    item = ops_table.get_item(Key={"pk": "MODULE#signal", "sk": "DEF"})["Item"]
+    assert item["digest_fields"] == [] and not repo.get("signal").attribute_schema.digested()  # r43 #2
+
+
 def test_seed_does_not_overwrite_edits(repo: ModuleRepository) -> None:
     m = repo.get("signal")
     repo.update("signal", {"enabled": True, "instructions": "Mine"}, m.version)
@@ -214,6 +237,32 @@ def test_custom_create_update_delete(repo: ModuleRepository, clock: FixedClock) 
     repo.delete(m.slug)
     with pytest.raises(NotFoundError):
         repo.get(m.slug)
+
+
+def test_deleting_a_module_removes_its_whole_watch_partition(repo: ModuleRepository, ops_table: Any) -> None:
+    """A live source and its checkpoint (which holds its inbox) go with the module, and so does any other row in
+    the WATCH partition, such as the checkpoint of a source deleted earlier (pagination is not exercised: three
+    rows fit one page). Of the module's own partition only its run history stays; the WATCH partitions of other
+    modules, including one whose slug extends this one, are untouched."""
+    m = repo.create(custom(grants=custom().grants | {ToolGrant.SOURCES}), "user:admin")
+    live = repo.add_source(m.slug, "Desk forum", SourceType.WEB_PAGE, "https://forum.example.com/desks")
+    for sk in (f"SRC#{live.id}", "SRC#deleted-earlier", "OTHER#row"):
+        ops_table.put_item(Item={"pk": f"WATCH#{m.slug}", "sk": sk, "status": "ok"})
+    for other in ("WATCH#other", f"WATCH#{m.slug}-2"):
+        ops_table.put_item(Item={"pk": other, "sk": "SRC#x", "status": "ok"})
+    ops_table.put_item(Item={"pk": f"MODULE#{m.slug}", "sk": "RUN#r1", "status": "ok"})
+    repo.record_prompt(m, "user:admin")
+    repo.begin_progress_slot(m.slug)
+    repo.set_auto_approve(m.slug, True)  # the proposal switch and counters go too
+    repo.propose_source(m.slug, "u-1", "Feed", SourceType.RSS, "https://feed.example.com/rss")
+    assert repo.prompt_history(m.slug)
+    assert "Item" in ops_table.get_item(Key={"pk": f"MODULE#{m.slug}", "sk": "PROGRESS"})
+    repo.delete(m.slug)
+    assert ops_table.query(KeyConditionExpression=Key("pk").eq(f"WATCH#{m.slug}"))["Items"] == []
+    left = ops_table.query(KeyConditionExpression=Key("pk").eq(f"MODULE#{m.slug}"))["Items"]
+    assert [i["sk"] for i in left] == ["RUN#r1"]
+    for other in ("WATCH#other", f"WATCH#{m.slug}-2"):
+        assert "Item" in ops_table.get_item(Key={"pk": other, "sk": "SRC#x"})
 
 
 def test_create_rejects_builtin_shapes(repo: ModuleRepository) -> None:
@@ -343,6 +392,18 @@ def test_andon_fails_closed_on_read_error(repo: ModuleRepository, monkeypatch: p
 
     monkeypatch.setattr(repo._t, "get_item", boom)
     assert not repo.andon().genai_enabled
+
+
+@pytest.mark.parametrize("stored", ["false", "true", 1, 0, None])
+def test_andon_counts_only_a_stored_true_as_on(repo: ModuleRepository, ops_table: Any, stored: Any) -> None:
+    """The API writes a boolean; anything else in the item (a hand edit, the string "false") reads as off."""
+    item: dict[str, Any] = {"pk": "ANDON", "sk": "STATE"}
+    if stored is not None:
+        item["genai_enabled"] = stored
+    ops_table.put_item(Item=item)
+    assert repo.andon().genai_enabled is False
+    repo.set_andon(True, None, "u")
+    assert repo.andon().genai_enabled is True
 
 
 # ---- service ----------------------------------------------------------------------------
@@ -641,3 +702,60 @@ def test_a_scheduled_run_leaves_room_for_the_days_later_slots(
     manual = svc.start("trend", "manual", "u")  # by hand: the whole remainder, as before
     assert manual.budget_hold == 5_590
     assert svc.slots_left_today(0) >= 1  # an on-demand module (interval 0) counts one slot
+
+
+def test_an_instruction_update_can_require_the_text_it_read(repo: ModuleRepository) -> None:
+    s = repo.add_source("scout", "Desk", SourceType.WEB_PAGE, "https://forum.example.com/x", "first")
+    assert repo.update_source("scout", s.id, {"instruction": "second"}, if_instruction="first").instruction == "second"
+    with pytest.raises(ConflictError) as err:
+        repo.update_source("scout", s.id, {"instruction": "third"}, if_instruction="first")
+    assert err.value.details == {"code": "source_changed"}
+    assert repo.get_source("scout", s.id).instruction == "second"
+    repo.delete_source("scout", s.id)
+    with pytest.raises(NotFoundError):
+        repo.update_source("scout", s.id, {"instruction": "x"}, if_instruction="second")
+
+
+def test_an_empty_held_instruction_matches_a_source_stored_without_one(repo: ModuleRepository) -> None:
+    """A source item with no instruction attribute reads back as "", so the seed's update conditioned on ""
+    lands (code review leo-relevance r36 #2); "" still does not match a source that holds a text."""
+    s = repo.add_source("scout", "Desk", SourceType.WEB_PAGE, "https://forum.example.com/z", "first")
+    repo._t.update_item(Key={"pk": "MODULE#scout", "sk": f"SRC#{s.id}"}, UpdateExpression="REMOVE instruction")
+    assert repo.get_source("scout", s.id).instruction == ""
+    assert repo.update_source("scout", s.id, {"instruction": "seeded"}, if_instruction="").instruction == "seeded"
+    with pytest.raises(ConflictError):
+        repo.update_source("scout", s.id, {"instruction": "x"}, if_instruction="")
+    assert repo.get_source("scout", s.id).instruction == "seeded"
+
+
+def test_a_retirement_can_require_the_instruction_it_read(repo: ModuleRepository) -> None:
+    """disable_source's held instruction (code review leo-relevance r37 #1), as update_source's."""
+    s = repo.add_source("scout", "Desk", SourceType.WEB_PAGE, "https://forum.example.com/r", "first")
+    with pytest.raises(ConflictError) as err:
+        repo.disable_source("scout", s.id, if_instruction="other")
+    assert err.value.details == {"code": "source_changed"} and repo.get_source("scout", s.id).enabled
+    repo.disable_source("scout", s.id, if_instruction="first")
+    assert not repo.get_source("scout", s.id).enabled
+    bare = repo.add_source("scout", "Desk", SourceType.WEB_PAGE, "https://forum.example.com/q", "x")
+    repo._t.update_item(Key={"pk": "MODULE#scout", "sk": f"SRC#{bare.id}"}, UpdateExpression="REMOVE instruction")
+    repo.disable_source("scout", bare.id, if_instruction="")
+    assert not repo.get_source("scout", bare.id).enabled
+    repo.delete_source("scout", s.id)
+    with pytest.raises(NotFoundError):
+        repo.disable_source("scout", s.id, if_instruction="first")
+
+
+def test_a_conditional_update_on_a_source_deleted_after_it_was_read_is_not_found(
+    repo: ModuleRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = repo.add_source("scout", "Desk", SourceType.WEB_PAGE, "https://forum.example.com/y", "first")
+    reads = iter([s])
+    real = repo.get_source
+
+    def first_then_real(slug: str, source_id: str) -> Any:
+        return next(reads, None) or real(slug, source_id)
+
+    monkeypatch.setattr(repo, "get_source", first_then_real)
+    repo.delete_source("scout", s.id)
+    with pytest.raises(NotFoundError):
+        repo.update_source("scout", s.id, {"instruction": "x"}, if_instruction="first")

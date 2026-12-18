@@ -407,7 +407,7 @@ def test_a_problem_reported_again_by_a_later_run_is_counted_once(ctx: TestContex
     # Code review ddb340c #5: a page a resumed run read again added its problems to the totals again.
     ctx.legacy_import.mark_graph("air-1-0-graph")
     ctx.ops_table.put_item(
-        Item={"pk": "MIGRATION#import_graph_nodes:air-1-0-graph", "sk": "TOTAL", "skipped": {"N#broken"}}
+        Item={"pk": "MIGRATION#import_graph_nodes:air-1-0-graph", "sk": "TOTAL", "skipped": {"N#broken"}, "v": 2}
     )
     legacy.run_import(ctx.ops_table, MigrationLedger(ctx.ops_table), ctx.legacy_import, lambda: True, "air-1-0-graph")
     mark = ctx.ops_table.get_item(Key={"pk": "MIGRATION#import_graph_nodes:air-1-0-graph", "sk": "DONE"})["Item"]
@@ -1004,6 +1004,45 @@ def test_a_1_0_draft_of_an_idea_deleted_during_the_import_goes_too(ctx: TestCont
     assert "Item" in ctx.ops_table.get_item(Key={"pk": "GRAPHDELETE", "sk": draft}, ConsistentRead=True)
 
 
+def _idea_with_drafts(ctx: TestContext, table: Any, n: int, drafts: int) -> tuple[str, list[str]]:
+    idea = f"content_idea/0190a000-0000-7000-8000-0000000001{n:02d}"
+    ids = [f"content_draft/0190a000-0000-7000-8000-0000000002{n:01d}{i}" for i in range(drafts)]
+    table.put_item(Item={**_node(idea, "Idea"), "type": "content_idea", "module": "content"})
+    for d in ids:
+        table.put_item(Item={**_node(d, "Draft " + d[-2:]), "type": "content_draft", "module": "draft"})
+        table.put_item(Item=_edge(idea, EdgeType.HAS_DRAFT, d))
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    return idea, ids
+
+
+def test_every_draft_of_an_idea_deleted_during_the_import_goes(ctx: TestContext, table: Any) -> None:
+    # Two drafts of one idea, read and flagged by the reads-then-write path.
+    idea, drafts = _idea_with_drafts(ctx, table, 1, 2)
+    report = ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.graph.delete(idea)
+    ctx.legacy_import.edges(report)
+    assert all(ctx.graph.is_deleting(d) for d in drafts)
+
+
+def test_a_stale_delete_mark_on_an_idea_still_there_leaves_its_draft(ctx: TestContext, table: Any) -> None:
+    # The old query's ``a IS NULL``: a mark on an idea the graph still holds changes nothing.
+    idea, (draft,) = _idea_with_drafts(ctx, table, 2, 1)
+    report = ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.cypher.run("MERGE (:V:Gone {`~id`: $g})", {"g": f"GONE#{idea}"})
+    ctx.legacy_import.edges(report)
+    assert not ctx.graph.is_deleting(draft)
+    assert "Item" not in ctx.ops_table.get_item(Key={"pk": "GRAPHDELETE", "sk": draft}, ConsistentRead=True)
+
+
+def test_a_draft_of_a_deleted_idea_held_by_a_merge_is_left_to_the_merge(ctx: TestContext, table: Any) -> None:
+    idea, (draft,) = _idea_with_drafts(ctx, table, 3, 1)
+    report = ctx.legacy_import.nodes(legacy.ImportReport())
+    ctx.graph.delete(idea)
+    ctx.cypher.run("MATCH (n:V:Node {`~id`: $d}) SET n.merge_into = $t", {"d": draft, "t": ACME})
+    ctx.legacy_import.edges(report)
+    assert "Item" not in ctx.ops_table.get_item(Key={"pk": "GRAPHDELETE", "sk": draft}, ConsistentRead=True)
+
+
 def test_problems_past_the_kept_room_are_said_in_the_done_mark_and_the_report(
     ctx: TestContext, caplog: pytest.LogCaptureFixture, monkeypatch: Any
 ) -> None:
@@ -1057,3 +1096,89 @@ def test_a_pass_finished_on_an_earlier_run_still_says_its_problems_overflowed(
     with caplog.at_level(logging.INFO, logger=workers.log.name):
         workers.seed({}, None, ctx)
     assert _seed_log(caplog)["graph_imported"]["skipped_more"] is True
+
+
+def _done(ctx: TestContext, name: str, **fields: Any) -> None:
+    key = {"pk": f"MIGRATION#import_graph_{name}:air-1-0-graph", "sk": "DONE"}
+    ctx.ops_table.put_item(Item={**key, "kind": "migration", "runs": 1, **fields})
+
+
+def test_done_marks_of_an_import_that_wrote_no_nodes_are_not_trusted(ctx: TestContext) -> None:
+    """Leo prod 2026-12-10: Neptune ran the old node MERGE as a no-op, so the marks said done with 0 nodes."""
+    ledger = MigrationLedger(ctx.ops_table)
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.mark_finished("air-1-0-graph")
+    _done(ctx, "nodes", nodes=0, keys=3, edges=0)
+    _done(ctx, "edges", nodes=0, keys=0, edges=0)
+    out = legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph")
+    assert out is not None and out["finished"] and out["nodes"] == 3 and out["edges"] == 2
+    mark = ctx.ops_table.get_item(Key={"pk": "MIGRATION#import_graph_nodes:air-1-0-graph", "sk": "DONE"})["Item"]
+    assert mark["v"] == legacy.IMPORT_VERSION and mark["nodes"] == 3 and mark["runs"] == 1
+    assert legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph") is None
+
+
+@pytest.mark.parametrize("fields", [{"v": legacy.IMPORT_VERSION, "nodes": 0}, {"nodes": 3}, {"nodes": 0, "runs": None}])
+def test_done_marks_with_a_version_or_with_nodes_are_trusted(ctx: TestContext, fields: dict[str, Any]) -> None:
+    """The last case is a Dec 8-9 build's mark: it counted only its last run and has no ``runs``."""
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    _done(ctx, "nodes", keys=0, edges=0, **fields)
+    if fields.get("runs", 1) is None:
+        key = {"pk": "MIGRATION#import_graph_nodes:air-1-0-graph", "sk": "DONE"}
+        ctx.ops_table.update_item(Key=key, UpdateExpression="REMOVE runs")
+    _done(ctx, "edges", nodes=0, keys=0, edges=0, v=legacy.IMPORT_VERSION)
+    ledger = MigrationLedger(ctx.ops_table)
+    assert legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph") is None
+
+
+def _pending(ctx: TestContext) -> Any:
+    rows = ctx.cypher.run("MATCH (m:V:ImportMark {`~id`: $id}) RETURN m.pending AS p", {"id": "IMPORT#air-1-0-graph"})
+    return rows[0]["p"] if rows else None
+
+
+def test_a_reset_that_dies_partway_resets_again_with_the_merge_gate_up(ctx: TestContext) -> None:
+    """Security review 72c9a8a5 #1: deleting the trigger first lost every 1.0 edge when the reset was cut short."""
+
+    class Dies:
+        def __init__(self, table: Any, after: int) -> None:
+            self._t, self._left = table, after
+
+        def delete_item(self, **kw: Any) -> Any:
+            if kw["Key"]["pk"].startswith("MIGRATION#import_graph_lease:"):
+                return self._t.delete_item(**kw)
+            if self._left == 0:
+                raise RuntimeError("throttled")
+            self._left -= 1
+            return self._t.delete_item(**kw)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._t, name)
+
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    ctx.legacy_import.mark_finished("air-1-0-graph")
+    _done(ctx, "nodes", nodes=0, keys=3, edges=0)
+    _done(ctx, "edges", nodes=0, keys=0, edges=0)
+    ledger = MigrationLedger(ctx.ops_table)
+    for after in range(6):  # each point the reset can stop at: 3 edges items, then 3 nodes items
+        with pytest.raises(RuntimeError):
+            legacy.run_import(Dies(ctx.ops_table, after), ledger, ctx.legacy_import, lambda: True, "air-1-0-graph")
+        assert _pending(ctx) is True and legacy._stale_marks(ctx.ops_table, "air-1-0-graph")
+    out = legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph")
+    assert out is not None and out["finished"] and out["nodes"] == 3 and out["edges"] == 2
+    assert _pending(ctx) is None
+
+
+def test_an_unfinished_pass_with_no_version_starts_again(ctx: TestContext) -> None:
+    """Security review 72c9a8a5 #2: the pages before its cursor may have been read by the no-op query."""
+    ctx.legacy_import.mark_graph("air-1-0-graph")
+    key = {"pk": "MIGRATION#import_graph_nodes:air-1-0-graph", "sk": "TOTAL"}
+    ctx.ops_table.put_item(Item={**key, "nodes": 0, "runs": 1})
+    state = {"pk": "MIGRATION#import_graph_nodes:air-1-0-graph:v1", "sk": "STATE"}
+    ctx.ops_table.put_item(Item={**state, "kind": "migration", "cursor": {"pk": "N#zzz", "sk": "META"}})
+    assert legacy._stale_marks(ctx.ops_table, "air-1-0-graph")
+    ledger = MigrationLedger(ctx.ops_table)
+    out = legacy.run_import(ctx.ops_table, ledger, ctx.legacy_import, lambda: True, "air-1-0-graph")
+    assert out is not None and out["finished"] and out["nodes"] == 3
+    total = ctx.ops_table.get_item(Key=key)["Item"]
+    assert total["v"] == legacy.IMPORT_VERSION and total["runs"] == 1
+    ctx.ops_table.delete_item(Key={**key, "sk": "DONE"})  # a pass the fixed code started is trusted
+    assert not legacy._stale_marks(ctx.ops_table, "air-1-0-graph")

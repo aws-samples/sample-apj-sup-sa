@@ -23,6 +23,7 @@ import InsightDetailPage from '@/pages/InsightDetailPage';
 import WhatsNewPage from '@/pages/WhatsNewPage';
 import InsightsPage from '@/pages/InsightsPage';
 import { ModulePage, ModulesPage } from '@/pages/ModulesPage';
+import { DocsPage } from '@/pages/DocsPage';
 import { ProductPage, ProductsPage } from '@/pages/ProductsPage';
 import RadarPage from '@/pages/RadarPage';
 import RadarsPage from '@/pages/RadarsPage';
@@ -107,6 +108,8 @@ export function AppRoutes() {
           <Route path="/products/:id" element={sectionVisible('products') ? <ProductPage /> : <SectionOff what="Products" />} />
           <Route path="/modules" element={<ModulesPage />} />
           <Route path="/modules/:slug" element={<ModulePage />} />
+          <Route path="/docs" element={<DocsPage />} />
+          <Route path="/docs/:id" element={<DocsPage />} />
           <Route
             path="/admin"
             element={

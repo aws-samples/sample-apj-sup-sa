@@ -9,7 +9,7 @@ import pytest
 
 from insights_radar.core.clock import FixedClock
 from insights_radar.core.errors import ValidationError
-from insights_radar.modules.repository import ModuleRepository
+from insights_radar.modules.repository import ModuleRepository, address_key
 from insights_radar.profile.repository import ProfileRepository
 from insights_radar.seed.bundle import Seeder, parse_bundle
 
@@ -357,6 +357,23 @@ def test_a_source_an_administrator_already_added_is_left_alone(
     assert [x.name for x in mine] == ["Mine"]
 
 
+def test_a_full_module_is_reported_and_its_source_added_on_the_next_deploy(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review 6615dcd7 #2: the 500-source 409 was taken for an administrator's own source and never retried.
+    seeder, modules, _ = parts
+    src = BUNDLE["sources"][0]
+    monkeypatch.setattr("insights_radar.modules.repository.MAX_SOURCES", 0)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["sources_added"] == 0 and any("at most 0" in e for e in out["errors"])
+    monkeypatch.undo()
+    # Not recorded as an administrator's, and the bundle not marked applied: the next deploy of the very same
+    # bundle adds it (code review 71cddecc #3), where a skip or a saved digest would hold for good.
+    again = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert again["sources_added"] >= 1 and again["errors"] == []
+    assert any(x.address == src["address"] for x in modules.list_sources(src["module"]))
+
+
 def test_a_custom_module_an_administrator_made_first_is_theirs(
     parts: tuple[Seeder, ModuleRepository, ProfileRepository],
 ) -> None:
@@ -611,7 +628,9 @@ def test_a_passing_profile_failure_leaves_the_bundle_to_be_tried_again(
     with patch.object(profile, "put", side_effect=ReadTimeoutError(endpoint_url="https://ddb")):
         first = seeder.apply(parse_bundle(BUNDLE)).to_public()
     assert first["errors"] == ["profile: ReadTimeoutError"]
+    assert first["retry"] is True  # reported, not only left unapplied (code review portleo14c L2)
     again = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert again["retry"] is False
     assert again["profile"] == "applied" and profile.get().app_name == BUNDLE["profile"]["app_name"]
 
 
@@ -651,6 +670,7 @@ def test_a_failed_ownership_read_is_retried_and_never_overwrites(
     with patch.object(profile, "get_for_write", side_effect=err):
         first = seeder.apply(parse_bundle(BUNDLE)).to_public()
     assert first["errors"] == ["profile: ThrottlingException"] and profile.get().app_name == "Admin name"
+    assert first["retry"] is True  # code review portleo14e NIT-3
     # Not marked applied, so the next deploy decides again, on a real read, and keeps the admin's profile.
     assert seeder.apply(parse_bundle(BUNDLE)).to_public()["profile"] == "kept (edited by an administrator)"
 
@@ -669,7 +689,9 @@ def test_a_permanent_profile_error_is_applied_once_its_cause_is_fixed(
     with patch.object(profile, "put", side_effect=err):
         first = seeder.apply(parse_bundle(BUNDLE)).to_public()
     assert first["errors"] == ["profile: AccessDeniedException"]
-    assert seeder.apply(parse_bundle(BUNDLE)).to_public()["profile"] == "applied"  # the cause was fixed
+    assert first["retry"] is True  # a permanent cause is reported as retry too (code review portleo14d L2)
+    fixed = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert fixed["profile"] == "applied" and fixed["retry"] is False  # the cause was fixed
 
 
 def test_a_failure_of_the_read_inside_put_is_tried_again(
@@ -694,6 +716,7 @@ def test_a_failure_of_the_read_inside_put_is_tried_again(
     with patch.object(profile._t, "get_item", side_effect=profile_reads):
         first = seeder.apply(parse_bundle(BUNDLE)).to_public()
     assert first["errors"] == ["profile: AccessDeniedException"]
+    assert first["retry"] is True  # code review portleo14e NIT-3
     assert seeder.apply(parse_bundle(BUNDLE)).to_public()["profile"] == "applied"
 
 
@@ -835,6 +858,30 @@ def test_a_partly_applied_bundle_whose_save_fails_is_retried_without_a_read_back
 
 
 @pytest.mark.parametrize(
+    ("code", "status", "transient"),
+    [
+        ("ThrottlingException", 400, True),
+        ("TransactionConflictException", 400, True),
+        ("ExpiredTokenException", 400, True),  # credentials that ran out late in a long run
+        ("RequestTimeout", 408, True),
+        ("RequestTimeoutException", 400, True),
+        ("LimitExceededException", 400, True),
+        ("ServiceUnavailable", 503, True),
+        ("", 500, True),  # a 5xx with no listed code
+        ("AccessDeniedException", 400, False),
+        ("ValidationException", 400, False),
+    ],
+)
+def test_seed_state_errors_are_sorted_into_retry_or_fail(code: str, status: int, transient: bool) -> None:
+    from botocore.exceptions import ClientError
+
+    from insights_radar.seed.bundle import _transient
+
+    err = ClientError({"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "PutItem")
+    assert _transient(err) is transient
+
+
+@pytest.mark.parametrize(
     "response",
     [
         {"Error": {"Code": "AccessDeniedException"}, "ResponseMetadata": {"HTTPStatusCode": 400}},
@@ -940,10 +987,14 @@ def test_a_step_failure_survives_a_throttled_save(
     assert not [r for r in caplog.records if r.levelname == "ERROR"]
 
 
+@pytest.mark.parametrize("signal", [KeyboardInterrupt, SystemExit])
 def test_an_interrupt_stays_an_interrupt_when_the_save_is_refused(
-    parts: tuple[Seeder, ModuleRepository, ProfileRepository], monkeypatch: pytest.MonkeyPatch
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    signal: type[BaseException],
 ) -> None:
-    """Code review 8d71fb11: a refused save after a KeyboardInterrupt turned the interrupt into a ClientError."""
+    """Code review 8d71fb11: a refused save after a KeyboardInterrupt or exit turned it into a ClientError."""
     from botocore.exceptions import ClientError
 
     seeder, _, _ = parts
@@ -958,13 +1009,43 @@ def test_an_interrupt_stays_an_interrupt_when_the_save_is_refused(
         return real_put(**kwargs)
 
     def interrupted(bundle: Any, state: Any, result: Any) -> None:
-        raise KeyboardInterrupt
+        raise signal
 
     monkeypatch.setattr(seeder._t, "put_item", put)
     monkeypatch.setattr(seeder, "_apply", interrupted)
-    with pytest.raises(KeyboardInterrupt) as raised:
+    with pytest.raises(signal) as raised:
         seeder.apply(parse_bundle(BUNDLE))
-    assert raised.value.__cause__ is denied
+    assert raised.value.__cause__ is None and raised.value.__context__ is denied
+    # The refused save is only on record in the log, since the interrupt is what gets raised.
+    assert any(r.levelname == "ERROR" and "while stopping" in r.getMessage() for r in caplog.records)
+
+
+def test_a_messageless_step_failure_is_named_without_a_trailing_colon(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Code review ec0de420: the note for a step failure with no message names its type only."""
+    from botocore.exceptions import ClientError
+
+    seeder, _, _ = parts
+    real_put = seeder._t.put_item
+    denied = ClientError(
+        {"Error": {"Code": "AccessDeniedException"}, "ResponseMetadata": {"HTTPStatusCode": 400}}, "PutItem"
+    )
+
+    def put(**kwargs: Any) -> Any:
+        if kwargs["Item"].get("pk") == "SEED":
+            raise denied
+        return real_put(**kwargs)
+
+    def broken(bundle: Any, state: Any, result: Any) -> None:
+        raise RuntimeError()
+
+    monkeypatch.setattr(seeder._t, "put_item", put)
+    monkeypatch.setattr(seeder, "_apply", broken)
+    with pytest.raises(ClientError) as raised:
+        seeder.apply(parse_bundle(BUNDLE))
+    notes = getattr(raised.value, "__notes__", [])
+    assert any(n.endswith("after a failed step: RuntimeError") for n in notes), notes
 
 
 def test_a_transaction_conflict_on_the_seed_state_save_is_retried(
@@ -978,14 +1059,661 @@ def test_a_transaction_conflict_on_the_seed_state_save_is_retried(
     real_put = seeder._t.put_item
 
     def put(**kwargs: Any) -> Any:
+        nonlocal saved
         if kwargs["Item"].get("pk") == "SEED":
+            saved = True
             raise ClientError(
                 {"Error": {"Code": "TransactionConflictException"}, "ResponseMetadata": {"HTTPStatusCode": 400}},
                 "PutItem",
             )
         return real_put(**kwargs)
 
+    real_get = seeder._t.get_item
+    saved = False
+    read_backs: list[dict[str, Any]] = []
+
+    def get(**kwargs: Any) -> Any:
+        if saved and kwargs.get("Key", {}).get("pk") == "SEED":
+            read_backs.append(kwargs)
+        return real_get(**kwargs)
+
     monkeypatch.setattr(seeder._t, "put_item", put)
+    monkeypatch.setattr(seeder._t, "get_item", get)
     result = seeder.apply(parse_bundle(BUNDLE))  # the save conflicts and nothing landed, so the read-back misses
+    assert len(read_backs) == 1, "the bundle was applied in full, so the stored digest is read back once"
     assert result.retry and not result.complete
     assert result.errors[-1] == "saving the seed state: TransactionConflictException"
+
+
+@pytest.mark.parametrize(
+    "code", ["ExpiredToken", "Throttling", "RequestThrottled", "TooManyRequestsException", "SlowDown"]
+)
+def test_s3_names_for_a_passing_cause_are_retried(code: str) -> None:
+    """S3 answers the bundle read with its own codes, some with a 400 status."""
+    from botocore.exceptions import ClientError
+
+    from insights_radar.seed.bundle import _transient
+
+    assert _transient(ClientError({"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": 400}}, "GetObject"))
+
+
+@pytest.mark.parametrize("step", [KeyboardInterrupt, RuntimeError])
+def test_a_bug_in_the_state_save_does_not_hide_the_step_failure(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository],
+    monkeypatch: pytest.MonkeyPatch,
+    step: type[BaseException],
+) -> None:
+    """A TypeError while saving is lasting, and the interrupt or step error is kept."""
+    seeder, _, _ = parts
+
+    def stopped(*_a: Any, **_k: Any) -> None:
+        raise step("stopped")
+
+    def broken(*_a: Any, **_k: Any) -> None:
+        raise TypeError("not serialisable")
+
+    monkeypatch.setattr(seeder, "_apply", stopped)
+    monkeypatch.setattr(seeder, "_save_state", broken)
+    with pytest.raises((step, TypeError)) as raised:
+        seeder.apply(parse_bundle(BUNDLE))
+    if step is KeyboardInterrupt:
+        assert isinstance(raised.value, KeyboardInterrupt)
+    else:
+        assert isinstance(raised.value, TypeError) and isinstance(raised.value.__cause__, RuntimeError)
+        assert hasattr(raised.value, "seed_result")
+
+
+def _proposed(modules: ModuleRepository, address: str = "") -> Any:
+    from insights_radar.modules.model import SourceType
+
+    src = BUNDLE["sources"][0]
+    return modules.propose_source(
+        src["module"], "u-reader", "A reader's feed", SourceType(src["type"]), address or src["address"]
+    )
+
+
+def _seeder(parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any) -> tuple[Seeder, list[Any]]:
+    _, modules, profile = parts
+    rejected: list[Any] = []
+    return Seeder(ops_table, modules, profile, on_reject=rejected.append), rejected
+
+
+def test_the_seed_takes_over_a_readers_waiting_proposal_at_a_bundle_address(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any
+) -> None:
+    # Ported from Leo (b275bc3f M1 and after): a reader's proposal at the address kept the bundle's source out.
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    prop = _proposed(modules, "https://WWW.FederalRegister.gov/api/v1/documents.json")  # matched as add_source does
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["proposals_rejected"] == 1 and out["sources_added"] == 1 and out["errors"] == []
+    rows = modules.list_sources("scout", consistent=True)
+    mine = [s for s in rows if s.name == "Federal Register"]
+    assert len(mine) == 1 and not mine[0].pending and mine[0].instruction == "BIS and USTR only"
+    assert all(s.id != prop.id for s in rows)
+    assert rejected == [
+        {
+            "module": "scout",
+            "id": prop.id,
+            "name": "A reader's feed",
+            "type": "public_api",
+            "proposed_by": "u-reader",
+            "address": rejected[0]["address"],
+            "scheme": "https",
+            "port": None,
+            "was": "waiting",
+        }
+    ]
+    # In audit form, as the API's reject records it: the host, and a hash in place of the path.
+    assert rejected[0]["address"].startswith("https://www.federalregister.gov (sha256:")
+    assert "documents.json" not in rejected[0]["address"]
+
+
+def test_an_approved_proposal_at_a_bundle_address_stays_the_managers(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any
+) -> None:
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    prop = _proposed(modules)
+    modules.decide_proposal("scout", prop.id, approve=True)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["proposals_rejected"] == 0 and out["sources_added"] == 0 and out["sources_skipped"] == 1
+    assert rejected == [] and modules.get_source("scout", prop.id).name == "A reader's feed"
+
+
+def test_a_full_module_keeps_the_readers_proposal_and_adds_the_source_later(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    prop = _proposed(modules)
+    monkeypatch.setattr("insights_radar.modules.repository.MAX_SOURCES", 0)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["proposals_rejected"] == 0 and out["retry"] and len(out["errors"]) == 1  # refused before any match
+    assert modules.get_source("scout", prop.id).pending and rejected == []
+    monkeypatch.undo()
+    again = seeder.apply(parse_bundle(BUNDLE)).to_public()  # the same bundle: not marked applied before
+    assert again["proposals_rejected"] == 1 and again["sources_added"] == 1
+
+
+def test_a_proposal_approved_while_the_seed_ran_stays_the_managers(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from insights_radar.core.errors import ConflictError
+
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    prop = _proposed(modules)
+    real, real_delete = modules.decide_proposal, modules.delete_unreviewed
+
+    def manager_first(slug: str, sid: str) -> Any:
+        real(slug, sid, approve=True)  # a manager's approval lands first
+        with pytest.raises(ConflictError):  # the real condition refuses an approved one (code review 5db4bbe1 LOW-2)
+            real_delete(slug, sid)
+        raise ConflictError("a manager has reviewed this source", {"code": "source_reviewed"})
+
+    monkeypatch.setattr(modules, "delete_unreviewed", manager_first)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["proposals_rejected"] == 0 and out["sources_added"] == 0 and rejected == []
+    assert not modules.get_source("scout", prop.id).pending
+
+
+def test_a_proposal_rejected_by_a_manager_while_the_seed_ran_is_theirs_to_record(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    _proposed(modules)
+    real, real_delete = modules.decide_proposal, modules.delete_unreviewed
+
+    def manager_first(slug: str, sid: str) -> Any:
+        real(slug, sid, approve=False)
+        return real_delete(slug, sid)  # the real delete finds it gone (NotFoundError)
+
+    monkeypatch.setattr(modules, "delete_unreviewed", manager_first)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["proposals_rejected"] == 0 and out["sources_added"] == 1 and rejected == []
+
+
+def test_the_takeover_leaves_the_proposal_when_the_module_has_no_room_for_the_bundles(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The address matched, but no room is left for the bundle's source once the proposal goes: it stays.
+    import types
+
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    prop = _proposed(modules)
+    monkeypatch.setattr("insights_radar.seed.bundle.module_repository", types.SimpleNamespace(MAX_SOURCES=0))
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["retry"] and any("module is full" in e for e in out["errors"]) and rejected == []
+    assert modules.get_source("scout", prop.id).pending
+
+
+def test_an_auto_approved_proposal_no_manager_reviewed_is_taken_over_too(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any
+) -> None:
+    # Security review 980617f9 L1: with auto-approval on, a reader's proposal went live and claimed the address.
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    modules.set_auto_approve("scout", True)
+    prop = _proposed(modules)
+    assert prop.auto_approved and not prop.pending
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["proposals_rejected"] == 1 and out["sources_added"] == 1
+    (row,) = [
+        s for s in modules.list_sources("scout", consistent=True) if address_key(s.address) == address_key(prop.address)
+    ]
+    assert row.id != prop.id and row.instruction == "BIS and USTR only" and not row.auto_approved
+    assert rejected[0]["was"] == "auto_approved"
+    assert modules.proposals_state("scout") == {"auto_approve": True, "paused": False}
+    live = ops_table.get_item(Key={"pk": "MODULE#scout", "sk": "PROPOSALS"})["Item"]["live"]
+    assert live == 0  # its share given back by the delete
+
+
+def test_an_auto_approved_proposal_a_manager_gave_an_instruction_stays_theirs(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any
+) -> None:
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    modules.set_auto_approve("scout", True)
+    prop = _proposed(modules)
+    modules.update_source("scout", prop.id, {"instruction": "Only the BIS rules"})
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["proposals_rejected"] == 0 and out["sources_skipped"] == 1 and rejected == []
+    assert modules.get_source("scout", prop.id).instruction == "Only the BIS rules"
+
+
+def test_a_bundle_source_that_cannot_be_stored_leaves_the_readers_proposal(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any
+) -> None:
+    # Code review 980617f9 #1: the seed rejected the proposal, then the add failed validation: both were lost.
+    from insights_radar.modules.model import SOURCE_INSTRUCTION_MAX
+
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    prop = _proposed(modules)
+    bad = {**BUNDLE, "sources": [{**BUNDLE["sources"][0], "instruction": "x" * (SOURCE_INSTRUCTION_MAX + 1)}]}
+    out = seeder.apply(parse_bundle(bad)).to_public()
+    assert out["proposals_rejected"] == 0 and len(out["errors"]) == 1 and rejected == []
+    assert modules.get_source("scout", prop.id).pending
+
+
+def test_a_full_module_that_already_has_the_address_is_not_retried(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review 980617f9 #4: a module at its cap made every deploy apply the bundle again.
+    from insights_radar.modules.model import SourceType
+
+    seeder, modules, _ = parts
+    src = BUNDLE["sources"][0]
+    modules.add_source(src["module"], "Mine", SourceType(src["type"]), src["address"])
+    monkeypatch.setattr("insights_radar.modules.repository.MAX_SOURCES", 1)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["retry"] is False and out["errors"] == [] and out["sources_skipped"] == 1
+    assert seeder.apply(parse_bundle(BUNDLE)).to_public()["profile"] == "unchanged"  # marked applied
+
+
+def test_a_proposal_put_back_while_the_seed_added_its_source_is_retried(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review 980617f9 #5: a reader re-proposing in that window made the address the reader's for good.
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    _proposed(modules)
+    real = modules.delete_unreviewed
+
+    def put_back(slug: str, sid: str) -> Any:
+        out = real(slug, sid)
+        _proposed(modules)  # the reader again, before the seed's add
+        return out
+
+    monkeypatch.setattr(modules, "delete_unreviewed", put_back)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["retry"] is True and any("came back" in e for e in out["errors"]) and len(rejected) == 1
+    monkeypatch.undo()
+    again = seeder.apply(parse_bundle(BUNDLE)).to_public()  # not an administrator's: taken over this time
+    assert again["proposals_rejected"] == 1 and again["sources_added"] == 1
+
+
+def _auto_approved(parts: tuple[Seeder, ModuleRepository, ProfileRepository]) -> Any:
+    _, modules, _ = parts
+    modules.set_auto_approve("scout", True)
+    prop = _proposed(modules)
+    assert prop.auto_approved and not prop.pending
+    return prop
+
+
+@pytest.mark.parametrize("edit", [{"enabled": False}, {"name": "Kept by the desk"}], ids=["switched-off", "renamed"])
+def test_an_auto_approved_source_a_manager_edited_in_any_way_stays_theirs(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, edit: dict[str, Any]
+) -> None:
+    # Code review 97e84332 M-1: only an instruction counted as a review, so a manager's switch-off was undone.
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    prop = _auto_approved(parts)
+    modules.update_source("scout", prop.id, edit)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["proposals_rejected"] == 0 and out["sources_skipped"] == 1 and rejected == []
+    kept = modules.get_source("scout", prop.id)
+    assert all(getattr(kept, k) == v for k, v in edit.items())
+
+
+def test_a_managers_save_racing_the_seeds_takeover_wins(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review 97e84332 M-2: the delete had no condition, so an instruction saved after the seed's read was lost.
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    prop = _auto_approved(parts)
+    real = modules.delete_unreviewed
+
+    def reviewed_first(slug: str, sid: str) -> Any:
+        modules.update_source(slug, sid, {"instruction": "Only the BIS rules"})  # the manager, after the list
+        return real(slug, sid)
+
+    monkeypatch.setattr(modules, "delete_unreviewed", reviewed_first)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["proposals_rejected"] == 0 and out["sources_skipped"] == 1 and rejected == []
+    assert modules.get_source("scout", prop.id).instruction == "Only the BIS rules"
+    assert out["retry"] is False
+
+
+def test_a_delete_that_beat_the_seed_is_not_counted_as_the_seeds(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review 97e84332 L-1: the seed audited a removal a manager made.
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    _auto_approved(parts)
+    real = modules.delete_unreviewed
+
+    def deleted_first(slug: str, sid: str) -> Any:
+        modules.delete_source(slug, sid)  # the manager, after the list
+        return real(slug, sid)
+
+    monkeypatch.setattr(modules, "delete_unreviewed", deleted_first)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["proposals_rejected"] == 0 and rejected == [] and out["sources_added"] == 1
+
+
+def test_a_reader_reproposing_after_a_managers_decision_is_retried(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review 97e84332 L-2: a manager rejected it first, the reader proposed again, and the seed kept the new
+    # proposal as an administrator's source for good.
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    prop = _proposed(modules)
+    real, real_delete = modules.decide_proposal, modules.delete_unreviewed
+
+    def manager_first(slug: str, sid: str) -> Any:
+        real(slug, sid, False)  # the manager's Reject, after the seed's list
+        _proposed(modules)  # and the reader again
+        return real_delete(slug, sid)  # the listed one is gone (NotFoundError)
+
+    monkeypatch.setattr(modules, "delete_unreviewed", manager_first)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["retry"] is True and any("came back while the seed took it over" in e for e in out["errors"])
+    assert rejected == [] and all(s.id != prop.id for s in modules.list_sources("scout", consistent=True))
+    monkeypatch.undo()
+    again = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert again["proposals_rejected"] == 1 and again["sources_added"] == 1
+
+
+def test_an_administrators_source_added_while_the_seed_took_one_over_is_theirs(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review 97e84332 N-2: any source in that window was reported as a reader's and retried.
+    from insights_radar.modules.model import SourceType
+
+    _, modules, _ = parts
+    seeder, _rejected = _seeder(parts, ops_table)
+    _proposed(modules)
+    real = modules.delete_unreviewed
+    src = BUNDLE["sources"][0]
+
+    def admin_meanwhile(slug: str, sid: str) -> Any:
+        out = real(slug, sid)
+        modules.add_source(slug, "The desk's", SourceType(src["type"]), src["address"])
+        return out
+
+    monkeypatch.setattr(modules, "delete_unreviewed", admin_meanwhile)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["retry"] is False and out["errors"] == [] and out["sources_skipped"] == 1
+
+
+@pytest.mark.parametrize("auto", [False, True], ids=["waiting", "auto_approved"])
+def test_a_reader_cannot_bring_back_a_bundle_source_a_manager_deleted(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, auto: bool
+) -> None:
+    # Security review 01946b9c M-1: re-checking an administrator's address let a reader's new proposal undo the
+    # manager's delete on the next changed bundle. The proposal is handled like any other (code review 936dfb51
+    # LOW-4, 5db4bbe1 NIT-3): live at once under auto-approval, otherwise waiting.
+    from insights_radar.modules.model import SourceType
+
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    src = BUNDLE["sources"][0]
+    mine = modules.add_source(src["module"], "The desk's", SourceType(src["type"]), src["address"])
+    assert seeder.apply(parse_bundle(BUNDLE)).to_public()["sources_skipped"] == 1
+    modules.delete_source(src["module"], mine.id)  # the manager drops it
+    modules.set_auto_approve(src["module"], auto)
+    prop = _proposed(modules)  # and a reader proposes the address
+    assert modules.get_source(src["module"], prop.id).pending is not auto
+    out = seeder.apply(parse_bundle({**BUNDLE, "description": "a later bundle"})).to_public()
+    assert out["sources_skipped"] == 1 and out["sources_added"] == 0 and out["proposals_rejected"] == 0
+    assert rejected == [] and [s.id for s in modules.list_sources(src["module"], consistent=True)] == [prop.id]
+
+
+def test_an_address_that_empties_while_the_seed_adds_is_retried(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Security review 01946b9c L-2: a re-proposal a manager rejected inside the add window left the address
+    # recorded as an administrator's, so the bundle's source was never added.
+    from insights_radar.core.errors import ConflictError
+
+    _, modules, _ = parts
+    seeder, _rejected = _seeder(parts, ops_table)
+    _proposed(modules)
+    real_add = modules.add_source
+    calls = {"n": 0}
+
+    def gone_again(*args: Any, **kw: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 2:  # the add after the takeover: a re-proposal came and went
+            raise ConflictError("duplicate", {"code": "duplicate_source"})
+        return real_add(*args, **kw)
+
+    monkeypatch.setattr(modules, "add_source", gone_again)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["retry"] is True and any("went away while the seed" in e for e in out["errors"])  # 936dfb51 NIT-1
+    monkeypatch.undo()
+    again = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert again["sources_added"] == 1
+
+
+def test_an_administrators_source_kept_as_existing_stays_skipped_on_a_later_bundle(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any
+) -> None:
+    from insights_radar.modules.model import SourceType
+
+    seeder, modules, _ = parts
+    src = BUNDLE["sources"][0]
+    mine = modules.add_source(src["module"], "The desk's", SourceType(src["type"]), src["address"])
+    assert seeder.apply(parse_bundle(BUNDLE)).to_public()["sources_skipped"] == 1
+    out = seeder.apply(parse_bundle({**BUNDLE, "description": "a later bundle"})).to_public()
+    assert out["sources_skipped"] == 1 and out["sources_added"] == 0
+    assert modules.get_source("scout", mine.id).name == "The desk's"
+
+
+def test_a_full_module_takes_over_an_auto_approved_source_at_the_bundle_address(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review 97e84332 L-4: the reader's own place is freed by its delete, so a full module still takes it over.
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    _auto_approved(parts)
+    live = sum(1 for s in modules.list_sources("scout", consistent=True) if not s.pending)
+    monkeypatch.setattr("insights_radar.modules.repository.MAX_SOURCES", live)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["proposals_rejected"] == 1 and out["sources_added"] == 1 and out["retry"] is False
+    assert len(rejected) == 1
+
+
+def test_a_rename_racing_the_seeds_takeover_keeps_the_source(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review 01946b9c LOW-4: only the `reviewed` marker in the delete's condition catches a rename after the
+    # seed's list (an instruction is caught by the instruction clause as well).
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    prop = _auto_approved(parts)
+    real = modules.delete_unreviewed
+
+    def renamed_first(slug: str, sid: str) -> Any:
+        modules.update_source(slug, sid, {"name": "Kept by the desk"})
+        return real(slug, sid)
+
+    monkeypatch.setattr(modules, "delete_unreviewed", renamed_first)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["proposals_rejected"] == 0 and out["sources_skipped"] == 1 and rejected == []
+    assert modules.get_source("scout", prop.id).name == "Kept by the desk"
+
+
+def test_an_auto_approved_reproposal_after_a_managers_delete_is_retried(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review 01946b9c LOW-4: the delete_unreviewed -> NotFound -> another reader's row path.
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    _auto_approved(parts)
+    real = modules.delete_unreviewed
+
+    def manager_first(slug: str, sid: str) -> Any:
+        modules.delete_source(slug, sid)  # the manager's delete, after the seed's list
+        _proposed(modules)  # and the reader again, auto-approved
+        return real(slug, sid)
+
+    monkeypatch.setattr(modules, "delete_unreviewed", manager_first)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["retry"] is True and rejected == [] and out["proposals_rejected"] == 0
+    monkeypatch.undo()
+    again = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert again["proposals_rejected"] == 1 and again["sources_added"] == 1
+
+
+def test_a_reviewed_source_is_left_without_trying_the_delete(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review 01946b9c LOW-2: the list now shows the marker, so a reviewed row costs no delete attempt.
+    _, modules, _ = parts
+    seeder, _rejected = _seeder(parts, ops_table)
+    prop = _auto_approved(parts)
+    modules.update_source("scout", prop.id, {"name": "Kept by the desk"})
+    assert modules.get_source("scout", prop.id).reviewed is True
+
+    def never(*_: Any) -> Any:
+        raise AssertionError("not tried")
+
+    monkeypatch.setattr(modules, "delete_unreviewed", never)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["sources_skipped"] == 1 and out["retry"] is False
+
+
+def test_a_duplicate_whose_source_is_gone_by_the_takeover_is_retried(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review 01946b9c LOW-1: nothing at the address any more was recorded as an administrator's for good.
+    from insights_radar.core.errors import ConflictError
+
+    seeder, modules, _ = parts
+    real_add = modules.add_source
+    calls = {"n": 0}
+
+    def duplicate_once(*args: Any, **kw: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConflictError("duplicate", {"code": "duplicate_source"})  # a source there, deleted at once
+        return real_add(*args, **kw)
+
+    monkeypatch.setattr(modules, "add_source", duplicate_once)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["retry"] is True and any("went away" in e for e in out["errors"]) and out["sources_skipped"] == 0
+    monkeypatch.undo()
+    assert seeder.apply(parse_bundle(BUNDLE)).to_public()["sources_added"] == 1
+
+
+@pytest.mark.parametrize("during", [False, True], ids=["edited_before_the_seed", "edited_during_the_seed"])
+def test_a_waiting_proposal_a_manager_edited_stays_until_decided(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository],
+    ops_table: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    during: bool,
+) -> None:
+    # Security review 936dfb51 LOW-2: the seed's reject deleted a waiting proposal a manager had just edited.
+    # Code review 5db4bbe1 LOW-1: the address was then recorded as an administrator's for good, so after the
+    # manager's Reject the bundle never added its source.
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    prop = _proposed(modules)
+    real = modules.delete_unreviewed
+    module = BUNDLE["sources"][0]["module"]
+
+    def edited_first(slug: str, sid: str) -> Any:
+        modules.update_source(slug, sid, {"name": "Kept by the desk"})  # the manager, after the seed's list
+        return real(slug, sid)
+
+    def never(slug: str, sid: str) -> Any:
+        raise AssertionError("a reviewed proposal is not deleted")
+
+    if not during:
+        modules.update_source(module, prop.id, {"name": "Kept by the desk"})
+    monkeypatch.setattr(modules, "delete_unreviewed", edited_first if during else never)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["proposals_rejected"] == 0 and out["sources_skipped"] == 0 and rejected == []
+    assert out["retry"] is True and any("a manager is reviewing" in e for e in out["errors"])
+    kept = modules.get_source(module, prop.id)
+    assert kept.pending and kept.name == "Kept by the desk"
+    monkeypatch.undo()
+    modules.decide_proposal(module, prop.id, False)  # the manager rejects it
+    again = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert again["sources_added"] == 1 and again["proposals_rejected"] == 0 and again["retry"] is False
+
+
+def test_a_proposal_a_manager_edited_then_approved_is_theirs(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any
+) -> None:
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    prop = _proposed(modules)
+    module = BUNDLE["sources"][0]["module"]
+    modules.update_source(module, prop.id, {"name": "Kept by the desk"})
+    assert seeder.apply(parse_bundle(BUNDLE)).to_public()["retry"] is True
+    modules.decide_proposal(module, prop.id, True)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["sources_skipped"] == 1 and out["retry"] is False and rejected == []
+
+
+def test_the_seed_audits_the_waiting_proposal_as_it_was_deleted(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any
+) -> None:
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    prop = _proposed(modules)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["proposals_rejected"] == 1 and rejected[0]["id"] == prop.id and rejected[0]["was"] == "waiting"
+    assert ops_table.get_item(Key={"pk": "MODULE#scout", "sk": "PROPOSALS"})["Item"]["waiting"] == 0
+
+
+def test_a_delete_that_fails_on_an_unchanged_readers_source_is_retried(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code review 936dfb51 LOW-1: a conditional delete failing with nothing visible changed recorded the reader's
+    # source as an administrator's for good.
+    from insights_radar.core.errors import ConflictError
+
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    prop = _auto_approved(parts)
+
+    def refuse(slug: str, sid: str) -> Any:
+        raise ConflictError("a manager has reviewed this source", {"code": "source_reviewed"})
+
+    monkeypatch.setattr(modules, "delete_unreviewed", refuse)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["retry"] is True and out["sources_skipped"] == 0 and rejected == []
+    assert any("could not be taken over" in e for e in out["errors"])
+    assert modules.get_source("scout", prop.id).auto_approved
+    monkeypatch.undo()
+    again = seeder.apply(parse_bundle(BUNDLE)).to_public()  # the digest was not saved: the next deploy takes it over
+    assert again["proposals_rejected"] == 1 and again["retry"] is False
+
+
+# Code review 8a6e0d40 LOW-1: the add branch's edited-waiting arm.
+
+
+def test_a_proposal_put_back_and_edited_while_the_seed_added_waits_for_the_decision(
+    parts: tuple[Seeder, ModuleRepository, ProfileRepository], ops_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, modules, _ = parts
+    seeder, rejected = _seeder(parts, ops_table)
+    _proposed(modules)
+    real = modules.delete_unreviewed
+    back: list[Any] = []
+
+    def put_back(slug: str, sid: str) -> Any:
+        out = real(slug, sid)
+        back.append(_proposed(modules))  # the reader again, before the seed's add
+        modules.update_source(slug, back[0].id, {"name": "Kept by the desk"})  # and a manager edits it
+        return out
+
+    monkeypatch.setattr(modules, "delete_unreviewed", put_back)
+    out = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert out["retry"] is True and any("came back" in e for e in out["errors"]) and len(rejected) == 1
+    assert out["sources_skipped"] == 0
+    monkeypatch.undo()
+    module = BUNDLE["sources"][0]["module"]
+    modules.decide_proposal(module, back[0].id, False)
+    again = seeder.apply(parse_bundle(BUNDLE)).to_public()
+    assert again["sources_added"] == 1 and again["retry"] is False

@@ -399,8 +399,9 @@ def test_asynchronous_failures_are_kept_and_alarmed(default: Synth) -> None:
     ]
     assert crawler["DeadLetterConfig"]["TargetArn"]
     rules = default.props("AWS::Events::Rule")
-    # The sweep, the source watcher and the search indexer: all keep their failed events.
-    assert len(rules) == 3 and all(
+    # The sweep, the source watcher, the search indexer and the 8 CloudTrail detections: all keep
+    # their failed events.
+    assert len(rules) == 11 and all(
         r["Targets"][0]["DeadLetterConfig"]["Arn"] for r in rules
     )
     (watch,) = [
@@ -471,7 +472,9 @@ def test_a_silent_indexer_raises_the_backlog_alarm(default: Synth) -> None:
         a.get("MetricName"): a for a in default.props("AWS::CloudWatch::Alarm")
     }
     assert by_metric["OutboxAgeSeconds"]["TreatMissingData"] == "breaching"
-    others = [a for m, a in by_metric.items() if m != "OutboxAgeSeconds"]
+    # The kill switch's state alarm keeps its state instead (test_hardening).
+    assert by_metric["GenAiDisabled"]["TreatMissingData"] == "ignore"
+    others = [a for m, a in by_metric.items() if m not in ("OutboxAgeSeconds", "GenAiDisabled")]
     assert others and all(a["TreatMissingData"] == "notBreaching" for a in others)
 
 

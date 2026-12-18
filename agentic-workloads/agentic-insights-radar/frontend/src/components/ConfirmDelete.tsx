@@ -17,10 +17,12 @@ interface Props {
   onDismiss: () => void;
   /** For the biggest deletes: Delete stays off until this exact text is typed (CTR QA-089). */
   confirmText?: string;
+  /** The confirm button's label, Delete unless the action has its own name (Reject). */
+  confirmLabel?: string;
 }
 
 /** Deletes cannot be undone, so every one goes through this dialog first. */
-export default function ConfirmDelete({ header, children, onConfirm, onDismiss, confirmText }: Props) {
+export default function ConfirmDelete({ header, children, onConfirm, onDismiss, confirmText, confirmLabel = 'Delete' }: Props) {
   const [busy, setBusy] = React.useState(false);
   const [typed, setTyped] = React.useState('');
   const typedOk = confirmText === undefined || typed === confirmText;
@@ -38,7 +40,7 @@ export default function ConfirmDelete({ header, children, onConfirm, onDismiss, 
         <Box float="right">
           <SpaceBetween direction="horizontal" size="xs">
             <Button variant="link" disabled={busy} onClick={onDismiss}>Cancel</Button>
-            <Button variant="primary" loading={busy} disabled={!typedOk} onClick={confirm}>Delete</Button>
+            <Button variant="primary" loading={busy} disabled={!typedOk} onClick={confirm}>{confirmLabel}</Button>
           </SpaceBetween>
         </Box>
       }

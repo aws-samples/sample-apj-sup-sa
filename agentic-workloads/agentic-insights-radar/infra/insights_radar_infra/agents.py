@@ -31,6 +31,11 @@ ROOT = Path(__file__).resolve().parents[2]
 AGENT_BUNDLE = ROOT / "build" / "agents"
 # The global cross-Region inference profiles of the model catalog
 # (backend/src/insights_radar/modules/catalog.py; infra/tests keep the two lists equal).
+# The delivered digest's topic judge: a fast model, as the internal radar's notify judge.
+TOPIC_JUDGE_MODEL_KEY = "haiku-4-5"
+TOPIC_JUDGE_PROFILE = "global.anthropic.claude-haiku-4-5-20251001-v1:0"
+# Its daily token ledger, a reserved module slug (backend core/ids.py).
+TOPIC_JUDGE_LEDGER = "digest-judge"
 MODEL_PROFILES = (
     "global.anthropic.claude-haiku-4-5-20251001-v1:0",
     "global.amazon.nova-2-lite-v1:0",
@@ -620,6 +625,38 @@ class Agents(Construct):
         ):
             cfn = cast(agentcore.CfnRuntime, runtime.node.default_child)
             cfn.add_property_override(f"EnvironmentVariables.{name}", url)
+
+    def grant_topic_judge(self, fn: lambda_.Function, budget: int) -> None:
+        """Let the digest sender ask the topic judge: one Converse call per topic with new matches, on the
+        judge's model only and through the guardrail (whose data key it needs), within ``budget`` tokens a day.
+        The stack calls it only with a budget above 0: with 0 the sender sends similarity matches only."""
+        for name, value in {
+            "AIR_TOPIC_JUDGE_MODEL_KEY": TOPIC_JUDGE_MODEL_KEY,
+            "AIR_TOPIC_JUDGE_BUDGET": str(budget),
+            "AIR_GUARDRAIL_ID": self.guardrail.attr_guardrail_id,
+            "AIR_GUARDRAIL_VERSION": self.guardrail_version.attr_version,
+        }.items():
+            fn.add_environment(name, value)
+        fn.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=[
+                    "bedrock:InvokeModel"
+                ],  # Converse is authorized as InvokeModel
+                resources=model_resources((TOPIC_JUDGE_PROFILE,)),
+            )
+        )
+        fn.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["bedrock:ApplyGuardrail"],
+                resources=[self.guardrail.attr_guardrail_arn],
+            )
+        )
+        fn.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["kms:Decrypt", "kms:DescribeKey"],
+                resources=[self._key.key_arn],
+            )
+        )
 
     def grant(
         self,

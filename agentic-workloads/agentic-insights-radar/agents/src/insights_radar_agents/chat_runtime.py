@@ -407,7 +407,7 @@ class ChatRunner:
         try:
             # Off the event loop: a slow API would otherwise stall every stream and /ping (A3-012).
             status = await asyncio.to_thread(api.request, "GET", "/api/chat/status")
-            if not status.get("genai_enabled", False):
+            if status.get("genai_enabled") is not True:  # only a boolean true is on (code review e7cc6fd8 N-b)
                 yield {"error": "genai_disabled", "message": "AI features are paused by an administrator."}
                 return
             if not status.get("allowed", False):

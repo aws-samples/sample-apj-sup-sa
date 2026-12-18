@@ -19,7 +19,7 @@ Python project and `npm ls --all` in `frontend/` and `mcp/`.
 | bedrock-agentcore | 1.23.1 | Apache-2.0 | `agents` |
 | strands-agents | 1.57.0 | Apache-2.0 | `agents` |
 | strands-agents-tools | 0.8.9 | Apache-2.0 | `agents` |
-| playwright | 1.63.0 | Apache-2.0 | `agents` |
+| playwright | 1.66.0 | Apache-2.0 | `agents` |
 | nest-asyncio | 1.6.0 | BSD (BSD-2-Clause per the project's LICENSE file; the package metadata says "BSD") | `agents` |
 | httpx | 0.28.1 | BSD-3-Clause | `agents` |
 | mcp | 2.2.0 | MIT | `agents` |

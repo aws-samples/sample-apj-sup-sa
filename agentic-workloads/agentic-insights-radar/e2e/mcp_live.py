@@ -133,7 +133,8 @@ def pinned_domain(d: Deployment) -> str:
 
 def serve_env(home: str, api_url: str, client_id: str, domain: str) -> dict[str, str]:
     """The server's environment: pinned to this deployment's domain, whatever the operator's shell sets
-    (P3-081), and the generic server (an empty deployment.json), whatever deployment.json mcp/ carries."""
+    (P3-081), the generic server (an empty deployment.json), whatever deployment.json mcp/ carries, and
+    the default read-only tool set, whatever AIR_MCP_RADAR_WRITES the shell exports (code review 8e9ded41 L3)."""
     generic = Path(home) / "deployment.json"
     generic.write_text(json.dumps({}))
     return {
@@ -143,6 +144,7 @@ def serve_env(home: str, api_url: str, client_id: str, domain: str) -> dict[str,
         "AIR_API_URL": api_url,
         "AIR_MCP_CLIENT_ID": client_id,
         "AIR_COGNITO_DOMAIN": domain,
+        "AIR_MCP_RADAR_WRITES": "",
     }
 
 

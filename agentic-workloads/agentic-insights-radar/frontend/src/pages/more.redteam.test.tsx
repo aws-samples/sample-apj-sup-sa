@@ -266,7 +266,14 @@ describe('Modules (F-002, F-084, F-131..F-147, F-168)', () => {
     expect(screen.getAllByText('Enter a public https:// address.').length).toBeGreaterThan(0);
     fireEvent.change(inputs[inputs.length - 1]!, { target: { value: 'https://blog.example.com/rss' } });
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(calls.filter((c) => c.method === 'PATCH').pop()?.body).toMatchObject({ address: 'https://blog.example.com/rss', instruction: 'Only releases' }));
+    // Only what changed: an editor opened before a deploy does not write back the instruction (leo-relevance r18 #1).
+    await waitFor(() => expect(calls.filter((c) => c.method === 'PATCH').pop()?.body).toEqual({ address: 'https://blog.example.com/rss' }));
+    // Saving an unchanged source sends nothing.
+    const patches = calls.filter((c) => c.method === 'PATCH').length;
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit Blog' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByText('Edit source')).not.toBeInTheDocument());
+    expect(calls.filter((c) => c.method === 'PATCH').length).toBe(patches);
   });
 
   it('shows runs with labels, exact times and small summaries', async () => {

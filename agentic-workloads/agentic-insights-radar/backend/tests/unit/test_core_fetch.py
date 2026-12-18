@@ -6,6 +6,7 @@ from __future__ import annotations
 import codecs
 import socket
 import threading
+import time
 from typing import Any
 from urllib.parse import urlunsplit  # builds the credential URL without a scanner-matching literal
 
@@ -124,6 +125,7 @@ def test_untyped_html_and_charset() -> None:
     assert _charset("text/plain; charset=nope") == "utf-8" and _charset('text/html; charset="UTF-8"') == "utf-8"
     # Quadratic decoders are refused: a 2 MiB punycode body took two minutes to decode.
     assert _charset("text/html; charset=punycode") == "utf-8" and _charset("text/html; charset=idna") == "utf-8"
+    assert _charset("text/html; charset=UTF-7") == "utf-8" and _charset("text/html; charset=utf7") == "utf-8"
     assert (
         _charset("text/html; charset=windows-1252") == "cp1252"
         and _charset("text/html; charset=Shift_JIS") == "shift_jis"
@@ -155,6 +157,10 @@ def test_a_document_declared_encoding_is_used_when_the_header_names_none() -> No
     assert _declared_charset(b'<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">') == "cp1252"
     # A declared name passes the same codec checks as a header's; no declaration is None.
     assert _declared_charset(b'<?xml version="1.0" encoding="punycode"?>') == "utf-8"
+    # UTF-7 is refused on every path a page can name it (code review portleo8 L-2).
+    assert _declared_charset(b'<meta charset="utf-7">') == "utf-8"
+    assert _declared_charset(b'<?xml version="1.0" encoding="UTF-7"?>') == "utf-8"
+    assert _charset("text/html; charset=unicode-1-1-utf-7") == "utf-8" and _charset("text/html; charset=u7") == "utf-8"
     assert _declared_charset(b"<html><body>plain</body></html>") is None and _charset("text/html") is None
 
 
@@ -224,6 +230,46 @@ def test_links_are_absolute_and_capped() -> None:
     assert page["links"] == ["https://a.example.com/b", "https://x.example.com/c#f"]
     many = "".join(f'<a href="/{i}">x</a>' for i in range(2100))
     assert len(parse_html(many)[2]) == 2000
+
+
+@pytest.mark.parametrize("label_length", [64, 20_000])
+def test_a_redirect_to_a_long_unicode_label_is_refused_before_it_is_encoded(label_length: int) -> None:
+    # Security review portleo6 MEDIUM-1: as_uri IDNA-encoded a redirect's host before reason() ran, and the encoder
+    # is quadratic: 6,000 CJK characters took 11 s, past the fetch deadline. Any page could send one.
+    label = "".join(chr(0x4E00 + i % 20000) for i in range(label_length))
+    target = f"https://{label}.example/"
+    location = [b"HTTP/1.1 302 X\r\nLocation: " + target.encode("utf-8") + b"\r\nContent-Length: 0\r\n\r\n", b""]
+    refresh = f'<meta http-equiv="refresh" content="0;url={target}">'.encode()
+    for first in (location, raw(200, {"Content-Type": "text/html"}, refresh)):
+        start = time.monotonic()
+        with pytest.raises(FetchError, match="not a valid address"):
+            SafeFetcher(Scripted(first)).fetch("https://a.example.com/start")
+        assert time.monotonic() - start < 1
+    with pytest.raises(FetchError, match="URL is too long"):
+        as_uri("https://" + ".".join(["\u00e9" * 60] * 40) + ".example/")
+    # Under the length cap: the message, not the encoder's, proves the label check ran first (code review portleo7
+    # L2, portleo8 L-3).
+    with pytest.raises(FetchError, match="over-long label"):
+        as_uri("https://" + "\u4e00" * 2000 + ".example/")
+
+
+@pytest.mark.parametrize("part", ["/p\ud800q", "/?q=\udc00", "/#f\ud83d"])
+def test_a_lone_surrogate_in_an_address_is_refused_as_an_address(part: str) -> None:
+    # Security review portleo7 LOW-1: quote() ran outside as_uri's handler, so a surrogate (JSON's \ud800, say in an
+    # http_fetch url) escaped as UnicodeEncodeError instead of FetchError. The message is storable (portleo8 L-1).
+    # The over-long label and the length cap raise before the handler, and echo the address too (portleo9 LOW-1).
+    # A fullwidth solidus after it fails urllib's netloc check, whose message quotes the netloc (portleo10 LOW-1).
+    netloc_check = "https://a" + next(c for c in part if "\ud800" <= c <= "\udfff") + "\uff0fb.example/"
+    for url in (
+        "https://a.example" + part,
+        "https://" + "a" * 64 + part,
+        "https://" + part[1:] + "x" * 2048,
+        netloc_check,
+    ):
+        with pytest.raises(FetchError, match="not a valid address") as caught:
+            as_uri(url)
+        message = str(caught.value)
+        assert message.encode("utf-8").decode("utf-8") == message and "\\u" in message  # escaped, not dropped
 
 
 def test_meta_refresh_is_followed_and_guarded() -> None:

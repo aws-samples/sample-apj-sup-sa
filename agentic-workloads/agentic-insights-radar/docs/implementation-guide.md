@@ -51,7 +51,7 @@ plan, operate, extend and remove a deployment.
 
 ### Cost
 
-A deployment costs about USD 352 per month while idle and about USD 670 per month for a typical team
+A deployment costs about USD 353 per month while idle and about USD 670 per month for a typical team
 of 10 with the six scheduled modules on, in US East (N. Virginia), as of December 2026. The idle cost
 is mostly the floors of Neptune Serverless (1 NCU) and OpenSearch Serverless (1 OCU), with the NAT
 gateway and the search VPC endpoint. Amazon Bedrock model tokens are most of the rest, and every model
@@ -77,8 +77,10 @@ README's [Supported Regions](../README.md#supported-regions). Check the quotas i
 One deployment is one CloudFormation stack (`AgenticInsightsRadar`, or `AgenticInsightsRadar-<prefix>`) in your
 Region. Outside `us-east-1` a second stack, `<stack>-<region>-Edge` (for example
 `AgenticInsightsRadar-us-west-2-Edge`), holds the CloudFront web ACL in
-`us-east-1` (see `infra/insights_radar_infra/edge.py`). There is no VPC, NAT gateway, provisioned
-database or search cluster: every service is serverless and billed on use.
+`us-east-1` (see `infra/insights_radar_infra/edge.py`). The graph and search run serverless in a VPC
+of their own (Neptune Serverless and OpenSearch Serverless, each with a capacity floor billed while
+idle), with one NAT gateway for the functions' outbound calls; there is no provisioned database
+instance class or search cluster to size.
 
 | Component | AWS service | Defined in |
 |---|---|---|
@@ -239,7 +241,10 @@ script or change cookies. Every result from them is fenced as untrusted (see
    and search (the internal radar's outbox).
 2. The `Indexer` drains the outbox every minute, up to 10 rounds of 200 changes. The newest change
    per node wins. An upsert reads the node as it is now, embeds it with Amazon Titan Text Embeddings
-   V2 and replaces its document in the `nodes` index; a delete removes it. Changes are acknowledged
+   V2 and replaces its document in the `nodes` index; a delete removes it. Each document keeps a
+   SHA-256 digest of the model and text its vector came from (`embedding_input`), and an upsert whose
+   text is unchanged (a privacy change, for example) reuses the stored vector rather than
+   calling Bedrock again, as the internal radar's indexer does. Changes are acknowledged
    once applied. A node that fails is recorded in the operations table and its change acknowledged,
    so it never blocks the queue; each run then retries up to 50 recorded nodes, so a passing error
    (throttling, a busy graph or collection) heals within minutes. Each drain
@@ -301,6 +306,8 @@ says when you change one.
 | `workspaceRatePerMinute` | `AIR_WORKSPACE_RATE_PER_MINUTE` | `600` | Calls a minute, across every non-admin user, to each model-backed API bucket (search, relevance listing, product ask; graph traversal), 60 to 100,000. Each user also has their own limit of 60 a minute. Administrators count only against their own limit, so viewers at the ceiling cannot lock them out. The `WorkspaceRateLimited` alarm fires when the ceiling refuses calls. |
 | `monthlyBudgetUsd` | `AIR_MONTHLY_BUDGET_USD` | `0` | A whole number of US dollars (up to 1,000,000). Above 0, creates two AWS Budgets with this monthly limit, each alerting the alarm topic at 80% of actual and 100% of forecast spend: `<prefix>-insights-radar-<region>-account` sees the whole account's spend, model invocations included, and `<prefix>-insights-radar-<region>` only spend tagged `deployment=<prefix>`, which leaves out model invocations (the `global.` inference profiles carry no tag) and reports 0 until **deployment** is activated as a cost allocation tag. |
 | `backupPlan` | `AIR_BACKUP` | `false` | `true` adds the AWS Backup plan (see [Backups and data retention](#backups-and-data-retention)). |
+| `securityDetections` | `AIR_SECURITY_DETECTIONS` | `true` | CloudTrail detections: EventBridge rules and alarms for calls that should never happen outside a deployment (see [CloudTrail detections](#cloudtrail-detections)). `false` removes them. |
+| `securityDetectionsAllow` | `AIR_SECURITY_DETECTIONS_ALLOW` | none | Up to 10 comma-separated IAM role ARN globs of roles whose calls the detections expect, such as a pipeline's CloudFormation execution role: `arn:aws:iam::111122223333:role/PipelineExec-*`. Each names a 12-digit account and a role name that starts with a literal character (`*` allowed after it); STS session ARNs, users and match-all globs such as `role/*` are refused. |
 | `reservedConcurrency` | `AIR_RESERVED_CONCURRENCY` | `false` | `true` reserves Lambda concurrency: 2 each for `Invoke`, `Finalize` and `Indexer`, 1 for `Sweep`, so a flood of other functions cannot throttle run bookkeeping. Needs a Regional concurrency quota above the new-account default of 10. |
 | `suppressInvitation` | `AIR_SUPPRESS_INVITATION` | `false` | `true` creates the first administrator without sending the invitation email (validation stacks). |
 | `e2eSignIn` | `AIR_E2E_SIGN_IN` | `false` | `true` lets the e2e suite sign test users in with SRP on the MCP app client. Leave it off on production stacks. Unlike the other options it is never kept from the previous deploy: a deploy without `AIR_E2E_SIGN_IN=true` turns it off. It is still recorded in `DeployOptions`, so `deploy.sh` can say that it is turning SRP sign-in off again and an operator can read from the outputs whether a stack has it on. |
@@ -323,6 +330,7 @@ says when you change one.
 | `oidcSignOutPrincipal` | `AIR_OIDC_SIGN_OUT_PRINCIPAL` | (none) | Federated: the service principal of the provider's user-lifecycle service (an `amazonaws.com` principal is refused: it would let a service in this account use the role). Creates a role it may assume to list this pool's users and sign them out, on this pool only; the stack outputs `SignOutRoleArn`, `UserPoolId` and `IdentityProviderName` for the provider's logout configuration. Some providers accept only one such role per account, listing every user pool they serve: with such a provider, leave this unset and add the pool's ARN to the provider's own role instead. |
 | `adminEmails` | `AIR_ADMIN_EMAILS` | none | Federated: more administrator emails, comma-separated (up to 20). `adminEmail` is always one. |
 | `digestDelivery` | `AIR_DIGEST_DELIVERY` (deploy.sh), or CDK context `-c digestDelivery='{...}'` | all off | A JSON object that turns on digest delivery to Slack and email. Keys: `slackMode` (`off`; `bot`: a bot token, channels and DMs; `webhook`: one incoming webhook, channel digests only), `dmResolver` (`none`; `email`: Slack `users.lookupByEmail`; `directory`: a directory lookup, an HTTPS endpoint you run, for example in front of your company directory, that maps an email alias to a Slack member ID (see [Directory lookup for Slack DMs](#directory-lookup-for-slack-dms)), with `directoryRoleArn` (the IAM role the stack assumes to sign its calls) and `directoryEndpoint` (its `https` URL) set together, or neither until the endpoint is ready; needs `slackMode=bot`; `directoryRoleArn`'s trust policy must let the two roles in the `DigestSenderRoleArn` and `DigestApiRoleArn` outputs assume it (the API's for "Send test now"); an API key the endpoint wants, if any, goes in the Slack secret's JSON as `directory_api_key`, next to `slack_bot_token`; switching resolvers later makes existing DM deliveries fail with a message asking their owners to add them again), `emailMode` (`off`, `ses`), `emailSender` (the From address, on the SES identity), and with `ses` exactly one of `sesIdentityArn` (an existing identity in the stack's Region) or `sesDomain` (an Easy DKIM identity made here; with `sesHostedZoneId`, or when the domain is in the stack's own `domainName` zone, also its three DKIM CNAMEs; `sesDmarc: true` with `sesHostedZoneId` also writes a `_dmarc` TXT `v=DMARC1; p=reject;`, off by default because a domain other mail is sent from may already have a DMARC policy, or senders it would reject; `sesHostedZoneId` must be the closest public zone for `sesDomain`: `deploy.sh` refuses a zone that does not hold it, a private zone, one with an NS record delegating `sesDomain`, a name between it and the zone, `_domainkey.<sesDomain>`, or (with `sesDmarc`) `_dmarc.<sesDomain>` to another zone, since the DKIM and DMARC records written there would never be seen and the identity would stay unverified; it cannot check that the zone is the one the parent delegates to (the delegation may run through zones in other accounts, and two zones can share a name), so confirm that yourself: `dig NS <zone name>` must list the zone's own name servers (`aws route53 get-hosted-zone --id <sesHostedZoneId>`); the deploying credentials need `route53:GetHostedZone` and `route53:ListResourceRecordSets` for this check. Without `sesHostedZoneId` the records go to the stack's own `domainName` zone, which the stack delegates itself). Any channel on adds the `DigestSchedule` (every 15 minutes) and `DigestSend` (SQS, one message at a time, dead-letter queue after 3 receives) functions and, with email, `DigestFeedback` (SES bounces and complaints through an encrypted SNS topic); the ops table's `due` index; a Slack secret (bot token or webhook URL: a generated placeholder, so put the real value; the `DigestSlackSecretArn` output names it) and the unsubscribe-link key (generated; the `DigestUnsubscribeKeyArn` output names it), both with no fixed name and a description that starts with `<prefix>:` (`aws secretsmanager list-secrets --filters Key=description,Values=<prefix>:` lists them), and both exist for as long as digest delivery is on, whatever each channel's mode: switching `slackMode` or `emailMode` keeps them (put the new Slack value in the same secret), so links already sent keep working. Only turning digest delivery fully off, or changing a secret's generation (the top-level options `slackSecretGeneration` and `unsubscribeKeyGeneration`, which `deploy.sh` carries over), retires one; while digest delivery is on, `deploy.sh` refuses both turning it fully off and lowering a generation without `--allow-data-loss`; `retainData` keeps a retired one, so delete it (`destroy.sh --purge` also does), and when a Slack token or webhook is replaced or retired, revoke the old one in Slack too. While `emailMode` is `off`, unsubscribe links answer that they are not used; the key is kept, so the same links work again once email is back; the SES configuration set `<prefix>-digest`; and the only other unauthenticated routes, `GET` and `POST /api/digest/unsubscribe` (throttled to 5 a second). Example: `{"slackMode":"bot","dmResolver":"email","emailMode":"ses","emailSender":"radar@mail.example.com","sesDomain":"mail.example.com","sesHostedZoneId":"Z0123456789ABCDEFGHIJ","sesDmarc":true}`. A delivery is switched off after 3 failed sends in a row for its owner's own causes (account gone or disabled, address changed, DM resolver changed, channel removed from the list, Slack account deactivated), and after 7 sends in a row that found no Slack user for its email or alias, each counted on its own. Token, scope, grant, SES and directory lookup errors, and a bot/webhook switch, are shown on the delivery but never switch it off. Alarms: `DigestDeploymentFaults` (the first deployment-side error, or the API's `unsubscribe.key_unusable` line: the unsubscribe-key secret (the `DigestUnsubscribeKeyArn` output) could not be used, so unsubscribe links fail. The secret holds a plain string of at least 32 characters (the stack generates one) or JSON with a `key` or `unsubscribe_key` field of at least 32 characters; the line's `reason` says why it could not be used: `unsubscribe_not_configured`, the value (plain or in the JSON field) is shorter than 32 characters, the JSON has neither field, or a value starting with `{` is not valid JSON; `InvalidRequestException`, the secret is scheduled for deletion (`aws secretsmanager restore-secret`); `ResourceNotFoundException`, the secret is deleted for good (a `delete-secret --force-delete-without-recovery`, or the end of its recovery window), outside CloudFormation, which does not notice and cannot restore it. It comes back by raising its generation by one and deploying: `AIR_UNSUBSCRIBE_KEY_GENERATION` (or `AIR_SLACK_SECRET_GENERATION` for the Slack secret), which `deploy.sh` then keeps; with CDK context, set `"unsubscribeKeyGeneration": 1` in `cdk.json`'s `context` and keep it there, through release updates too (the repository ships its own `cdk.json`), since a one-shot `-c` is not kept, nothing on the CDK path checks the deployed value, and a deploy without it goes back to 0 and replaces the secret again. `deploy.sh` is the guarded path. The stack then makes that one secret again and changes nothing else; put the bot token or webhook URL, and `directory_api_key`, in a new Slack secret, and redrive `DigestDlq` once the secret is back. A new unsubscribe key means links already sent stop working. The same holds for the Slack secret, whose read errors land sends in `DigestDlq` rather than this alarm. Never force-delete either secret; `AccessDeniedException`, the API role's own policy no longer allows `secretsmanager:GetSecretValue` on the secret or `kms:Decrypt` on the data key; `DecryptionFailure`, the data key could not decrypt the secret: check its state with `aws kms describe-key` (disabled: `enable-key`; pending deletion: `cancel-key-deletion`, then `enable-key`, since a cancelled key stays disabled). No test send proves the key readable: a warm container keeps a key it read earlier, and an empty digest reads no key), `DigestLookupMisses` (any Slack user not found that day: if it is every DM, check the bot's workspace or the directory endpoint before the 7-send limit), and `DigestQueueFaults` (a claim, queue or cursor write that failed); `DigestDlq` (a send failed three times; if every send of one channel lands there, its secret may be unreadable or deleted, see the reasons under `DigestDeploymentFaults`, which apply to the Slack secret too): after fixing the cause, a redriven message for a time a later send already covered sends nothing, because its items went out in that later digest. |
+| `topicJudgeBudget` | `AIR_TOPIC_JUDGE_BUDGET` (deploy.sh), or CDK context `-c topicJudgeBudget=...` | `200000` | Tokens a day the digest sender may spend asking Claude Haiku 4.5 which topic-watch matches are about the topic (see [Watching topics](#watching-topics)); a whole number from 0 to 10000000. 0, digest delivery off, or no guardrail means delivered digests show the similarity matches unjudged. |
 | `webAclArn` | set by `deploy.sh` outside `us-east-1` | none | ARN of the edge stack's web ACL. Outside `us-east-1` the main stack requires it; `deploy.sh` reads it from the edge stack's `WebAclArn` output. |
 
 `AWS_REGION` (or `AWS_DEFAULT_REGION`, or the CLI's configured Region) selects the Region, the same
@@ -431,7 +439,11 @@ ticks itself from what already exists:
 4. **Look at the knowledge graph** to see how everything links.
 
 Viewers and editors see a three-line tour instead (Insights, Radars, Ask). The panel can be hidden
-and brought back; the choice is remembered per browser. Each page explains itself in place: what a
+and brought back; the choice is remembered per browser. **Documentation** in the side navigation
+(`/docs`, the internal radar's in-app docs) holds short articles for users, with search: getting
+started, What's new and topics, deliveries, insights and the graph, radars, products, chat, MCP,
+troubleshooting, and for administrators modules and administration; articles for a section the
+deployment profile hides are left out. Each page explains itself in place: what a
 list holds and which module fills it, why a button is unavailable, what each AI suggestions mode
 does, and what to do when a run wrote nothing.
 
@@ -465,7 +477,7 @@ run was cancelled).
 | `kg_write_evidence` | `kg_upsert_entity`, `kg_add_evidence`, `kg_link` | Evidence needs a real https source URL |
 | `kg_write_output` | `kg_save_output`, `kg_update_output`, `kg_link` | Required when the module has an output kind; only its own kind |
 | `product_knowledge` | `product_knowledge_search`, `product_profile` | Knowledge base retrieval for the run's product. Cannot be combined with an outbound grant (`web_fetch`, `web_search`, `browser`, `code_interpreter`, `mcp`). Everything a module that holds it, or ever held it, writes (insights, evidence, entities) is hidden from modules with an outbound grant, as gaps, content ideas and drafts are |
-| `sources` | `source_list`, `source_update_cursor` (and `source_address` and `source_inbox_ack`, which only the runtime calls) | Scout and custom modules only. The model sees only each source's `https://<host>` (with `address_redacted` set), never its path or query, and fetches a source by its id; the runtime adds the real address and removes every form of its credentials from what comes back. One rule for `http_fetch` and the watcher's inbox (`UrlGuard.source_scrubber`): credential names the guard lists (camelCase spellings too), and under any name a query value that reads as a key rather than a word (eight digits or more, a mixed-case or very long run of letters, letters mixed with digits beyond a plain term such as `windows11`, a UUID, or a bare `?<token>`; `;` path parameters too), are scrubbed in raw, decoded and re-encoded forms, with their whole field; plain words (`?category=technology`) are left alone. The stored address is shown as `source:<id>` where it stands for the source page itself, never where a link continues it into another page (`/news.php?id=5`, `?section=news&article=5`). Known limits: a lowercase letters-only key shorter than 24 characters under an unknown name, and a letters-only secret at the end of a deep path, are hidden only where the address stands for the source page itself |
+| `sources` | `source_list`, `source_update_cursor`, `source_inbox_ack` (the Scout marks the inbox items it handled; each call is audited) (and `source_address`, which only the runtime calls) | Scout and custom modules only. The model sees only each source's `https://<host>` (with `address_redacted` set), never its path or query, and fetches a source by its id; the runtime adds the real address and removes every form of its credentials from what comes back. One rule for `http_fetch` and the watcher's inbox (`UrlGuard.source_scrubber`): credential names the guard lists (camelCase spellings too), and under any name a query value that reads as a key rather than a word (eight digits or more, a mixed-case or very long run of letters, letters mixed with digits beyond a plain term such as `windows11`, a UUID, or a bare `?<token>`; `;` path parameters too), are scrubbed in raw, decoded and re-encoded forms, with their whole field; plain words (`?category=technology`) are left alone. The stored address is shown as `source:<id>` where it stands for the source page itself, never where a link continues it into another page (`/news.php?id=5`, `?section=news&article=5`). Known limits: a lowercase letters-only key shorter than 24 characters under an unknown name, and a letters-only secret at the end of a deep path, are hidden only where the address stands for the source page itself |
 | `radar_suggest` | `radar_list`, `radar_get`, `radar_suggest` | Radar curator only |
 | `content_draft` | `draft_get_idea`, `draft_save` | Content drafts only |
 | `web_fetch` | `http_fetch` | SSRF-guarded GET, 5 redirects, 2 MiB, text content only; 5 s to connect and 20 s for each network read (no overall deadline). Does not read `robots.txt` |
@@ -506,13 +518,35 @@ last 3,000 items seen, when it was checked, and whether the check succeeded.
 * **First check.** Everything listed is the baseline. Only items dated within the last 24 hours go
   to the source's inbox, so a new source starts at today instead of its whole archive.
 * **Later checks.** Every item not seen before goes to the inbox, except dated items older than 14
-  days (an archive page coming into view). Items that share an address (a list whose every entry
-  links to one page) are told apart by their title.
-* **Inbox.** At most 100 items per source; the oldest are dropped first and counted. The Scout gets
-  each source's inbox in `source_list` (40 titles at most, inside the tool result, never in the
-  run's start message) and works only on sources with an inbox, plus any not checked yet. The
-  runtime acknowledges a pass's items (`source_inbox_ack`) only after the pass finishes, so a run
-  that stops early leaves them for the next one. A run with nothing new makes no model call.
+  days (an archive page coming into view). In a feed or a JSON API, items that share an address (a
+  list whose every entry links to one page) are told apart by their title; on a web page, links to
+  one address count once (a title link and its "Read more" are one item), so a later entry behind an
+  address already seen is not new.
+* **Inbox.** At most 100 items per source, in the order they were found; the first found are
+  dropped first and counted, so an item a feed back-fills later stays behind newer ones found
+  before it. Within one check, new items join oldest first by their dates, in the direction the
+  page's dates show (its items seen before count too). A page whose dates show no direction (none
+  at all, as on every web page, or one date throughout) keeps its own order: one that lists its
+  newest first and brings more than 100 new items at once loses its newest (a known limit). Of a
+  listing over 400 items the watcher reads 400: the last of a JSON API that runs oldest first (of
+  its first 1,600 records, so one listing more than that oldest first shows no new items),
+  otherwise the first, so a long oldest-first feed or page shows no new items; point such a
+  source at a newest-first view. Two records behind one address are told apart by their title,
+  so a record that was alone at its address goes to the inbox once more when a second record
+  appears there. On the first check after upgrading to this build, a new record behind an
+  address the watcher had already seen alone is taken as seen (a one-time limit); run the Scout
+  on such a source unwatched once if that matters. The Scout gets
+  each source's inbox in `source_list` (the newest 40 titles, inside the tool result, never in the
+  run's start message) and works on watched sources with an inbox plus every source not watched
+  (never checked, last check failed or found nothing, or last good check over 7 hours old). The
+  Scout acknowledges the items it handled, recorded or skipped on purpose, with `source_inbox_ack`,
+  and leaves out any whose save failed or whose fetch failed for now (a page that answered for good,
+  such as a 403, is a skip); an item it does not acknowledge is shown again on the next run (at most
+  100 per source). A source whose last check failed may still hold items; the Scout triages them
+  with the rest. After a watcher stall the first good check queues what the Scout already read
+  meanwhile, a known limit (evidence is matched on its link and title). A source counts as watched
+  only while its last good check is under 7 hours old (three sweeps and a margin), so a stalled
+  watcher never makes the Scout skip sources. A run with nothing new makes no model call.
 * **Start over.** A source's **Start over** clears its read position and the watcher's checkpoint
   (`PATCH /api/modules/{slug}/sources/{id}` with `{"cursor": ""}`): the next check takes a new baseline,
   so the last day's items wait for the Scout again.
@@ -521,10 +555,147 @@ last 3,000 items seen, when it was checked, and whether the check succeeded.
   **Only sources with problems** filters to the ones to fix, and **Check now**
   (`POST /api/modules/{slug}/sources/check`, `module.manage`) starts a check without waiting for the
   schedule. Changing a source's address or deleting it resets its checkpoint.
+* **Proposals.** Anyone signed in can propose a source (`POST /api/modules/{slug}/sources/proposals`,
+  `read`, people only, rate limited, with the same address and SSRF checks as an added source). A
+  proposal has a name, a type and an address, never an instruction: a source's instruction reaches
+  the Scout as the administrator's note, so only a manager writes one. It is stored switched off
+  with `pending`, `proposed_by` and the proposer's email; runs, the watcher and the agent tools read
+  enabled sources only, and a `PATCH` cannot switch a pending source on (`pending_source`). A manager
+  decides with `POST /api/modules/{slug}/sources/{id}/decision` `{"approve": true|false}`
+  (`module.manage`; audited as `source.approve` or `source.reject` with the name, type, audit form
+  of the address and proposer). The audit form is the address's origin and a hash of the whole
+  address; an origin longer than 38 characters drops whole labels from the left of its host and
+  is written `https://….<labels>`, so the registrable domain stays. The site, the label left of it
+  and an IP literal are never cut, even when longer, and the hash is never cut; on a shared host the
+  site list does not know (`workers.dev`, `wordpress.com`), the hash is what tells two tenants apart.
+  A host name is checked in the form a fetch uses. A backslash, `%`, whitespace or any ASCII
+  punctuation but `_`, `-` and `.` (which can carry a path into the host), or any non-ASCII
+  character that is not a letter, a combining mark or a digit (a symbol shaped like a slash, such
+  as `∕`, or a bidi control), is refused as `URL host contains invalid characters`. So are the
+  marks that draw a slash over a letter and the letters and marks that draw nothing (Hangul
+  fillers, variation selectors). Ordinary letters that happen to look like a slash, such as the
+  katakana `ノ`, still pass: refusing them would refuse their scripts. They change only how an
+  audit row reads, since the fetch goes to the punycode name. An empty label, or one over 63
+  characters in punycode form (57 `é` fill one; for Chinese it is between about 20 and 57 characters, depending on
+  the characters), is refused as
+  `URL host has an empty or over-long label`. An ASCII host, punycode labels such as
+  `xn--strae-oqa.de` included, is used as written, but an `xn--` label must decode to letters,
+  marks and digits of some script, or to the few characters IDNA2008 allows in context (the
+  zero-width joiners, the Catalan and katakana middle dots, the Greek keraia, the Hebrew geresh,
+  the Tibetan tsheg). Names such as `xn--collegi-xma.cat` exist only in that form. So `xn--`,
+  `xn--a` or an emoji label is refused as `URL host has an invalid punycode (xn--) label`. A Unicode host must be the form its
+  IDNA2003 encoding, the fetch's, decodes back to: a fullwidth letter, a decomposed accent, `ß` or
+  a final `ς` (which IDNA2003 folds to `ss` and `σ`, another registrant's name), or punycode and
+  Unicode labels mixed, is refused as spelled in a form the fetch would change, with a pointer to
+  the punycode form. Letters of any script with their marks pass, and a trailing dot is ignored.
+  A Unicode host and its punycode spelling are one site. An IP literal is checked as an address
+  and refused with a zone ID, an IPv6 origin is written in brackets, and every spelling of one
+  IPv4 address (hex, a bare integer, IPv4 inside IPv6, the deprecated `::a.b.c.d` and `::ffff:0:a.b.c.d` forms
+  included)
+  counts as one site and is blocked like that IPv4 address; the two deprecated forms are
+  refused even for a public address, since no public server is reached that way. An older row's such
+  host is written `REDACTED`; an update that validates every stored address of a radar, node or
+  module again refuses such a row until its address is corrected. Both
+  decisions are conditioned on the proposal still waiting, so a second or racing decision is
+  `not_pending`, and a rejection deletes it. Approval clears any
+  instruction the row carries. `PUT /api/modules/{slug}/sources/auto-approve` `{"on": true}`
+  switches auto-approval on. The switch lives in its own item, `MODULE#<slug>/PROPOSALS`, outside
+  the module's definition: no whole-item save can put back an older value, and the module's
+  version does not move, so an open editor saves without a conflict. `GET /api/modules/{slug}`
+  returns it as `proposals: {auto_approve, paused}`. Proposals are then added switched on, within
+  two shares: 50 per module and 20 per person (`paused` is true once the module's is used up).
+  Past either share a proposal waits for a manager instead, and a manager's own approvals take no
+  share. Waiting is capped at 20 per person and 100 per module (409 `too_many_pending`); waiting
+  proposals do not take the module's 500 source slots, and approving one checks them (409
+  `too_many_sources`). Each share and each waiting cap is a counter in that item (and in
+  `PROPOSALS#<subject>` per person), taken by one conditional `ADD` before the source is written,
+  so parallel requests cannot pass it; deleting, approving or rejecting the source gives it back.
+  A counter left higher than its rows (a request stopped between its slot and its source, or a
+  give-back that failed) is set to the real count by the next refusal, but only once no slot was
+  taken for five minutes, far past the API's 29-second timeout, so a request still in flight is
+  never counted as a leak. A decision or a delete stamps the counters before it changes the row,
+  so no count runs between that change and the slot it gives back after it. A count that found
+  the counter right is not repeated for five minutes either, so a refusal at a full cap costs one
+  failed conditional write and one item read per counter. Reading the switch while Paused shows
+  runs the same count, so a share left too high does not keep the notice up.
+  `POST /api/modules/{slug}/sources/proposals/reject` `{"proposed_by": "<subject>"}`
+  (`module.manage`) rejects every proposal still waiting from one person, so a few readers who fill
+  the 100 waiting places are cleared in one step. Through the API it also works on a module whose
+  sources grant was removed after the proposals were made (the module page shows sources only
+  while the grant is on, so put the grant back to clear them there); only a module that reads no
+  sources and holds none of that person's proposals answers 400 `no_sources`. Each proposal it
+  rejects gets the `source.reject` row a single reject writes (its audit form and proposer, with
+  `bulk: true`), written as soon as that proposal is deleted, and one `source.reject_all` row
+  holds the proposer, the count and the ids (the first 10; the rest in
+  `source.reject_all.continued` rows), so long names cannot crowd them out; when an error stops
+  it part-way, each proposal already rejected has its `source.reject` row, and the
+  `source.reject_all` row adds the error. Audit details that would pass 2,000 characters are
+  clipped in up to three passes: strings to 200, then to 60, so a row of short fields keeps the
+  proposer and the count even under non-ASCII names; then, for a row still too long, its strings
+  share out the room by the size JSON writes them, short ones (ids, digests: 64 characters of
+  JSON or fewer, not counting a hash tail) kept whole when together they fit, and an address
+  keeps its hash. A row whose structure still passes the cap after that (its keys, numbers and
+  the hashes that must stay), or that has no strings to clip, keeps only a marker and up to 20
+  key names, each at most 40 characters of JSON (a cut name ends in `~` and 8 characters of its
+  sha256, so cut names stay distinct); its values, hashes included, are not recorded.
+  A rejection or a delete then drops the source's watch checkpoint; if that delete
+  fails, the source is still gone and audited, and the stray checkpoint is logged
+  (`sources.watch_not_dropped`) and never read again. An address is checked against the source
+  rules before any cap or duplicate check, so an address the rules refuse is reported as that. A
+  seed bundle source that a full module (500) refuses is reported, and the bundle is not marked
+  applied, so the next deploy of the same bundle adds it once there is room; one whose address an
+  administrator's source already holds is a duplicate, not retried.
+  The 500-source count itself is read and then written, so parallel writes can pass it by at most
+  the proposals' share plus what managers add at the same moment. A person may also propose 20 a
+  UTC day (429, the drafts' `DailyQuota`). The day's slot is kept for a duplicate address and for
+  an address the rules refuse; both are audited as `source.propose_refused` with the scheme (a
+  known one, else `other`) and port, so at most 20 such rows a person a day. The slot is given back
+  for anything else that stops the write. A cap, the day's allowance, a malformed body, a module
+  that does not exist and one that reads no sources (`no_sources`) are not audited. A viewer's
+  source list shows the non-pending sources without addresses plus their own waiting proposals;
+  managers see every source with its proposer. This is the Tech Radar `/sources` suggestion flow,
+  on the module page instead of a separate page.
+  When a later seed bundle adds an address a reader proposed first, the seed takes the proposal
+  over if no manager has touched it since it was proposed, waiting or auto-approved (any save
+  through the API, an instruction, a rename or a switch-off, marks it `reviewed`; a run moving its
+  read position does not): it is deleted and its waiting place or live share given back (the
+  delete itself checks the source is still untouched, so a manager's save racing the seed keeps
+  it; a delete refused with nothing visibly changed is tried again on the next deploy), each with
+  a `source.reject` audit row by `system:seed` (reason `seed_bundle`, `was` `waiting` or
+  `auto_approved`, and the same audit form of the address as the API's rows), written as it
+  happens, and the bundle's source added; `seed.applied` counts them as `proposals_rejected`.
+  One a manager approved, or switched off or gave an instruction after auto-approval let it in,
+  stays, as any administrator's source does. One a manager saved in any way while it still waits
+  (a rename, an instruction, a switch-off) stays until they decide: each deploy reports it, naming
+  the proposal, and leaves the bundle not marked applied, so a later deploy adds its source if they
+  reject it; until then each `seed.applied` row records `retry: true` and counts the error, and the
+  Seed log's `bundle.errors` names the proposal. A save made in a pre-release build before the
+  `reviewed` marker existed left none, so such a row is still taken over, unless it is a live one
+  that was switched off or given an instruction. A removal a manager
+  made first is theirs, and not counted or audited as the seed's. A bundle source the rules refuse
+  leaves the proposal alone. In a full module the proposal stays and the bundle is not marked
+  applied, so a later deploy adds the source once there is room; the same holds when the reader
+  proposes the address again while the seed takes it over or adds it. An address the seed once
+  found an administrator's source at stays theirs: if they delete that source, a reader's later
+  proposal there is handled like any other proposal (live at once under auto-approval, otherwise
+  waiting for a manager), and the bundle does not bring its own source back.
 
 The watcher fetches with the same SSRF-guarded fetcher as the Scout and reads `robots.txt`; it
 identifies itself as `AgenticInsightsRadar/1.0`. A module holds up to 500 sources; one check of 500
 takes a few minutes with 16 parallel fetches, each limited to 20 seconds.
+A table call the watcher cannot finish fails the sweep once the rest are checked, so its alarm fires,
+with two exceptions. A checkpoint the table rejects for its content (too large) becomes that source's
+error, and the sweep goes on. A passing failure, such as a throttle, a transaction conflict, a 5xx reply,
+a timeout, a dropped connection, a reply cut short or a bad checksum, does not fail the sweep either. Where
+it stops a check (the re-reads of the checkpoint while storing the result, and the re-read of the source
+just before a write, included), a module or the whole sweep, that shows in the sweep's `watch` log lines,
+which list up to 50 sources that are not ok per module beside full counts (a sweep that could not list its
+modules, or a module that could not list its sources, logs that one failure instead), and the next sweep
+tries again.
+Where it only stops a re-read of the source just after a write or a cleanup step, such as taking out the
+checkpoint of a source that went or marking a rejected one, the check keeps its result.
+Unlike the Seed, the watcher treats an endpoint it cannot reach as lasting: the SDK has already retried
+it, and under VPC networking it usually means a missing endpoint or route.
 
 ### Prompt, skills and history
 
@@ -641,14 +812,20 @@ A module that publishes a list can declare the fields every record must, or may,
 returns every problem at once, so the agent fixes them in one retry; the module's prompt gets a
 generated "Fields to fill" section.
 
-| Type | Value | `filter` | `sort` |
-|---|---|---|---|
-| `enum` | one of `values` (each with a `label` and a `rank` used for sorting and badge colour) | yes | by rank |
-| `string_list` | a list, optionally limited to `values`, up to `max_items` | yes | no |
-| `date` | `YYYY-MM-DD` | no | yes |
-| `url` | an `https` URL that passes the same URL checks as fetched pages | no | no |
-| `text` | up to `max_len` characters | no | no |
-| `number` | a number | no | yes |
+| Type | Value | `filter` | `sort` | `digest` |
+|---|---|---|---|---|
+| `enum` | one of `values` (each with a `label` and a `rank` used for sorting and badge colour) | yes | by rank | yes |
+| `string_list` | a list, optionally limited to `values`, up to `max_items` | yes | no | yes |
+| `date` | `YYYY-MM-DD` | no | yes | no |
+| `url` | an `https` URL that passes the same URL checks as fetched pages | no | no | no |
+| `text` | up to `max_len` characters | no | no | yes |
+| `number` | a number | no | yes | no |
+
+Up to two fields may set `digest`. A Slack or email digest then shows them on one line under each record's
+summary, for example `Affects: User terminals, Gateways and ground stations`: choices by their labels (a value the schema
+does not declare is left out), at most four list items and a count of the rest, text cut to 120 characters, and
+the whole line to 200. The line is escaped and unlinked like the summary, and stays when the digest falls back to
+its compact form.
 
 On a list with fields, the web app shows them on each card and adds a filter per `filter` field
 and a "Sort by a field" menu. The API takes `filter.<key>=a,b` and `sort=attr:<key>&order=asc|desc`
@@ -868,7 +1045,57 @@ per person). **What's new** (`GET /api/me/digest`, MCP `whats_new`) lists what a
 person last marked it read (a week back the first time, never more than 90 days, or from `?since=`):
 the new signals, trends, gaps and content ideas, and the new records about each watched one. Viewers
 do not see gaps or private records here either. `POST /api/me/digest/read` marks it read. The digest
-is read in the app or through MCP; nothing is emailed.
+is read in the app or through MCP, and with `digestDelivery` on it is also sent to Slack or email.
+
+### Watching topics
+
+A topic watch follows a subject rather than one record: a few words or a sentence, matched by meaning
+against new records (the internal radar's topic subscriptions). **What's new > Watched topics** lists
+them, and adds and removes them (`GET`/`POST /api/me/watches/topics`,
+`PATCH`/`DELETE /api/me/watches/topics/{id}`; MCP `my_topics`, and `watch_topic` on a server started
+with radar writes). Each person may watch up to 20 topics of up to 500 characters, each once (case
+does not count). A topic has a similarity threshold from 0 to 1 (default 0.3; higher is stricter) and
+optionally the record types it covers (signals, trends, gaps, content ideas, insights and the evidence
+types; none means all). Topics are kept per person in the operational table
+(`USER#<sub>` / `TOPIC#<id>`), and other people's topics are not found.
+
+**Preview matches** (`POST /api/me/watches/topics/simulate`, MCP `simulate_topic`) shows what a
+topic would have found since `since` (a week back by default; not in the future): the records whose
+cosine similarity to the topic's embedding reaches the threshold, newest first, each with its
+similarity. It costs one Titan embedding and one vector search, so it shares the `bedrock` rate
+limit, and it changes nothing. Viewers do not see gaps or private records in it. The preview shows
+the similarity matches only (`judged: false`): when a digest is delivered, a second pass, an Amazon
+Bedrock model call through the stack's guardrail and charged to its own daily token budget
+(`digest-judge`), drops weak matches, so a delivered digest can hold fewer records than the preview.
+
+Digests show the matches under **News on your topics** (the What's new page, `GET /api/me/digest`
+as `watched_topics`) and under **Watched topics** in delivered Slack DMs and emails, up to 10 records
+a topic with the rest counted. A digest posted to a Slack channel leaves topics out, since they are
+one person's. The judge runs only in `DigestSend`: the API, its digest and **Send test now** show the
+similarity matches unjudged, because the API answers within 29 seconds. It runs only when digest
+delivery is on, the guardrail is set and `topicJudgeBudget` (tokens a day, default 200000; 0 turns
+it off) is above 0. It asks Claude Haiku 4.5 about at most 40 matches a topic. Each person may use
+at most a fifth of the day's budget, so one person's broad topics cannot leave everyone else unjudged,
+and judging stops 40 seconds into building a digest. When the budget or the person's share is spent,
+time is up or the call fails, the topic keeps its similarity matches. `DigestSend` always reads the
+search index and may call Titan Text Embeddings V2 for the topics, and with the judge it also gains
+`bedrock:InvokeModel` on that model's inference profile, `bedrock:ApplyGuardrail` on the guardrail,
+and read-write access to the `BUDGET#digest-judge` partition only. A topic whose search fails never
+fails the rest of the digest: What's new shows an error line for it, and a delivered digest leaves it
+out, with the failure in the sender's log (`topic_match_failed`). When the reader's `bedrock` rate
+limit is used up, the digest is still served and every topic shows `error` with `reason: "rate_limited"`
+(logged as `topic_rate_limited`); What's new then holds **Mark as read** until a reload matches the
+topics, so their window is never skipped. A delivered digest stops judging once less than one judge
+call (35 seconds) is left before the sender's 45-second send reserve. The judge sees the newest 40 matches
+of a topic; a judged topic says how many more it did not see (`unjudged`). Topic matches run 5 minutes
+behind the digest's lists, because the search index trails the graph: a record changed in the last 5
+minutes before a digest reaches the next one instead of being missed. A longer indexer backlog can still hold a
+record back past that, and a `?since` read of What's new starts its topic matches 5 minutes before `since`.
+
+The judge budget is shared, as in Tech Radar. At the default 200000 tokens a day each person's fifth covers a few
+judged topics a day, taken by their oldest topics first; five people with broad topics (a threshold near 0) can
+spend it, after which everyone's topics go out with their similarity matches until the next UTC day. The budget
+caps the cost either way. Raise `topicJudgeBudget` for a larger audience.
 
 ### Duplicate and unlinked entities
 
@@ -946,17 +1173,18 @@ prints it before opening the browser. Every tool result is wrapped in the same u
 fence the agents use. Results carry text agents copied from web pages into the user's assistant,
 which may hold shell and file tools: use a client that asks before running tools.
 
-Tools: `search`, `get_node`, `neighbors`, `list_insights`, `insight_detail`, `list_navigation`,
+Tools: `search`, `get_node`, `neighbors`, `list_insights`, `insight_detail`, `list_navigation`, `graph_schema`,
 `list_radars`, `find_radar_entries`, `get_radar`, `export_radar`, `radar_suggestions`, `list_products`, `ask_product`,
-`list_modules`, `ask_graph`, `radar_versions`, `radar_data_diff`, `radar_entry_history`, `get_radar_version`, `radar_tags`,
+`list_modules`, `ask_graph`, `research_entity`, `whats_new`, `my_watches`, `my_topics`, `simulate_topic`, `radar_versions`, `radar_data_diff`, `radar_entry_history`, `get_radar_version`, `radar_tags`,
 `give_feedback` (editors and admins) and `run_module` (admins). The API applies the
 user's role to every call.
 
 Radar edits are offered only when the server is started with `AIR_MCP_RADAR_WRITES=true`:
 `import_radar_entries` (CSV or JSON, merge or replace; without `confirm=true` it is a dry run that
-returns the validation report), `tag_radar_version` and `restore_radar_version`. They are marked
-destructive and need `confirm=true`, and the API still checks that the user is one of the radar's
-editors. The two writes are marked destructive for the client's approval policy;
+returns the validation report), `tag_radar_version` and `restore_radar_version`, and `watch_topic`, which
+starts watching a topic for the user. They are marked
+destructive and need `confirm=true`, and for the radar edits the API still checks that the user is one of the radar's
+editors. The destructive mark is for the client's approval policy;
 `run_module` also needs `confirm=true` and starts each module at most once every 10 minutes. The
 `confirm` flag is set by the assistant, so it is a speed bump rather than a human gate: rely on the
 client asking before destructive tools. Setup is in the [README](../README.md#mcp-server) and
@@ -992,12 +1220,13 @@ empty value in the environment, the server keeps the browser sign-in.
 
 ## Monitoring and alarms
 
-`infra/insights_radar_infra/monitoring.py` creates 47 alarms in a us-east-1 deployment (43
-elsewhere, one fewer of each with `webSearch=false`) and a dashboard,
+`infra/insights_radar_infra/monitoring.py`, with the 8 CloudTrail detections of `detections.py`, creates 56 alarms in a us-east-1 deployment (54
+elsewhere, one fewer of each with `webSearch=false`, 8 fewer with `securityDetections=false`) and a dashboard,
 `<prefix>-insights-radar-<region>` (dashboard names are global per account, so the name carries the
 Region like every other fixed name in the stack).
 Each alarm fires when the threshold is met in one evaluation period, treats missing data as not
-breaching, and notifies the SNS alarm topic. The topic always has an email subscription: the alarm
+breaching (except `IndexerBacklog`, which treats it as breaching, and `GenAiDisabled`, which keeps its
+state), and notifies the SNS alarm topic. The topic always has an email subscription: the alarm
 email, or the first administrator's.
 
 | Alarm | Metric | Threshold |
@@ -1010,6 +1239,7 @@ email, or the first administrator's.
 | `IndexerBacklog` | `AgenticInsightsRadar/<prefix>` `OutboxAgeSeconds`: the age of the oldest graph change not yet indexed, published by each drain, maximum over 5 minutes | 900 seconds (15 minutes) or more |
 | `IndexFailures` | `AgenticInsightsRadar/<prefix>` `IndexFailures`, a metric filter counting `index failure for` lines in the indexer's log, sum over 15 minutes | 1 or more |
 | `FailedEvents` | Visible messages in the `FailedEvents` queue (crawler and sweep failures), maximum over 5 minutes | 1 or more |
+| `GenAiDisabled` | `AgenticInsightsRadar/<prefix>` `GenAiDisabled`: 1 while the kill switch is off (or its state cannot be read), 0 while it is on, published by each sweep (first, before the steps that can use up its time), maximum over 15 minutes. It stays raised for as long as the switch is off, however it was turned off, including a write straight to the operations table, which no route audits. Unlike the other alarms, missing data keeps its state (failed sweeps raise `SweepErrors` and `FailedEvents`; a sweep that stops running raises nothing, and the state is the last one reported), and it notifies the topic again when it clears, and once when the first sweep of a new deployment reports the switch on | 1 or more |
 | `Api5xx` | API Gateway `5xx` on the `$default` stage, sum over 5 minutes | 5 or more |
 | `Api4xxRate` | API Gateway `4xx` as a percentage of `Count` over 5 minutes, reported as 0 below 50 requests | 50% or more |
 | `AgentToolsUrl5xx`, `ChatUsageUrl5xx` | Lambda `Url5xxCount` for each tool-gate function URL, sum over 5 minutes | 5 or more |
@@ -1028,6 +1258,44 @@ CloudFront and the CLOUDFRONT-scope web ACL publish their metrics in us-east-1 o
 alarm cannot read a metric from another Region, so the last two alarms exist only when you deploy in
 us-east-1. The dashboard shows both wherever you deploy, because a dashboard widget can read another
 Region: watch the **Edge (us-east-1)** widget, or add the two alarms by hand in us-east-1.
+
+### CloudTrail detections
+
+With `securityDetections=true` (the default), `infra/insights_radar_infra/detections.py` adds eight
+Amazon EventBridge rules on `AWS API Call via CloudTrail` events, as the internal radar has them. Each
+sends the call's name, caller, source IP address, time, Region and error code to the alarm topic, and
+has an alarm `<prefix>-detect-<Group>` on the rule's `AWS/Events` `TriggeredRules`, so a match is also
+on the dashboard's alarm list. The eight groups: CloudTrail stopped or narrowed; IAM changes that create
+or widen access; GuardDuty disabled or filtered; AgentCore gateway, runtime or memory changes; Bedrock
+Guardrail edits or new versions; VPC security group, route, network ACL or endpoint changes (medium);
+S3 versioning suspended, MFA delete off, a bucket policy set or deleted, encryption deleted, the public
+access block changed, or an ACL set; and KMS
+keys disabled, scheduled for deletion or given a new policy.
+
+Calls by CDK's deploy and CloudFormation execution roles of this account and Region
+(`cdk-*-deploy-role-<account>-<region>`, `cdk-*-cfn-exec-role-<account>-<region>`, any bootstrap
+qualifier) and by the role of CDK's provider that empties the VPC's default security group (its exact
+ARN) are left out, so a deployment raises nothing; add other deploying roles with
+`securityDetectionsAllow`. The rules match the role a session belongs to
+(`userIdentity.sessionContext.sessionIssuer.arn`), never the session ARN, whose last part any caller
+names for itself when it assumes a role. IAM users, the root user and federated callers always match;
+calls AWS services make on their own (`AWSService`) do not, and neither does OpenSearch Serverless's
+service-linked role (`role/aws-service-role/observability.aoss.amazonaws.com/...`), which changes its VPC
+endpoint on each deploy. Other service-linked roles match: IAM Identity Center's, for example, creates
+roles and attaches policies when someone provisions a permission set. Every other caller matches, this stack's own functions and agent runtimes
+included, and so do calls that were denied. The rules cover the whole account and Region, as CloudTrail
+does, because a control-plane event cannot say which deployment it was for: in an account shared with
+other workloads, expect their changes to match too, and add their deploying roles.
+
+CloudTrail delivers these events to EventBridge only while the account has a trail that logs
+management events ([AWS service events delivered via AWS
+CloudTrail](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-service-event-cloudtrail.html)).
+Without one the rules are in place and never match.
+
+IAM is a global service: CloudTrail delivers its events to EventBridge only in US East (N. Virginia).
+Outside us-east-1 the edge stack therefore has one more rule, `<prefix>-forward-iamprivilegechange-<region>`,
+which sends the IAM group's calls to the default event bus of the Region the solution runs in, where
+they arrive unchanged and the IAM rule and alarm there match them as they would their own.
 
 With `monthlyBudgetUsd` set, two AWS Budgets notify the same topic. `<prefix>-insights-radar-<region>-account`
 has no filter: it sees the whole account, including the model invocations, the largest line of the bill,
@@ -1134,7 +1402,8 @@ their status, tokens and errors. Each module page shows its runs and backlog.
     --cli-binary-format raw-in-base64-out out.json
   ```
 
-  Re-indexing is idempotent; each node costs one embedding call. A call made while an index run is
+  Re-indexing is idempotent. A node whose embedding text and model are unchanged reuses its stored
+  vector; any other node costs one embedding call. A call made while an index run is
   working returns `"busy": true` and does nothing (it returns the cursor it was given, which is null on the
   first call): make the same call again a minute later. A loop must check `busy` before it treats a null
   cursor as the end. One pass over the failed nodes goes through them once; a node that fails again keeps
@@ -1224,6 +1493,41 @@ add a CloudFront geographic restriction to the distribution.
    An import that ran out of the Seed's 900 seconds records where it stopped; run the Seed again to
    continue (`aws lambda invoke --cli-read-timeout 0 --function-name <the BackendSeed function> out.json`, until
    `graph_imported.finished` is `true` in `out.json`; a done import returns no `graph_imported`).
+   With a seed bundle, `seed_bundle_retry: true` in the output means some of it was not applied and the
+   next Seed run applies it again. The cause is in the Seed log's `bundle.errors`: usually a passing one
+   (throttling, a 5xx), but a failed profile read or save (a refusal too, not a conflict with an
+   administrator's save), a full module, a reader's proposal a manager is reviewing, or a source at
+   its address that changed or went away while the seed added it also sets it (a refused module or
+   source write fails the Seed), so check there when the flag stays on. A bundle that cannot be
+   applied fails the Seed instead, after the migrations and the import have run, and every such
+   error fails the deploy. A refused seed-state read or save fails it with
+   a `SeedBundleError` (not retryable) whose message starts "the seed bundle could not be applied:" and
+   names the refused call, any bundle step that failed before it, and any built-in modules not seeded;
+   what the bundle wrote before it failed is in the `seed.failed` audit row and the Seed log's
+   `seed.bundle_failed` line. A passing cause (a throttled S3 read of the bundle file) fails it as a retryable
+   `ServiceUnavailableError`, unless the default skills, a migration or the import then failed for a
+   lasting reason too, or a built-in module could not be seeded for one. Passing causes are AWS throttles
+   and 5xx replies, network failures and timeouts, expired or unrefreshable credentials, a module an
+   administrator saved at the same moment, and a concurrent graph write; anything else is lasting. If the
+   custom modules cannot be listed, the Seed goes on and its output lists "custom modules" under `warnings`;
+   the next deploy checks them again. A
+   bundle file that is not valid fails it with its own `ValidationError` when every built-in module was
+   seeded and the default skills, the migrations and the import succeeded, and with a `SeedBundleError`
+   naming every cause otherwise. While the Seed fails this way, `out.json` holds the error, not
+   `graph_imported`: the import's progress is in the Seed log's `seed` line. If saving the seed state
+   (`pk` `SEED`, `sk` `STATE` in the ops table) is refused because the item would pass DynamoDB's 400 KB
+   limit (a `ValidationException`), every deploy fails the same way. Deploy once with the seed bundle key
+   unset, then remove from the item's `sources`, `existing`, `retired` and `adding` lists only the
+   addresses the current bundle no longer lists; entries for sources it still lists are needed and
+   removing them saves no space. Deleting the item is a last resort: from then on the bundle treats every
+   source it wrote as an administrator's (it no longer updates or retires them), and sources an
+   administrator deleted come back. A module is kept as an administrator's once a release changes a field
+   the bundle had already changed from the built-in value. A custom module has no built-in value to
+   compare with: one the Seed created is recovered as the bundle's only while it is still at version 1,
+   and once it has been changed (by an administrator, a bundle update or a deploy repair) any field a
+   release changes makes it the administrator's. A custom module an administrator deleted stays deleted,
+   because its slug cannot be created again, and the bundle lists it in `bundle.errors` on the next Seed
+   run, and again on each deploy that changes the bundle.
    Only one Seed run imports at a time. A run that finds another one importing returns
    `graph_imported.busy: true` and changes nothing; if the other run died (a timeout, for example),
    its hold lapses after 16 minutes, so wait that long before you run the Seed again.
@@ -1244,7 +1548,12 @@ add a CloudFront geographic restriction to the distribution.
 5. Check the stack status, sign in, and turn AI features back on.
 
 To roll back, check out the previous version and run `deploy.sh` again; data in the tables and
-buckets is kept. To publish only a web app change, run `./deployment/publish-site.sh`: it keeps the
+buckets is kept. Roll back only to a build that already has Neptune and OpenSearch Serverless: a 1.0 build (DynamoDB graph, S3 Vectors) removes the graph cluster and the search collection, takes the retained 1.0 table as the live graph again, and so loses every entity and insight written since the upgrade. A build without attribute-schema `digest` support (1.1.0 builds before it included) still reads every schema: the
+choice is stored beside it, as the module's `digest_fields`, which such a build ignores, so nothing needs
+clearing before rolling back. A module that build saves (an edit there, or its seed applying an older bundle) loses
+the choice. If the schema is otherwise as the seed wrote it, the seed puts the flags back the next time the bundle
+changes. If the bundle is unchanged, or the schema or any other field the bundle sets was also edited under the
+older build, mark the fields again with `PATCH /api/modules/<slug>` after rolling forward. To publish only a web app change, run `./deployment/publish-site.sh`: it keeps the
 files of the previous build, uploads `index.html` last with `Cache-Control: no-cache` and
 invalidates it, so browsers that still hold the old page keep working. The site bucket is
 versioned (old versions kept 30 days), so a bad web build can also be rolled back by restoring the
@@ -1479,13 +1788,15 @@ The suite in `e2e/` checks a live deployment: every API route as every role, the
 (callers that are not a runtime role, forged run tokens, the direct API address), the web app in a
 browser, the MCP server, chat, and two live module runs on fixture pages it publishes in the site
 bucket (one checks that a run writes evidence, charges its budget and appears in search; one that
-instructions planted on a page are not followed).
+instructions planted on a page are not followed). It also checks that the kill switch's
+GenAiDisabled alarm is deployed and that the sweep reports the switch to it.
 
 **Prerequisites.** `uv`; Node.js 20 or later and the MCP server built for the MCP test
 (`cd mcp && npm ci --ignore-scripts && npm run build`); Playwright's Chromium for the browser tests
 (`cd e2e && uv run playwright install chromium`); AWS credentials for the account that can manage
 the user pool's users (create, delete, set passwords, list), read the stack's resources and outputs,
-read the Lambda function URLs, and write to the site bucket. The stack must be deployed with
+read the Lambda function URLs, write to the site bucket, and read CloudWatch alarms and metric data
+(`cloudwatch:DescribeAlarms`, `cloudwatch:GetMetricData`). The stack must be deployed with
 `AIR_E2E_SIGN_IN=true`.
 
 **Run.**

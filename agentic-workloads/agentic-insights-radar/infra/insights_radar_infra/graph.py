@@ -23,9 +23,10 @@ from constructs import Construct
 from insights_radar_infra.config import DeployConfig
 
 NEPTUNE_PORT = 8182
-# 1 NCU is about 2 GiB. The floor keeps a working set resident and the ceiling covers whole-graph
-# traversals; the internal radar's dev sizing (its 2026-07 OOM came from a provisioned class that
-# silently ignored the serverless range).
+# 1 NCU is about 2 GiB. The ceiling is the internal radar's dev ceiling and covers whole-graph
+# traversals (its 2026-07 OOM came from a provisioned class that silently ignored the serverless
+# range). The floor is half the internal radar's dev floor of 2 NCU, so an idle deployment costs
+# less (docs/cost-estimate.md prices it); the cluster scales up in 0.5 NCU steps under load.
 MIN_NCU = 1.0
 MAX_NCU = 16.0
 ENGINE_VERSION = "1.4.5.1"

@@ -65,6 +65,7 @@ export function navItems(nav: Nav | undefined, admin: boolean, privateOk = true)
     { type: 'link', text: 'Knowledge graph', href: '/graph' },
     ...(sectionVisible('products') ? [{ type: 'link', text: 'Products', href: '/products' } as const] : []),
     { type: 'link', text: 'Modules', href: '/modules' },
+    { type: 'link', text: 'Documentation', href: '/docs' },
   ];
   if (admin) items.push({ type: 'divider' }, { type: 'link', text: 'Administration', href: '/admin' });
   return items;

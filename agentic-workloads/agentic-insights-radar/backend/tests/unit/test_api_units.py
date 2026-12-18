@@ -321,6 +321,7 @@ def test_index_worker_drains_the_outbox_into_the_search_index(
         def drain(self) -> Any:
             class _R:
                 indexed, deleted, skipped, settled, failed_ids = 1, 2, 3, 4, ["n1"]
+                reused = 1
 
             return _R()
 
@@ -381,7 +382,7 @@ def test_index_worker_drains_the_outbox_into_the_search_index(
     monkeypatch.setattr(workers, "OutboxIndexer", _Indexer)
     monkeypatch.setattr(workers, "Reindexer", _Reindexer)
     monkeypatch.setattr(workers, "IndexLease", _Lease)
-    drained = {"indexed": 1, "deleted": 2, "skipped": 3, "settled": 4, "failed": 1}
+    drained = {"indexed": 1, "reused": 1, "deleted": 2, "skipped": 3, "settled": 4, "failed": 1}
     # Every run retries a bounded page of the failed nodes (code review 436ea04 #1).
     retry = {"retried": 2, "still_failed": 1}
     assert workers.index({}, None, _Ctx()) == {**drained, **retry, "backlog_seconds": 0, "busy": False}
@@ -391,7 +392,16 @@ def test_index_worker_drains_the_outbox_into_the_search_index(
     assert seen["stop"] == 123.0  # from the reindexer's own clock (code review 89e99d0 #3)
     # Another run holds the lease (code review 6652653 #2): no drain, no retry, only the backlog report.
     seen["busy"] = True
-    idle = {"indexed": 0, "deleted": 0, "skipped": 0, "settled": 0, "failed": 0, "retried": 0, "still_failed": 0}
+    idle = {
+        "indexed": 0,
+        "reused": 0,
+        "deleted": 0,
+        "skipped": 0,
+        "settled": 0,
+        "failed": 0,
+        "retried": 0,
+        "still_failed": 0,
+    }
     assert workers.index({}, None, _Ctx()) == {**idle, "backlog_seconds": 0, "busy": True}
     assert seen["retry_limits"] == [workers.RETRY_BATCH] and seen["released"] == 1
     seen["busy"] = False

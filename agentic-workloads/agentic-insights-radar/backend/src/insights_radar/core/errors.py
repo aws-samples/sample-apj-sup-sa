@@ -80,6 +80,12 @@ class ConflictError(DomainError):
     code = "conflict"
 
 
+class ConcurrentWriteError(ConflictError):
+    """A write lost a race with another one (an administrator saving the same module, a concurrent graph write):
+    the same request can succeed when sent again, unlike a lasting conflict such as a slug a deleted module used.
+    The deploy's Seed counts it as passing."""
+
+
 class PayloadTooLargeError(DomainError):
     status = 413
     code = "payload_too_large"
@@ -114,6 +120,25 @@ class UnsubscribeUnavailableError(ServiceUnavailableError):
 
 class BudgetExhaustedError(ServiceUnavailableError):
     code = "budget_exhausted"
+
+
+class SeedBundleError(ServiceUnavailableError):
+    """The deploy's seed bundle could not be applied for a lasting reason (a refused seed-state read or save, a state
+    item past 400 KB): running the Seed again fails the same way until an operator fixes the cause, so it is not
+    retryable. A passing cause (a throttled or 5xx call) fails the Seed too, as a retryable ServiceUnavailableError;
+    ``seed_bundle_retry`` in the output only says a bundle that applied left steps to retry."""
+
+    code = "seed_bundle_failed"
+    retryable = False
+
+
+class SeedFailedError(ServiceUnavailableError):
+    """The Seed failed with no bundle error, and a cause lasts: a built-in module refused for good, or a migration or
+    the 1.0 graph import that failed for a lasting reason while built-ins could not be seeded either. Running the
+    Seed again fails the same way, so it is not retryable."""
+
+    code = "seed_failed"
+    retryable = False
 
 
 class GraphTooBigError(ServiceUnavailableError):

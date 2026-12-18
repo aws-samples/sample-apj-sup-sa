@@ -27,7 +27,7 @@ from insights_radar.core.html import HtmlSanitizer
 from insights_radar.graph.model import Node
 from insights_radar.graph.registry import NodeType
 from insights_radar.graph.repository import GraphRepository
-from insights_radar.graph.search import Embedder, VectorIndex
+from insights_radar.graph.search import Embedder, VectorIndex, embedder_fingerprint, embedding_input_digest
 
 log = logging.getLogger(__name__)
 
@@ -161,6 +161,8 @@ class IndexReport:
     deleted: int = 0
     skipped: int = 0
     settled: int = 0
+    # Of those indexed, how many reused their stored vector (the re-embed gate).
+    reused: int = 0
     failed_ids: list[str] = field(default_factory=list)
 
 
@@ -177,6 +179,8 @@ class OutboxIndexer:
         self._repo = repo
         self._index = index
         self._embedder = embedder
+        # Vectors taken from the index rather than embedded again, since the indexer was made.
+        self.embeddings_reused = 0
         self._checks = checks
         self._clock = clock
         # Told the id of every node that failed, so it is put back by the reindex rather than staying out of
@@ -188,11 +192,25 @@ class OutboxIndexer:
         if node.type is NodeType.CONTENT_DRAFT:
             self.remove(node.id)
             return False
-        vector = self._embedder.embed(node.search_text)
+        text = node.search_text
+        fingerprint = embedder_fingerprint(self._embedder)
+        digest = embedding_input_digest(text, fingerprint) if fingerprint else None
+        # The internal radar's re-embed gate (its F-24): a change that leaves the search text alone (a link, a
+        # privacy flip, a vote) reuses the stored vector instead of a Bedrock call. An index without the lookup
+        # (a test double), or an embedder that does not name its settings, always embeds.
+        lookup = getattr(self._index, "stored_vector", None)
+        vector = lookup(node.id, digest) if lookup is not None and digest is not None else None
+        if vector is None:
+            vector = self._embedder.embed(text)
+        else:
+            self.embeddings_reused += 1
         # The check goes in before the write: a write that fails part way (the new document in, the older ones
         # not yet removed) still leaves its documents for the settle (code review 436ea04 #6).
         self._written(node.id)
-        self._index.put(node.id, vector, self.document(node))
+        document = self.document(node)
+        if digest is not None:
+            document["embedding_input"] = digest
+        self._index.put(node.id, vector, document)
         return True
 
     def remove(self, node_id: str) -> None:
@@ -319,8 +337,10 @@ class OutboxIndexer:
                 report.deleted += 1
                 return True
             node = found
+            reused = self.embeddings_reused
             if self.index_node(node):
                 report.indexed += 1
+                report.reused += self.embeddings_reused - reused
             else:
                 report.skipped += 1
             return True

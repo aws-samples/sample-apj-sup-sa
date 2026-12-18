@@ -94,6 +94,8 @@ export interface AttributeFieldDef {
   required: boolean;
   filter: boolean;
   sort: boolean;
+  /** Shown on one line under each record in a Slack or email digest (at most two fields per list). */
+  digest?: boolean;
   help: string;
   values?: { value: string; label: string; rank: number }[];
 }
@@ -342,9 +344,27 @@ export interface Module {
   last_dispatched_at?: string | null;
   /** Read by GET /api/modules/{slug}: how far through the graph's evidence the module has read. */
   progress?: { last_processed_at: string | null };
+  /** Settings outside the module's fields (managers only). */
+  extra?: Record<string, unknown>;
+  /** A module that reads sources: whether readers' proposals go live at once. */
+  proposals?: ProposalsState;
+}
+
+/** `paused`: the switch is on, but the module's share for proposals is used up, so new ones wait. */
+export interface ProposalsState {
+  auto_approve: boolean;
+  paused: boolean;
 }
 
 export interface Source {
+  /** Who suggested it (managers see this; "" when an administrator added it). */
+  proposed_by?: string;
+  /** The proposer's email when they proposed it (managers only). */
+  proposer_email?: string;
+  /** Managers: switched on by auto-approval, so it holds one of the module's 50 places for such proposals. */
+  auto_approved?: boolean;
+  /** A proposal that waits, switched off, for a manager to approve it. */
+  pending?: boolean;
   id: string;
   module: string;
   name: string;
@@ -605,6 +625,36 @@ export interface WatchedNode {
   title: string;
 }
 
+/** A topic in words, matched by meaning against new records (the internal radar's topic subscription). */
+export interface TopicWatch {
+  id: string;
+  topic: string;
+  /** Lowest similarity (0 to 1) a record needs to match. */
+  threshold: number;
+  /** Record types it covers; empty means every type. */
+  types: string[];
+  label: string;
+  at: string;
+}
+
+export interface TopicChanges {
+  topic?: string;
+  threshold?: number;
+  types?: string[];
+}
+
+/** A preview of a topic: the records near it since ``since``, before the relevance judge. */
+export interface TopicPreview {
+  topic: string;
+  threshold: number;
+  types: string[];
+  since: string;
+  count: number;
+  items: (WatchedNode & { summary: string; updated_at: string; similarity: number })[];
+  judged: boolean;
+  note: string;
+}
+
 export interface DigestRow extends WatchedNode {
   summary: string;
   evidence_url: string | null;
@@ -622,6 +672,18 @@ export interface Digest {
   /** The list label of each custom module's kind in ``new`` (``insight:<kind>``). */
   labels?: Record<string, string>;
   watched: { node: DigestRow; new: DigestRow[]; count: number }[];
+  /** Each topic watch with the new records near it (similarity matches in the app: ``judged`` is false). */
+  watched_topics?: {
+    topic: TopicWatch;
+    new: (DigestRow & { similarity: number; reason?: string })[];
+    count: number;
+    judged: boolean;
+    /** Matches past the judge's limit that it did not see (judged topics only). */
+    unjudged?: number;
+    error?: boolean;
+    /** ``rate_limited``: the topics were not matched because the reader's limit was used up; reload later. */
+    reason?: string;
+  }[];
 }
 
 /** GET /api/modules/{slug}/prompt: the prompt a run of the module gets, and what it is made of. */

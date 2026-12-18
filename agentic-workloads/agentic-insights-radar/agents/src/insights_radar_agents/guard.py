@@ -29,7 +29,15 @@ from strands.hooks import AfterToolCallEvent, HookProvider, HookRegistry
 # skill_load returns an administrator's skill, which the prompt tells the run to follow: like the instructions it
 # is trusted text, defanged by the backend (api/agent_tools.py), so it is not fenced as fetched content.
 TRUSTED_TOOLS = frozenset(
-    {"run_context", "budget_status", "progress_update", "kg_schema", "source_update_cursor", "skill_load"}
+    {
+        "run_context",
+        "budget_status",
+        "progress_update",
+        "kg_schema",
+        "source_update_cursor",
+        "source_inbox_ack",
+        "skill_load",
+    }
 )
 MAX_CHARS = 100_000  # across every block of one result, not per block (P3-085)
 TEXT_DOCUMENT_FORMATS = frozenset({"txt", "md", "csv", "html"})

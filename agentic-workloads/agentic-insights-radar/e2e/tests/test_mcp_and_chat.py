@@ -24,10 +24,11 @@ async def _mcp_session(home: str, out: dict[str, str], domain: str) -> dict[str,
     async with stdio_client(params) as (read, write), ClientSession(read, write) as s:
         await s.initialize()
         names = {t.name for t in (await s.list_tools()).tools}
-        # 28 tools (mcp/test/server.test.ts) less the 3 radar writes, which are off unless
-        # AIR_MCP_RADAR_WRITES is set: 25, none of them a write.
-        assert len(names) == 25, sorted(names)
-        assert not names & {"import_radar_entries", "tag_radar_version", "restore_radar_version"}
+        # 32 tools (mcp/test/server.test.ts) less the 4 writes (the topic watch and the 3 radar writes), which
+        # are off unless AIR_MCP_RADAR_WRITES is set (serve_env clears it): 28, none of them a write.
+        assert len(names) == 28, sorted(names)
+        assert not names & {"watch_topic", "import_radar_entries", "tag_radar_version", "restore_radar_version"}
+        assert {"my_topics", "simulate_topic"} <= names  # the topic reads stay on
         calls: list[tuple[str, dict[str, Any]]] = [
             ("list_navigation", {}),
             ("search", {"query": "standing desk", "limit": 3}),
