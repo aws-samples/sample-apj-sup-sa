@@ -188,14 +188,26 @@ def test_every_sweep_reports_the_kill_switch_while_it_is_off(
         workers.sweep({}, None, ctx)
     assert published() == [("AgenticInsightsRadar/air", 1)]
 
-    # A metric that cannot be published fails the andon step, and the sweep still reports a bool: off,
-    # even while the switch itself reads on (port Leo 6f762c27, code review d6305c02 N2).
+    # A metric that cannot be published is logged, and the sweep reports the state it read, which the
+    # rest of the sweep acts on (port Leo 6f762c27; code review f9f0706a L1, L2).
     def emit_fails(*args: Any) -> None:
         raise OSError("stdout closed")
 
-    del ctx.modules.andon  # the real reader again: AI on
+    del ctx.modules.andon  # the real reader again
+    assert ctx.modules.andon().genai_enabled is True
     ctx.module_service.sweep = lambda: []  # type: ignore[method-assign]
     monkeypatch.setattr(workers, "_emit_metric", emit_fails)
+    caplog.clear()
+    assert workers.sweep({}, None, ctx)["genai_disabled"] is False
+    assert "sweep.andon_unpublished" in caplog.text
+    ctx.modules.set_andon(False, "incident", "user:a")
+    assert workers.sweep({}, None, ctx)["genai_disabled"] is True
+
+    # A step that fails outright still reports a bool: off (code review d6305c02 N2).
+    def andon_step_fails(c: Any) -> bool:
+        raise RuntimeError("a step that fails")
+
+    monkeypatch.setattr(workers, "_report_andon", andon_step_fails)
     assert workers.sweep({}, None, ctx)["genai_disabled"] is True
 
 

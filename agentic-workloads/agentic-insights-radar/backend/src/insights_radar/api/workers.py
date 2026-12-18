@@ -165,7 +165,12 @@ def _report_andon(c: Any) -> bool:
         log.exception(json.dumps({"event": "sweep.andon_unreadable"}))
         disabled = True
     if c.settings.metrics_namespace:
-        _emit_metric(c.settings.metrics_namespace, c.clock.now(), "GenAiDisabled", 1 if disabled else 0, "Count")
+        # A metric that cannot be published is logged, and the sweep still reports the state it read: the
+        # rest of the sweep acts on that state (code review f9f0706a L1).
+        try:
+            _emit_metric(c.settings.metrics_namespace, c.clock.now(), "GenAiDisabled", 1 if disabled else 0, "Count")
+        except Exception:
+            log.exception(json.dumps({"event": "sweep.andon_unpublished"}))
     return disabled
 
 
@@ -194,8 +199,8 @@ def sweep(event: dict[str, Any], context: Any, ctx: Any = None) -> dict[str, Any
         "abandoned_uploads": abandoned or 0,
         "nodes_deleted": deleted or 0,
         "dedupes_expired": expired or 0,
-        # A failed andon step (the metric could not be published) returns None: report it as off, like a
-        # state that cannot be read, so the result stays a bool (code review d6305c02 N2).
+        # A failed andon step returns None: report it as off, like a state that cannot be read, so the
+        # result stays a bool (code review d6305c02 N2).
         "genai_disabled": disabled is not False,
     }
     log.info(
